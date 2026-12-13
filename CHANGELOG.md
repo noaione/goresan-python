@@ -15,6 +15,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Release wheels now include Vulkan support.
 - Leveling code now use BT.709 weights for RGB images, which should be more
   accurate for most images.
 

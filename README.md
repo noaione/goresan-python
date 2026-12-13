@@ -44,7 +44,8 @@ Build a wheel locally with `maturin`:
 maturin build --release --locked --manifest-path crates/goresan/Cargo.toml
 ```
 
-To include opt-in Vulkan compute support, enable the `vulkan` Cargo feature:
+Published wheels include Vulkan support. To include it in a source build,
+enable the `vulkan` Cargo feature:
 
 ```sh
 maturin build --release --locked --features vulkan \

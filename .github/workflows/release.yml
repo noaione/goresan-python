@@ -89,7 +89,7 @@ jobs:
           working-directory: crates/goresan
           target: ${{ matrix.target.triple }}
           manylinux: ${{ matrix.target.manylinux }}
-          args: --release --locked --out ../../dist -i python${{ matrix.python }}
+          args: --release --locked --features vulkan --out ../../dist -i python${{ matrix.python }}
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: upload the wheel
@@ -131,7 +131,7 @@ jobs:
         run: |
           uv python install 3.12 3.14t 3.15
           cd crates/goresan
-          uvx maturin build --release --locked \
+          uvx maturin build --release --locked --features vulkan \
             --target ${{ matrix.target.triple }} \
             --out ../../dist \
             -i "$(uv python find ${{ matrix.python }})"
@@ -180,6 +180,7 @@ jobs:
           uv pip install --python .venv --no-index --find-links dist goresan
           uv pip install --python .venv pytest numpy pillow
           uv run --no-project --python .venv python -c "import goresan; print(goresan.__version__)"
+          uv run --no-project --python .venv python -c "from goresan import gpu; assert gpu.is_built(), 'wheel lacks Vulkan support'"
           cd crates/goresan
           # the venv lives at the repository root; a bare .venv is read as an
           # executable name once it is not in the current directory.
