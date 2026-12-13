@@ -269,7 +269,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "goresan"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "goresan-vulkan",
  "mangacolor",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "goresan-vulkan"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ash",
  "mangacolor",
@@ -355,9 +355,9 @@ dependencies = [
 
 [[package]]
 name = "lzma-rust2"
-version = "0.26.0"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
 dependencies = [
  "sha2",
 ]
@@ -750,7 +750,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unsize"
-version = "0.0.2"
+version = "0.0.1"
 dependencies = [
  "fast_transpose",
  "pxdct",

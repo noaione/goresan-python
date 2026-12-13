@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Nothing yet!
+
+## [0.0.3] - 2026-12-14
+
 ### Added
 
 - Find the size an upscaled page was resized from with `goresan.unsize`. It
