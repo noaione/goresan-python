@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::math;
-use crate::rgb::RgbView;
+use crate::rgb::{PlanarScratch, RgbView};
 use crate::weights::{
     OGSOX_ATTENTION, OGSOX_EMBED, OGSOX_FEATURES, OGSOX_GATE, OGSOX_HALF, OGSOX_HEADS,
     OGSOX_LOGITS, OgsoxModel,
@@ -313,7 +313,6 @@ pub fn extract_tile_features(
     }
     let lookup = &model.lookup;
     let threshold = lookup.spread_threshold(full_frame);
-    let count = scratch.origins.len();
     // A band at a time, not a tile at a time: the planes are read in
     // frame-row order, and each band's hit scan re-reads what the chroma
     // walk just put in the last-level cache.
@@ -329,8 +328,49 @@ pub fn extract_tile_features(
         scratch.stages.chroma += sweep.chroma_time;
         scratch.stages.hits += sweep.hits_time;
     }
+    store_sweep(scratch, &sweep);
+    Ok(())
+}
 
-    for tile in 0..count {
+/// [`extract_tile_features`] straight from an interleaved RGB or RGBA frame,
+/// split into `planes` a strip of rows at a time; see
+/// `simd::sweep_interleaved`.
+///
+/// Returns `false`, with nothing stored, when every pixel is exactly gray.
+/// The caller has checked that `pixels` holds `width * height * channels`
+/// bytes.
+pub(crate) fn extract_interleaved(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    model: &OgsoxModel,
+    scratch: &mut OgsoxScratch,
+    planes: &mut PlanarScratch,
+) -> Result<bool> {
+    scratch.prepare(width, height);
+    let lookup = &model.lookup;
+    let (sweep, gray) = simd::sweep_interleaved(
+        pixels,
+        width,
+        height,
+        channels,
+        planes,
+        &scratch.origins,
+        width.div_ceil(TILE),
+        lookup,
+        lookup.spread_threshold(false),
+    )?;
+    if gray {
+        return Ok(false);
+    }
+    store_sweep(scratch, &sweep);
+    Ok(true)
+}
+
+/// Store every tile's aggregates from a finished sweep.
+fn store_sweep(scratch: &mut OgsoxScratch, sweep: &simd::Sweep) {
+    for tile in 0..scratch.origins.len() {
         // Per-tile aggregates, accumulated exactly the way the graph's own
         // reduction kernel does: eight float32 accumulators fed one element
         // per lane in row-major order, then combined as a tree.  See
@@ -350,7 +390,6 @@ pub fn extract_tile_features(
         };
         scratch.store_tile(tile, &aggregates);
     }
-    Ok(())
 }
 
 /// One tile's collected aggregates, which are all the rest of OGSOX sees.

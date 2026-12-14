@@ -26,8 +26,9 @@
 //! commutes with it.  Every intermediate is a small exact integer, so the
 //! integer form loses nothing on the way in.
 
+use crate::error::Result;
 use crate::lookup::LookupTable;
-use crate::rgb::RgbView;
+use crate::rgb::{PlanarScratch, RgbView};
 use std::time::{Duration, Instant};
 
 use super::{MASK_HIT_CAP, REDUCTION_LANES, TILE};
@@ -67,13 +68,144 @@ fn counts_as_hit(lookup: &LookupTable, threshold: u16, red: u8, green: u8, blue:
 /// in is not part of any answer.
 pub(super) struct Sweep {
     /// Each tile's eight lane sums, squared sums and maximum.
-    pub chromas: Vec<([f32; REDUCTION_LANES], [f32; REDUCTION_LANES], f32)>,
+    pub chromas: Vec<Chroma>,
     /// Each tile's lookup hits, capped as the graph caps them.
     pub hits: Vec<u32>,
     /// Time spent in the chroma walk, for the `debug` line.
     pub chroma_time: Duration,
     /// Time spent in the hit scan, for the `debug` line.
     pub hits_time: Duration,
+}
+
+/// Each band's first and one-past-last frame row.
+///
+/// The windows come from `origins` because `tile_starts` is NumPy's linspace
+/// and adjacent bands overlap whenever a dimension is not a multiple of 512.
+fn bands(
+    origins: &[(usize, usize)],
+    across: usize,
+    height: usize,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    (0..origins.len() / across).map(move |band| {
+        let start = origins[band * across].0;
+        (start, (start + TILE).min(height))
+    })
+}
+
+/// Feed one frame row to every tile of its band: the chroma lanes, and the
+/// hits too when `hits` is given.
+///
+/// `origins`, `chromas` and `hits` are the band's own tiles.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sweep_row(
+    reds: &[u8],
+    greens: &[u8],
+    blues: &[u8],
+    origins: &[(usize, usize)],
+    chromas: &mut [Chroma],
+    mut hits: Option<&mut [u32]>,
+    lookup: &LookupTable,
+    threshold: u16,
+) {
+    let width = reds.len();
+    for (column, &(_, left)) in origins.iter().enumerate() {
+        let columns = TILE.min(width - left);
+        let (red, green, blue) = (
+            &reds[left..left + columns],
+            &greens[left..left + columns],
+            &blues[left..left + columns],
+        );
+        let (lanes, squared_lanes, maximum) = &mut chromas[column];
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        // SAFETY: the three rows are one length, which is all the kernels ask.
+        unsafe {
+            vector::accumulate_row(red, green, blue, lanes, squared_lanes, maximum);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        scalar::accumulate_row(red, green, blue, lanes, squared_lanes, maximum);
+        // Past the cap the count cannot change a feature, as in `tile_hits`.
+        if let Some(hits) = hits.as_deref_mut()
+            && hits[column] < MASK_HIT_CAP
+        {
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            // SAFETY: as above.
+            unsafe {
+                hits[column] += vector::row_hits(red, green, blue, lookup, threshold);
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                hits[column] += scalar::row_hits(red, green, blue, lookup, threshold);
+            }
+        }
+    }
+}
+
+/// One tile's eight lane sums, squared sums and maximum.
+pub(super) type Chroma = ([f32; REDUCTION_LANES], [f32; REDUCTION_LANES], f32);
+
+/// Rows of an interleaved frame [`sweep_interleaved`] splits at a time, so a
+/// strip's planes are still in the L2 cache when its rows are walked.
+const STRIP_ROWS: usize = 32;
+
+/// [`sweep_tiles`] straight from an interleaved RGB or RGBA frame, split into
+/// `planes` a strip of rows at a time; the rows reach the tiles in the same
+/// order, so the sweep is the same.  Also returns whether every pixel was
+/// exactly gray.
+///
+/// The caller has checked that `pixels` holds `width * height * channels`
+/// bytes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sweep_interleaved(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    planes: &mut PlanarScratch,
+    origins: &[(usize, usize)],
+    across: usize,
+    lookup: &LookupTable,
+    threshold: u16,
+) -> Result<(Sweep, bool)> {
+    let mut chromas =
+        vec![([0.0f32; REDUCTION_LANES], [0.0f32; REDUCTION_LANES], 0.0f32); origins.len()];
+    let mut hits = vec![0u32; origins.len()];
+    let row_bytes = width * channels;
+    let mut gray = true;
+    for (band, (start, end)) in bands(origins, across, height).enumerate() {
+        let tiles = band * across..(band + 1) * across;
+        // Rows two bands share are split once for each.
+        for top in (start..end).step_by(STRIP_ROWS) {
+            let rows = STRIP_ROWS.min(end - top);
+            planes.adopt(
+                &pixels[top * row_bytes..(top + rows) * row_bytes],
+                width,
+                rows,
+                channels,
+            )?;
+            gray &= planes.is_gray();
+            let strip = planes.view()?;
+            for y in 0..rows {
+                sweep_row(
+                    strip.red.row(y),
+                    strip.green.row(y),
+                    strip.blue.row(y),
+                    &origins[tiles.clone()],
+                    &mut chromas[tiles.clone()],
+                    Some(&mut hits[tiles.clone()]),
+                    lookup,
+                    threshold,
+                );
+            }
+        }
+    }
+    let sweep = Sweep {
+        chromas,
+        hits,
+        chroma_time: Duration::ZERO,
+        hits_time: Duration::ZERO,
+    };
+    Ok((sweep, gray))
 }
 
 /// Walk every tile of a frame, band by band.
@@ -100,66 +232,19 @@ pub(super) fn sweep_tiles(
     let mut hits = vec![0u32; origins.len()];
     let mut chroma_time = Duration::ZERO;
     let mut hits_time = Duration::ZERO;
-    let bands: Vec<(usize, usize)> = (0..origins.len() / across)
-        .map(|band| {
-            let start = origins[band * across].0;
-            (start, (start + TILE).min(height))
-        })
-        .collect();
-    for (band, &(start, end)) in bands.iter().enumerate() {
+    for (band, (start, end)) in bands(origins, across, height).enumerate() {
         let started = timed.then(Instant::now);
         for y in start..end {
-            for column in 0..across {
-                let tile = band * across + column;
-                let (top, left) = origins[tile];
-                debug_assert_eq!(top, start);
-                let columns = TILE.min(width - left);
-                let (lanes, squared_lanes, maximum) = &mut chromas[tile];
-                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                unsafe {
-                    vector::accumulate_row(
-                        &rgb.red.row(y)[left..left + columns],
-                        &rgb.green.row(y)[left..left + columns],
-                        &rgb.blue.row(y)[left..left + columns],
-                        lanes,
-                        squared_lanes,
-                        maximum,
-                    );
-                }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                scalar::accumulate_row(
-                    &rgb.red.row(y)[left..left + columns],
-                    &rgb.green.row(y)[left..left + columns],
-                    &rgb.blue.row(y)[left..left + columns],
-                    lanes,
-                    squared_lanes,
-                    maximum,
-                );
-                // Past the cap the count cannot change a feature, as in
-                // `tile_hits`.
-                if !timed && hits[tile] < MASK_HIT_CAP {
-                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                    unsafe {
-                        hits[tile] += vector::row_hits(
-                            &rgb.red.row(y)[left..left + columns],
-                            &rgb.green.row(y)[left..left + columns],
-                            &rgb.blue.row(y)[left..left + columns],
-                            lookup,
-                            threshold,
-                        );
-                    }
-                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                    {
-                        hits[tile] += scalar::row_hits(
-                            &rgb.red.row(y)[left..left + columns],
-                            &rgb.green.row(y)[left..left + columns],
-                            &rgb.blue.row(y)[left..left + columns],
-                            lookup,
-                            threshold,
-                        );
-                    }
-                }
-            }
+            sweep_row(
+                rgb.red.row(y),
+                rgb.green.row(y),
+                rgb.blue.row(y),
+                &origins[band * across..(band + 1) * across],
+                &mut chromas[band * across..(band + 1) * across],
+                (!timed).then_some(&mut hits[band * across..(band + 1) * across]),
+                lookup,
+                threshold,
+            );
         }
         if let Some(started) = started {
             chroma_time += started.elapsed();
@@ -1198,6 +1283,62 @@ mod tests {
             }
         }
         assert!(most >= MASK_HIT_CAP, "a fixture must reach the cap: {most}");
+    }
+
+    /// Splitting an interleaved frame a strip at a time gives the planar
+    /// sweep, overlapping bands and RGBA included, and reports a gray frame.
+    #[test]
+    fn an_interleaved_sweep_matches_the_planar_one() {
+        use crate::rgb::PlanarScratch;
+        let (width, height) = (1100, 600);
+        let lookup = dense_lookup();
+        let threshold = lookup.min_spread();
+        let origins = super::super::tile_origins(width, height);
+        let across = width.div_ceil(TILE);
+        for (kind, channels) in [(0u8, 3usize), (1, 4), (2, 3)] {
+            let (reds, greens, blues) = rows(kind.min(1), width * height, 11);
+            let pixels: Vec<u8> = (0..width * height)
+                .flat_map(|index| {
+                    let (r, g, b) = if kind == 2 {
+                        (reds[index], reds[index], reds[index])
+                    } else {
+                        (reds[index], greens[index], blues[index])
+                    };
+                    [r, g, b, 255].into_iter().take(channels)
+                })
+                .collect();
+            let mut planes = PlanarScratch::new();
+            planes
+                .adopt(&pixels, width, height, channels)
+                .expect("adopt");
+            let whole = sweep_tiles(
+                &planes.view().expect("view"),
+                &origins,
+                across,
+                &lookup,
+                threshold,
+                false,
+            );
+            let (strips, gray) = sweep_interleaved(
+                &pixels,
+                width,
+                height,
+                channels,
+                &mut PlanarScratch::new(),
+                &origins,
+                across,
+                &lookup,
+                threshold,
+            )
+            .expect("strips");
+            assert_eq!(gray, kind == 2, "kind {kind}");
+            assert_eq!(strips.hits, whole.hits, "kind {kind}");
+            for (a, b) in strips.chromas.iter().zip(&whole.chromas) {
+                assert_eq!(a.0.map(f32::to_bits), b.0.map(f32::to_bits));
+                assert_eq!(a.1.map(f32::to_bits), b.1.map(f32::to_bits));
+                assert_eq!(a.2.to_bits(), b.2.to_bits());
+            }
+        }
     }
 
     /// A row that is not a whole number of vectors long still adds into the

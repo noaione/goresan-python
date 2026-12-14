@@ -112,6 +112,16 @@ thread_local! {
     static OGSOX_SESSION: RefCell<Option<OgsoxSession>> = const { RefCell::new(None) };
 }
 
+/// The pixel count of an interleaved frame the strip paths can take: three or
+/// four channels, and exactly the bytes its size needs.
+fn interleaved_frame(pixels: &[u8], width: usize, height: usize, channels: usize) -> Option<usize> {
+    width.checked_mul(height).filter(|&count| {
+        count > 0
+            && (channels == 3 || channels == 4)
+            && count.checked_mul(channels) == Some(pixels.len())
+    })
+}
+
 /// Run OGSOV on an interleaved RGB (`channels = 3`) or RGBA (`channels = 4`)
 /// frame, using this thread's reusable workspace.
 ///
@@ -127,11 +137,8 @@ pub fn detect_ogsov(
     OGSOV_SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(OgsovSession::new);
-        let frame = width.checked_mul(height).filter(|&count| {
-            (channels == 3 || channels == 4)
-                && count.checked_mul(channels) == Some(pixels.len())
-                && (ogsov::MIN_PIXELS..=u32::MAX as u64).contains(&(count as u64))
-        });
+        let frame = interleaved_frame(pixels, width, height, channels)
+            .filter(|&count| (ogsov::MIN_PIXELS..=u32::MAX as u64).contains(&(count as u64)));
         if frame.is_some() {
             let OgsovSession { scratch, planes } = session;
             let features = ogsov::extract_interleaved(
@@ -181,6 +188,16 @@ pub fn detect_ogsox(
     OGSOX_SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(OgsoxSession::new);
+        if interleaved_frame(pixels, width, height, channels).is_some() {
+            let OgsoxSession { scratch, planes } = session;
+            if !ogsox::extract_interleaved(pixels, width, height, channels, model, scratch, planes)?
+            {
+                return Ok(ogsox::OgsoxPrediction::fast_gray());
+            }
+            let score = ogsox::score(model, scratch, false)?;
+            return Ok(ogsox::OgsoxPrediction::from_score(score));
+        }
+        // As in `detect_ogsov`.
         session.planes.adopt(pixels, width, height, channels)?;
         if session.planes.is_gray() {
             return Ok(ogsox::OgsoxPrediction::fast_gray());
