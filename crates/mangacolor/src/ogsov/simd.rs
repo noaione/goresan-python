@@ -15,6 +15,10 @@
 //! which is what a near-gray manga page produces, pixel after pixel — skips the
 //! per-pixel maximum, minimum and table probe entirely.
 //!
+//! A group whose pixels all land in one bin, which on a near-gray page is
+//! most of them, is counted with one add instead of a chain of increments of
+//! the same counter.
+//!
 //! Both forms produce the same answer: the histogram holds integer counts, so
 //! the order pixels are counted in cannot change a bin, and the hit count is
 //! only ever read through `min(hits, 1024)`.
@@ -98,6 +102,68 @@ mod neon {
     /// How many pixels one mask test covers.
     const WIDE: usize = 16;
 
+    /// One bit per byte of a compare result: bit `4 * i + 3` is set when byte
+    /// `i` is set, which is NEON's stand-in for `movemask`.
+    ///
+    /// SAFETY: NEON is part of the aarch64 baseline.
+    #[inline]
+    pub(super) unsafe fn candidates(mask: uint8x16_t) -> u64 {
+        unsafe {
+            let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(mask));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) & 0x8888_8888_8888_8888
+        }
+    }
+
+    /// Count sixteen pixels into the histogram.
+    ///
+    /// Near-gray pages put most groups in one bin, mostly zero; such a group
+    /// is one add of sixteen instead of sixteen dependent increments of the
+    /// same counter.
+    ///
+    /// SAFETY: the histogram holds one bin per possible distance.
+    #[inline]
+    unsafe fn count16(red: uint8x16_t, green: uint8x16_t, blue: uint8x16_t, histogram: *mut u32) {
+        unsafe {
+            // `4*(R-G)^2 + (R+G-2B)^2` with sixteen-bit intermediates: both
+            // terms fit, and the sum is formed as a widening multiply-add.
+            let twice_dx = |r: uint8x8_t, g: uint8x8_t| {
+                vshlq_n_s16::<1>(vreinterpretq_s16_u16(vsubl_u8(r, g)))
+            };
+            let yb = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| {
+                vreinterpretq_s16_u16(vsubq_u16(vaddl_u8(r, g), vshll_n_u8::<1>(b)))
+            };
+            let squares = |dx: int16x8_t, yb: int16x8_t| {
+                let low = vmull_s16(vget_low_s16(dx), vget_low_s16(dx));
+                let high = vmull_high_s16(dx, dx);
+                (
+                    vmlal_s16(low, vget_low_s16(yb), vget_low_s16(yb)),
+                    vmlal_high_s16(high, yb, yb),
+                )
+            };
+            let (r0, g0, b0) = (vget_low_u8(red), vget_low_u8(green), vget_low_u8(blue));
+            let (r1, g1, b1) = (vget_high_u8(red), vget_high_u8(green), vget_high_u8(blue));
+            let (d0, d1) = squares(twice_dx(r0, g0), yb(r0, g0, b0));
+            let (d2, d3) = squares(twice_dx(r1, g1), yb(r1, g1, b1));
+            let first = vdupq_laneq_s32::<0>(d0);
+            let same = vandq_u32(
+                vandq_u32(vceqq_s32(d0, first), vceqq_s32(d1, first)),
+                vandq_u32(vceqq_s32(d2, first), vceqq_s32(d3, first)),
+            );
+            if vminvq_u32(same) == u32::MAX {
+                *histogram.add(vgetq_lane_s32::<0>(d0) as usize) += 16;
+                return;
+            }
+            let mut distances = [0i32; 16];
+            vst1q_s32(distances.as_mut_ptr(), d0);
+            vst1q_s32(distances.as_mut_ptr().add(4), d1);
+            vst1q_s32(distances.as_mut_ptr().add(8), d2);
+            vst1q_s32(distances.as_mut_ptr().add(12), d3);
+            for distance in distances {
+                *histogram.add(distance as usize) += 1;
+            }
+        }
+    }
+
     /// Count one row, continuing from the hits counted so far.
     ///
     /// SAFETY: the three slices are the same length, and the histogram holds
@@ -119,33 +185,27 @@ mod neon {
             let min_spread_wide = threshold as i32;
             let mut index = 0usize;
             while index + WIDE <= count {
-                // The distance and its count, in the scalar loop's own shape: one
-                // random access per pixel, which is what the histogram costs.
-                for offset in index..index + WIDE {
-                    let (red, green, blue) = (reds[offset], greens[offset], blues[offset]);
-                    // SAFETY: the largest distance is `MAX_D2`, the last bin.
-                    *histogram.get_unchecked_mut(distance_squared(red, green, blue)) += 1;
-                }
+                let red = vld1q_u8(reds.as_ptr().add(index));
+                let green = vld1q_u8(greens.as_ptr().add(index));
+                let blue = vld1q_u8(blues.as_ptr().add(index));
+                // SAFETY: the largest distance is `MAX_D2`, the last bin.
+                count16(red, green, blue, histogram.as_mut_ptr());
                 if hits < MASK_HIT_CAP {
-                    let red = vld1q_u8(reds.as_ptr().add(index));
-                    let green = vld1q_u8(greens.as_ptr().add(index));
-                    let blue = vld1q_u8(blues.as_ptr().add(index));
                     let spread = vsubq_u8(
                         vmaxq_u8(vmaxq_u8(red, green), blue),
                         vminq_u8(vminq_u8(red, green), blue),
                     );
-                    if vmaxvq_u8(vcgeq_u8(spread, min_spread)) != 0 {
-                        // Only a group with a candidate is walked pixel by pixel.
-                        for offset in index..index + WIDE {
-                            let (red, green, blue) = (reds[offset], greens[offset], blues[offset]);
-                            let high = red.max(green).max(blue) as i32;
-                            let low = red.min(green).min(blue) as i32;
-                            if high - low >= min_spread_wide && lookup.contains(blue, green, red) {
-                                hits += 1;
-                            }
+                    // Only the candidates are looked at, one set bit each; the
+                    // spread test is already answered for them.
+                    let mut bits = candidates(vcgeq_u8(spread, min_spread));
+                    while bits != 0 {
+                        let offset = index + (bits.trailing_zeros() / 4) as usize;
+                        bits &= bits - 1;
+                        if lookup.contains(blues[offset], greens[offset], reds[offset]) {
+                            hits += 1;
                         }
-                        hits = hits.min(MASK_HIT_CAP);
                     }
+                    hits = hits.min(MASK_HIT_CAP);
                 }
                 index += WIDE;
             }
