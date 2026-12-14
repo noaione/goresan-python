@@ -131,15 +131,23 @@ mod neon {
 mod x86 {
     use std::arch::x86_64::*;
 
-    /// One group of eight outputs, accumulated together.
+    /// How many groups of outputs one pass over the columns carries.
+    ///
+    /// One accumulator is a chain of `cols` dependent adds; several
+    /// independent ones keep the adder busy and read each column's weights as
+    /// one contiguous run.  Every lane still adds its own products in
+    /// ascending `c`, so the sums do not change.
+    const GROUPS: usize = 4;
+
+    /// `GROUPS` groups of eight outputs, accumulated side by side.
     ///
     /// # Safety
     ///
-    /// The CPU has AVX2, `row + 8 <= rows`, the slices hold what their lengths
-    /// say, and `w` is `(cols, rows)`.
+    /// The CPU has AVX2, `row + 8 * GROUPS <= rows`, the slices hold what their
+    /// lengths say, and `w` is `(cols, rows)`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn group_avx2(
+    unsafe fn groups_avx2<const GROUPS: usize>(
         x: &[f32],
         w: &[f32],
         rows: usize,
@@ -149,28 +157,31 @@ mod x86 {
         row: usize,
     ) {
         unsafe {
-            let mut accumulator = _mm256_setzero_ps();
+            let mut accumulators = [_mm256_setzero_ps(); GROUPS];
             for column in 0..cols {
-                let weights = _mm256_loadu_ps(w.as_ptr().add(column * rows + row));
+                let weights = w.as_ptr().add(column * rows + row);
                 let value = _mm256_broadcast_ss(x.get_unchecked(column));
-                accumulator = _mm256_add_ps(accumulator, _mm256_mul_ps(weights, value));
+                for (group, accumulator) in accumulators.iter_mut().enumerate() {
+                    let products = _mm256_mul_ps(_mm256_loadu_ps(weights.add(group * 8)), value);
+                    *accumulator = _mm256_add_ps(*accumulator, products);
+                }
             }
-            let mut sums = [0.0f32; 8];
-            _mm256_storeu_ps(sums.as_mut_ptr(), accumulator);
-            for (offset, (&sum, &bias_value)) in sums.iter().zip(&bias[row..row + 8]).enumerate() {
-                *out.get_unchecked_mut(row + offset) = sum + bias_value;
+            for (group, accumulator) in accumulators.into_iter().enumerate() {
+                let start = row + group * 8;
+                let sums = _mm256_add_ps(accumulator, _mm256_loadu_ps(bias.as_ptr().add(start)));
+                _mm256_storeu_ps(out.as_mut_ptr().add(start), sums);
             }
         }
     }
 
-    /// As above, sixteen outputs at a time.
+    /// As above, sixteen outputs a group.
     ///
     /// # Safety
     ///
-    /// As above, with AVX-512F and `row + 16 <= rows`.
+    /// As above, with AVX-512F and `row + 16 * GROUPS <= rows`.
     #[inline]
     #[target_feature(enable = "avx512f")]
-    unsafe fn group_avx512(
+    unsafe fn groups_avx512<const GROUPS: usize>(
         x: &[f32],
         w: &[f32],
         rows: usize,
@@ -180,16 +191,19 @@ mod x86 {
         row: usize,
     ) {
         unsafe {
-            let mut accumulator = _mm512_setzero_ps();
+            let mut accumulators = [_mm512_setzero_ps(); GROUPS];
             for column in 0..cols {
-                let weights = _mm512_loadu_ps(w.as_ptr().add(column * rows + row));
+                let weights = w.as_ptr().add(column * rows + row);
                 let value = _mm512_set1_ps(*x.get_unchecked(column));
-                accumulator = _mm512_add_ps(accumulator, _mm512_mul_ps(weights, value));
+                for (group, accumulator) in accumulators.iter_mut().enumerate() {
+                    let products = _mm512_mul_ps(_mm512_loadu_ps(weights.add(group * 16)), value);
+                    *accumulator = _mm512_add_ps(*accumulator, products);
+                }
             }
-            let mut sums = [0.0f32; 16];
-            _mm512_storeu_ps(sums.as_mut_ptr(), accumulator);
-            for (offset, (&sum, &bias_value)) in sums.iter().zip(&bias[row..row + 16]).enumerate() {
-                *out.get_unchecked_mut(row + offset) = sum + bias_value;
+            for (group, accumulator) in accumulators.into_iter().enumerate() {
+                let start = row + group * 16;
+                let sums = _mm512_add_ps(accumulator, _mm512_loadu_ps(bias.as_ptr().add(start)));
+                _mm512_storeu_ps(out.as_mut_ptr().add(start), sums);
             }
         }
     }
@@ -235,8 +249,12 @@ mod x86 {
     ) {
         unsafe {
             let mut row = 0usize;
+            while row + 8 * GROUPS <= rows {
+                groups_avx2::<GROUPS>(x, w, rows, cols, bias, out, row);
+                row += 8 * GROUPS;
+            }
             while row + 8 <= rows {
-                group_avx2(x, w, rows, cols, bias, out, row);
+                groups_avx2::<1>(x, w, rows, cols, bias, out, row);
                 row += 8;
             }
             tail(x, w, rows, cols, bias, out, row);
@@ -257,8 +275,12 @@ mod x86 {
     ) {
         unsafe {
             let mut row = 0usize;
+            while row + 16 * GROUPS <= rows {
+                groups_avx512::<GROUPS>(x, w, rows, cols, bias, out, row);
+                row += 16 * GROUPS;
+            }
             while row + 16 <= rows {
-                group_avx512(x, w, rows, cols, bias, out, row);
+                groups_avx512::<1>(x, w, rows, cols, bias, out, row);
                 row += 16;
             }
             tail(x, w, rows, cols, bias, out, row);
