@@ -1,5 +1,5 @@
-//! The OGSOV pixel scan: NEON on aarch64, AVX2 or AVX-512 on x86-64, portable
-//! scalar elsewhere.
+//! The OGSOV pixel scan: NEON on aarch64, AVX2 on x86-64, portable scalar
+//! elsewhere.
 //!
 //! The scalar loop is the reference shape, and it is measured: forming
 //! `4*(R-G)^2 + (R+G-2B)^2` and counting it into the histogram is one random
@@ -8,8 +8,8 @@
 //! one at a time before they can be scattered, and that round trip costs more
 //! than the arithmetic it saves.
 //!
-//! What the vector kernels do instead is answer the mask test sixteen (NEON),
-//! thirty-two (AVX2) or sixty-four (AVX-512) pixels at a time.  A pixel whose
+//! What the vector kernels do instead is answer the mask test sixteen (NEON)
+//! or thirty-two (AVX2) pixels at a time.  A pixel whose
 //! channels are closer together than the table's own
 //! `min_spread` cannot be a hit, so a group where no pixel passes that test —
 //! which is what a near-gray manga page produces, pixel after pixel — skips the
@@ -240,8 +240,10 @@ use x86 as vector;
 ///
 /// The distances are formed in vector registers and counted as in
 /// [`count32`].  The mask test runs thirty-two pixels at a time with a byte
-/// compare and `movemask` on AVX2, sixty-four at a time into a mask register
-/// on AVX-512, and its candidates are probed with gathers.
+/// compare and `movemask`, and its candidates are probed with gathers.
+///
+/// There is no AVX-512 walk: counting is the AVX2 kernel either way, and a
+/// sixty-four pixel mask test around it was measured slower.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -273,30 +275,6 @@ mod x86 {
             // `spread >= min_spread`, as an unsigned byte compare.
             let mask = _mm256_cmpeq_epi8(_mm256_max_epu8(spread, min_spread), spread);
             _mm256_movemask_epi8(mask) as u32 as u64
-        }
-    }
-
-    /// As above, sixty-four pixels into a mask register.
-    ///
-    /// SAFETY: AVX-512BW, and sixty-four bytes readable at `index` in every slice.
-    #[inline]
-    #[target_feature(enable = "avx512bw")]
-    unsafe fn candidates_avx512(
-        reds: &[u8],
-        greens: &[u8],
-        blues: &[u8],
-        index: usize,
-        min_spread: __m512i,
-    ) -> u64 {
-        unsafe {
-            let red = _mm512_loadu_si512(reds.as_ptr().add(index) as *const _);
-            let green = _mm512_loadu_si512(greens.as_ptr().add(index) as *const _);
-            let blue = _mm512_loadu_si512(blues.as_ptr().add(index) as *const _);
-            let spread = _mm512_sub_epi8(
-                _mm512_max_epu8(_mm512_max_epu8(red, green), blue),
-                _mm512_min_epu8(_mm512_min_epu8(red, green), blue),
-            );
-            _mm512_cmpge_epu8_mask(spread, min_spread)
         }
     }
 
@@ -545,36 +523,6 @@ mod x86 {
         }
     }
 
-    /// SAFETY: as [`row`], with the `avx512bw` feature.
-    #[target_feature(enable = "avx512bw")]
-    unsafe fn row_avx512(
-        reds: &[u8],
-        greens: &[u8],
-        blues: &[u8],
-        histogram: &mut [u32],
-        lookup: &LookupTable,
-        threshold: u16,
-        hits: u32,
-    ) -> u32 {
-        // 256 means "nothing can hit"; narrowing that to `u8` would wrap to
-        // zero and make every pixel a candidate.
-        let min_spread = _mm512_set1_epi8(threshold.min(255) as u8 as i8);
-        // SAFETY: the caller's contract, and `walk` only passes indices with
-        // 64 pixels left.
-        unsafe {
-            walk::<64>(
-                reds,
-                greens,
-                blues,
-                histogram,
-                lookup,
-                threshold,
-                hits,
-                |index| candidates_avx512(reds, greens, blues, index, min_spread),
-            )
-        }
-    }
-
     /// Count one row, continuing from the hits counted so far.
     ///
     /// SAFETY: the three slices are the same length, and the histogram holds
@@ -590,9 +538,7 @@ mod x86 {
     ) -> u32 {
         // SAFETY: each kernel runs only after its feature was detected.
         unsafe {
-            if is_x86_feature_detected!("avx512bw") {
-                row_avx512(reds, greens, blues, histogram, lookup, threshold, hits)
-            } else if is_x86_feature_detected!("avx2") {
+            if is_x86_feature_detected!("avx2") {
                 row_avx2(reds, greens, blues, histogram, lookup, threshold, hits)
             } else {
                 super::scalar::row(reds, greens, blues, histogram, lookup, threshold, hits)
