@@ -9,6 +9,11 @@
 //! `max(b,g,r) - min(b,g,r)` is below it cannot be a hit, which is what lets a
 //! gray page skip the lookup entirely without changing a result.  For the two
 //! verified assets it is 5.
+//!
+//! The pixels that do get probed are mostly near gray, and their entries are
+//! spread over the whole 2 MiB bitset, a cache miss each.  A second, 128 KiB
+//! copy of the bits around the gray diagonal answers them from the L2 cache;
+//! it is built from the same bitset, so both give the same answer.
 
 use crate::error::{Error, Result};
 
@@ -21,10 +26,18 @@ pub const NO_ENTRIES_SPREAD: u16 = 256;
 const BITS_PER_WORD: usize = 64;
 const WORDS: usize = MASK_ELEMENTS / BITS_PER_WORD;
 
+/// `r - g` and `b - g` are offset by this to index the near-gray copy, which
+/// covers both within `-NEAR..NEAR`.
+const NEAR: i32 = 32;
+/// Entries in the near-gray copy: every green, and both differences.
+const NEAR_ELEMENTS: usize = 256 * (2 * NEAR as usize) * (2 * NEAR as usize);
+
 /// A decoded boolean lookup table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupTable {
     words: Box<[u64]>,
+    /// The entries near the gray diagonal, indexed by [`near_index`].
+    near: Box<[u64]>,
     true_entries: u32,
     min_spread: u16,
 }
@@ -71,6 +84,7 @@ impl LookupTable {
             ));
         }
         Ok(LookupTable {
+            near: near_copy(&words),
             words,
             true_entries,
             min_spread: min_spread as u16,
@@ -91,6 +105,7 @@ impl LookupTable {
             }
         }
         LookupTable {
+            near: near_copy(&words),
             words,
             true_entries,
             min_spread,
@@ -100,8 +115,11 @@ impl LookupTable {
     /// Whether this colour triple is in the table.
     #[inline]
     pub fn contains(&self, blue: u8, green: u8, red: u8) -> bool {
+        if let Some(index) = near_index(blue, green, red) {
+            return bit(&self.near, index);
+        }
         let index = ((blue as usize) << 16) | ((green as usize) << 8) | red as usize;
-        (self.words[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1 == 1
+        bit(&self.words, index)
     }
 
     /// The smallest channel spread any true entry has.
@@ -130,7 +148,7 @@ impl LookupTable {
 
     /// Bytes per entry in memory, for the diagnostics and benchmarks.
     pub fn resident_bytes(&self) -> usize {
-        self.words.len() * std::mem::size_of::<u64>()
+        (self.words.len() + self.near.len()) * std::mem::size_of::<u64>()
     }
 
     /// Whether two decoded tables are bit-identical.
@@ -145,7 +163,7 @@ impl LookupTable {
 
     /// The entry at a flat index, for round-trip checks.
     pub fn get_index(&self, index: usize) -> bool {
-        (self.words[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1 == 1
+        bit(&self.words, index)
     }
 
     /// The raw bitset words, for diagnostics and round-trip checks.
@@ -153,6 +171,41 @@ impl LookupTable {
     pub fn words(&self) -> &[u64] {
         &self.words
     }
+}
+
+#[inline]
+fn bit(words: &[u64], index: usize) -> bool {
+    (words[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1 == 1
+}
+
+/// Where a colour sits in the near-gray copy, if `r - g` and `b - g` are both
+/// within `-NEAR..NEAR`.
+#[inline]
+fn near_index(blue: u8, green: u8, red: u8) -> Option<usize> {
+    let red_offset = (red as i32 - green as i32 + NEAR) as u32;
+    let blue_offset = (blue as i32 - green as i32 + NEAR) as u32;
+    let span = 2 * NEAR as u32;
+    // A negative offset wraps to a large `u32`, so one test covers both ends.
+    (red_offset < span && blue_offset < span)
+        .then_some(((green as usize) << 12) | ((red_offset as usize) << 6) | blue_offset as usize)
+}
+
+/// The near-gray copy of a full bitset.  Entries whose red or blue would fall
+/// outside `0..=255` stay false and are never read.
+fn near_copy(words: &[u64]) -> Box<[u64]> {
+    let mut near = vec![0u64; NEAR_ELEMENTS / BITS_PER_WORD].into_boxed_slice();
+    for green in 0..=255u8 {
+        for red in green.saturating_sub(NEAR as u8)..=green.saturating_add(NEAR as u8 - 1) {
+            for blue in green.saturating_sub(NEAR as u8)..=green.saturating_add(NEAR as u8 - 1) {
+                let index = ((blue as usize) << 16) | ((green as usize) << 8) | red as usize;
+                if bit(words, index) {
+                    let near_at = near_index(blue, green, red).expect("within the near span");
+                    near[near_at / BITS_PER_WORD] |= 1 << (near_at % BITS_PER_WORD);
+                }
+            }
+        }
+    }
+    near
 }
 
 /// Set every bit in `[start, end)` of a bitset.
@@ -203,6 +256,31 @@ mod tests {
         assert!(!table.contains(0, 0, 0));
         assert_eq!(table.true_entries(), 2);
         assert!(table.get_index(1));
+    }
+
+    /// Every colour answers the same through the near-gray copy as through
+    /// the full bitset, including the edges of the copy's span.
+    #[test]
+    fn the_near_gray_copy_agrees_with_the_full_table() {
+        let values: Vec<bool> = (0..MASK_ELEMENTS)
+            .map(|index| (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61 < 5)
+            .collect();
+        let table = LookupTable::from_bool_slice(&values, 0);
+        let mut near = 0usize;
+        for blue in 0..=255u8 {
+            for green in 0..=255u8 {
+                for red in 0..=255u8 {
+                    let index = ((blue as usize) << 16) | ((green as usize) << 8) | red as usize;
+                    near += near_index(blue, green, red).is_some() as usize;
+                    assert_eq!(
+                        table.contains(blue, green, red),
+                        values[index],
+                        "{blue} {green} {red}"
+                    );
+                }
+            }
+        }
+        assert!(near > 0 && near < MASK_ELEMENTS);
     }
 
     #[test]
