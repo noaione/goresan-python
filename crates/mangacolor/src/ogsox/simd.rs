@@ -7,14 +7,12 @@
 //! sixteen pixels at a time whether any of them could possibly be a hit, and
 //! for the pages this filter exists to answer, the answer is usually no.
 //!
-//! Both kernels are bit-exact replacements for the loops they took over:
+//! Both kernels give the scalar loop's answer exactly:
 //!
-//! * the chroma lanes keep their own addition order, because the vector
-//!   accumulators *are* the eight lanes — lane `i` is loaded, added to and
-//!   stored back, so it adds exactly the values it added before, in the same
-//!   order;
-//! * the squared accumulation multiplies and then adds rather than fusing the
-//!   two, because the reference rounds the product before adding it;
+//! * the chroma sums are integers (see `CHROMA_UNIT`), so the order a vector
+//!   adds them in cannot change them.  A vector splits each chroma as
+//!   `high * 2^17 + low`, two integers below `2^17` whose products fit the
+//!   widening `u32` multiplies, and [`Chroma::add_split`] puts them back;
 //! * the hit count is only ever read through `min(hits, 1024)`, so counting a
 //!   row before comparing against the cap is the same answer as stopping at
 //!   the pixel the scalar loop would have stopped at.
@@ -31,7 +29,7 @@ use crate::lookup::LookupTable;
 use crate::rgb::{PlanarScratch, RgbView};
 use std::time::{Duration, Instant};
 
-use super::{MASK_HIT_CAP, REDUCTION_LANES, TILE};
+use super::{MASK_HIT_CAP, TILE, fixed_chroma};
 
 /// The graph's squared chroma, four times the `f32` value it computes.
 #[inline]
@@ -130,14 +128,14 @@ fn sweep_row(
             &greens[left..left + columns],
             &blues[left..left + columns],
         );
-        let (lanes, squared_lanes, maximum) = &mut chromas[column];
+        let chroma = &mut chromas[column];
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         // SAFETY: the three rows are one length, which is all the kernels ask.
         unsafe {
-            vector::accumulate_row(red, green, blue, lanes, squared_lanes, maximum);
+            vector::accumulate_row(red, green, blue, chroma);
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        scalar::accumulate_row(red, green, blue, lanes, squared_lanes, maximum);
+        scalar::accumulate_row(red, green, blue, chroma);
         // Past the cap the count cannot change a feature, as in `tile_hits`.
         if let Some(hits) = hits.as_deref_mut()
             && hits[column] < MASK_HIT_CAP
@@ -155,8 +153,57 @@ fn sweep_row(
     }
 }
 
-/// One tile's eight lane sums, squared sums and maximum.
-pub(super) type Chroma = ([f32; REDUCTION_LANES], [f32; REDUCTION_LANES], f32);
+/// One tile's chroma sums, exact, and its maximum.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Chroma {
+    /// The sum of the chromas, in `CHROMA_UNIT`s.
+    pub sum: u64,
+    /// The sum of their squares, in `CHROMA_UNIT`s squared.
+    pub squared_sum: u128,
+    /// The largest chroma.
+    pub maximum: f32,
+}
+
+impl Chroma {
+    /// Add one pixel's chroma.
+    #[inline]
+    fn add(&mut self, value: f32) {
+        let fixed = fixed_chroma(value);
+        self.sum += fixed;
+        self.squared_sum += u128::from(fixed) * u128::from(fixed);
+        if value > self.maximum {
+            self.maximum = value;
+        }
+    }
+
+    /// Add a vector walk's sums, each chroma split as `high * 2^17 + low`:
+    /// `v = high * 2^17 + low` and `v^2 = high^2 * 2^34 + high * low * 2^18 +
+    /// low^2`.
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    #[inline]
+    fn add_split(&mut self, split: Split) {
+        self.sum += (split.high << 17) + split.low;
+        self.squared_sum += (u128::from(split.high_high) << 34)
+            + (u128::from(split.high_low) << 18)
+            + u128::from(split.low_low);
+    }
+}
+
+/// A run of chromas summed in split form, for [`Chroma::add_split`].
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+struct Split {
+    high: u64,
+    low: u64,
+    high_high: u64,
+    high_low: u64,
+    low_low: u64,
+}
 
 /// Rows of an interleaved frame [`sweep_interleaved`] splits at a time, so a
 /// strip's planes are still in the L2 cache when its rows are walked.
@@ -181,8 +228,7 @@ pub(super) fn sweep_interleaved(
     lookup: &LookupTable,
     threshold: u16,
 ) -> Result<(Sweep, bool)> {
-    let mut chromas =
-        vec![([0.0f32; REDUCTION_LANES], [0.0f32; REDUCTION_LANES], 0.0f32); origins.len()];
+    let mut chromas = vec![Chroma::default(); origins.len()];
     let mut hits = vec![0u32; origins.len()];
     let row_bytes = width * channels;
     let mut gray = true;
@@ -241,8 +287,7 @@ pub(super) fn sweep_tiles(
 ) -> Sweep {
     let width = rgb.width();
     let height = rgb.height();
-    let mut chromas =
-        vec![([0.0f32; REDUCTION_LANES], [0.0f32; REDUCTION_LANES], 0.0f32,); origins.len()];
+    let mut chromas = vec![Chroma::default(); origins.len()];
     let mut hits = vec![0u32; origins.len()];
     let mut chroma_time = Duration::ZERO;
     let mut hits_time = Duration::ZERO;
@@ -327,32 +372,17 @@ pub(super) fn tile_hits(
 /// may be unused.
 #[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
 mod scalar {
-    use super::super::REDUCTION_LANES;
-    use super::{chroma_of_squared_4, counts_as_hit, squared_chroma_4};
+    use super::{Chroma, chroma_of_squared_4, counts_as_hit, squared_chroma_4};
     use crate::lookup::LookupTable;
 
-    /// Add one row of chroma to the tile's lane accumulators.
-    pub(super) fn accumulate_row(
-        reds: &[u8],
-        greens: &[u8],
-        blues: &[u8],
-        lanes: &mut [f32; REDUCTION_LANES],
-        squared_lanes: &mut [f32; REDUCTION_LANES],
-        maximum: &mut f32,
-    ) {
-        let mut lane = 0usize;
+    /// Add one row of chroma to the tile's sums.
+    pub(super) fn accumulate_row(reds: &[u8], greens: &[u8], blues: &[u8], chroma: &mut Chroma) {
         for index in 0..reds.len() {
-            let value =
-                chroma_of_squared_4(squared_chroma_4(reds[index], greens[index], blues[index]));
-            lanes[lane] += value;
-            squared_lanes[lane] += value * value;
-            if value > *maximum {
-                *maximum = value;
-            }
-            lane += 1;
-            if lane == REDUCTION_LANES {
-                lane = 0;
-            }
+            chroma.add(chroma_of_squared_4(squared_chroma_4(
+                reds[index],
+                greens[index],
+                blues[index],
+            )));
         }
     }
 
@@ -379,8 +409,7 @@ mod scalar {
 mod neon {
     use std::arch::aarch64::*;
 
-    use super::super::REDUCTION_LANES;
-    use super::{chroma_of_squared_4, counts_as_hit, squared_chroma_4};
+    use super::{Chroma, Split, chroma_of_squared_4, counts_as_hit, squared_chroma_4};
     use crate::lookup::LookupTable;
 
     /// How many pixels one chroma iteration covers.
@@ -429,28 +458,40 @@ mod neon {
         }
     }
 
-    /// Add one row of chroma to the tile's lane accumulators.
+    /// Four chromas as `high * 2^17 + low` in `CHROMA_UNIT`s: `high` is the
+    /// whole part of `v * 2^16` and `low` the fraction left, times `2^17`.
+    /// Every step is exact, and both conversions truncate.
     ///
-    /// SAFETY: `reds`, `greens` and `blues` are the same length, and `lanes`
-    /// and `squared_lanes` are eight wide.
+    /// SAFETY: as [`chroma4`].
+    #[inline]
+    unsafe fn split4(value: float32x4_t) -> (uint32x4_t, uint32x4_t) {
+        unsafe {
+            let scaled = vmulq_n_f32(value, 65536.0);
+            let high = vcvtq_u32_f32(scaled);
+            let fraction = vsubq_f32(scaled, vcvtq_f32_u32(high));
+            (high, vcvtq_u32_f32(vmulq_n_f32(fraction, 131072.0)))
+        }
+    }
+
+    /// Add one row of chroma to the tile's sums.
+    ///
+    /// The `u32` sums hold a row of up to `2^15` pixels, and a tile row is 512.
+    ///
+    /// SAFETY: `reds`, `greens` and `blues` are the same length.
     pub(super) unsafe fn accumulate_row(
         reds: &[u8],
         greens: &[u8],
         blues: &[u8],
-        lanes: &mut [f32; REDUCTION_LANES],
-        squared_lanes: &mut [f32; REDUCTION_LANES],
-        maximum: &mut f32,
+        chroma: &mut Chroma,
     ) {
         unsafe {
             let count = reds.len();
             let mut index = 0usize;
-            // The vector accumulators *are* the lanes: each is loaded from the
-            // lane it belongs to and stored back to it, so lane `i` sums exactly
-            // the values it summed before, in the same order.
-            let mut low = vld1q_f32(lanes.as_ptr());
-            let mut high = vld1q_f32(lanes.as_ptr().add(4));
-            let mut low_squared = vld1q_f32(squared_lanes.as_ptr());
-            let mut high_squared = vld1q_f32(squared_lanes.as_ptr().add(4));
+            let mut high_sum = vdupq_n_u32(0);
+            let mut low_sum = vdupq_n_u32(0);
+            let mut high_high = vdupq_n_u64(0);
+            let mut high_low = vdupq_n_u64(0);
+            let mut low_low = vdupq_n_u64(0);
             // Chroma is never negative, so zero is a valid identity to start from.
             let mut running_maximum = vdupq_n_f32(0.0);
             while index + STEP <= count {
@@ -459,42 +500,42 @@ mod neon {
                 let (blue_low, blue_high) = widen(vld1_u8(blues.as_ptr().add(index)));
                 let squared_low = squared4(red_low, green_low, blue_low);
                 let squared_high = squared4(red_high, green_high, blue_high);
-                // A gray group contributes nothing: every chroma is +0.0, so the
-                // lane sums, the squared sums and the maximum are unchanged by
-                // adding it.  A page of paper and ink is mostly such groups, and
-                // this skips the square root and the division for them without
-                // moving a single bit of the answer.
+                // A gray group adds zero to every sum and cannot raise the
+                // maximum.  A page of paper and ink is mostly such groups, and
+                // this skips the square root and the division for them.
                 if vmaxvq_s32(vorrq_s32(squared_low, squared_high)) == 0 {
                     index += STEP;
                     continue;
                 }
-                let value_low = chroma4(squared_low);
-                let value_high = chroma4(squared_high);
-                low = vaddq_f32(low, value_low);
-                high = vaddq_f32(high, value_high);
-                low_squared = vaddq_f32(low_squared, vmulq_f32(value_low, value_low));
-                high_squared = vaddq_f32(high_squared, vmulq_f32(value_high, value_high));
-                running_maximum = vmaxq_f32(running_maximum, vmaxq_f32(value_low, value_high));
+                for value in [chroma4(squared_low), chroma4(squared_high)] {
+                    let (high, low) = split4(value);
+                    high_sum = vaddq_u32(high_sum, high);
+                    low_sum = vaddq_u32(low_sum, low);
+                    high_high = vmlal_u32(high_high, vget_low_u32(high), vget_low_u32(high));
+                    high_high = vmlal_high_u32(high_high, high, high);
+                    high_low = vmlal_u32(high_low, vget_low_u32(high), vget_low_u32(low));
+                    high_low = vmlal_high_u32(high_low, high, low);
+                    low_low = vmlal_u32(low_low, vget_low_u32(low), vget_low_u32(low));
+                    low_low = vmlal_high_u32(low_low, low, low);
+                    running_maximum = vmaxq_f32(running_maximum, value);
+                }
                 index += STEP;
             }
-            vst1q_f32(lanes.as_mut_ptr(), low);
-            vst1q_f32(lanes.as_mut_ptr().add(4), high);
-            vst1q_f32(squared_lanes.as_mut_ptr(), low_squared);
-            vst1q_f32(squared_lanes.as_mut_ptr().add(4), high_squared);
-            *maximum = maximum.max(vmaxvq_f32(running_maximum));
-            // The remainder is shorter than one group, so it goes one pixel at a
-            // time; `index` is a multiple of eight here, which is the lane the
-            // scalar loop would have used next.
-            let mut lane = 0usize;
+            chroma.add_split(Split {
+                high: u64::from(vaddvq_u32(high_sum)),
+                low: u64::from(vaddvq_u32(low_sum)),
+                high_high: vaddvq_u64(high_high),
+                high_low: vaddvq_u64(high_low),
+                low_low: vaddvq_u64(low_low),
+            });
+            chroma.maximum = chroma.maximum.max(vmaxvq_f32(running_maximum));
+            // The remainder is shorter than one group.
             while index < count {
-                let value =
-                    chroma_of_squared_4(squared_chroma_4(reds[index], greens[index], blues[index]));
-                lanes[lane] += value;
-                squared_lanes[lane] += value * value;
-                if value > *maximum {
-                    *maximum = value;
-                }
-                lane += 1;
+                chroma.add(chroma_of_squared_4(squared_chroma_4(
+                    reds[index],
+                    greens[index],
+                    blues[index],
+                )));
                 index += 1;
             }
         }
@@ -563,19 +604,18 @@ use x86 as vector;
 /// The x86-64 kernels, selected at run time.
 ///
 /// AVX-512 keeps the AVX2 chroma kernel, because a 512-bit square root and
-/// division issue at half the rate of a 256-bit one and the lanes that are
-/// accumulated are eight wide either way.
+/// division issue at half the rate of a 256-bit one.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
 
-    use super::super::REDUCTION_LANES;
     use super::{
-        SMALL_CHROMAS, chroma_of_squared_4, counts_as_hit, small_chromas, squared_chroma_4,
+        Chroma, SMALL_CHROMAS, Split, chroma_of_squared_4, counts_as_hit, small_chromas,
+        squared_chroma_4,
     };
     use crate::lookup::LookupTable;
 
-    /// How many pixels one chroma iteration covers: exactly the eight lanes.
+    /// How many pixels one chroma iteration covers.
     const STEP: usize = 8;
     /// How many pixels one AVX2 spread test covers.
     const WIDE: usize = 32;
@@ -660,23 +700,68 @@ mod x86 {
         _mm_cvtss_f32(one)
     }
 
-    /// Add eight pixels to the lane accumulators.
+    /// One row's running sums, eight lanes of each.
     ///
-    /// A gray group contributes nothing: every chroma is +0.0, so the lane sums,
-    /// the squared sums and the maximum are unchanged by adding it.  A page of
-    /// paper and ink is mostly such groups, and this skips the square root and
-    /// the division for them without moving a single bit of the answer.
+    /// The `u32` sums hold a row of up to `2^15` pixels, and a tile row is 512.
+    struct Sums {
+        high: __m256i,
+        low: __m256i,
+        high_high: __m256i,
+        high_low: __m256i,
+        low_low: __m256i,
+        maximum: __m256,
+    }
+
+    /// The products of the even and of the odd `u32` lanes, summed into
+    /// four `u64`s.
     ///
     /// SAFETY: the CPU has AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn step(
-        squared: __m256i,
-        small: *const f32,
-        sum: &mut __m256,
-        squared_sum: &mut __m256,
-        running_maximum: &mut __m256,
-    ) {
+    unsafe fn products(a: __m256i, b: __m256i) -> __m256i {
+        let even = _mm256_mul_epu32(a, b);
+        let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b));
+        _mm256_add_epi64(even, odd)
+    }
+
+    /// The sum of four `u64` lanes.
+    ///
+    /// SAFETY: the CPU has AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sum_u64(value: __m256i) -> u64 {
+        let mut lanes = [0u64; 4];
+        // SAFETY: `lanes` is 32 bytes.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, value) };
+        lanes.iter().sum()
+    }
+
+    /// The sum of eight `u32` lanes.
+    ///
+    /// SAFETY: the CPU has AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sum_u32(value: __m256i) -> u64 {
+        let mut lanes = [0u32; 8];
+        // SAFETY: `lanes` is 32 bytes.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, value) };
+        lanes.iter().map(|&lane| u64::from(lane)).sum()
+    }
+
+    /// Add eight pixels to the row's sums.
+    ///
+    /// A gray group adds zero to every sum and cannot raise the maximum.  A
+    /// page of paper and ink is mostly such groups, and this skips the square
+    /// root and the division for them.
+    ///
+    /// Each chroma is split as `high * 2^17 + low` in `CHROMA_UNIT`s: `high`
+    /// is the whole part of `v * 2^16` and `low` the fraction left, times
+    /// `2^17`.  Every step is exact, and both conversions truncate.
+    ///
+    /// SAFETY: the CPU has AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn step(squared: __m256i, small: *const f32, sums: &mut Sums) {
         unsafe {
             let all_gray =
                 _mm256_movemask_epi8(_mm256_cmpeq_epi32(squared, _mm256_setzero_si256())) == -1;
@@ -692,19 +777,23 @@ mod x86 {
             } else {
                 chroma8(squared)
             };
-            *sum = _mm256_add_ps(*sum, value);
-            // A product and then a sum: a fused multiply-add would round once.
-            *squared_sum = _mm256_add_ps(*squared_sum, _mm256_mul_ps(value, value));
-            *running_maximum = _mm256_max_ps(*running_maximum, value);
+            let scaled = _mm256_mul_ps(value, _mm256_set1_ps(65536.0));
+            let high = _mm256_cvttps_epi32(scaled);
+            let fraction = _mm256_sub_ps(scaled, _mm256_cvtepi32_ps(high));
+            let low = _mm256_cvttps_epi32(_mm256_mul_ps(fraction, _mm256_set1_ps(131072.0)));
+            sums.high = _mm256_add_epi32(sums.high, high);
+            sums.low = _mm256_add_epi32(sums.low, low);
+            sums.high_high = _mm256_add_epi64(sums.high_high, products(high, high));
+            sums.high_low = _mm256_add_epi64(sums.high_low, products(high, low));
+            sums.low_low = _mm256_add_epi64(sums.low_low, products(low, low));
+            sums.maximum = _mm256_max_ps(sums.maximum, value);
         }
     }
 
     /// The sixteen-pixel loop, returning how many pixels it took.
     ///
     /// The widening of six bytes to i32 is three port-5 operations either way,
-    /// and halving their number per pixel is what AVX-512 buys here.  The two
-    /// halves are still the eight lanes, low then high, so the order of every
-    /// lane's additions is untouched.
+    /// and halving their number per pixel is what AVX-512 buys here.
     ///
     /// SAFETY: AVX-512F, and three slices of one length.
     #[inline]
@@ -714,9 +803,7 @@ mod x86 {
         greens: &[u8],
         blues: &[u8],
         small: *const f32,
-        sum: &mut __m256,
-        squared_sum: &mut __m256,
-        running_maximum: &mut __m256,
+        sums: &mut Sums,
     ) -> usize {
         unsafe {
             let mut index = 0usize;
@@ -726,45 +813,31 @@ mod x86 {
                     load16(greens.as_ptr().add(index)),
                     load16(blues.as_ptr().add(index)),
                 );
-                step(
-                    _mm512_castsi512_si256(squared),
-                    small,
-                    sum,
-                    squared_sum,
-                    running_maximum,
-                );
-                step(
-                    _mm512_extracti64x4_epi64::<1>(squared),
-                    small,
-                    sum,
-                    squared_sum,
-                    running_maximum,
-                );
+                step(_mm512_castsi512_si256(squared), small, sums);
+                step(_mm512_extracti64x4_epi64::<1>(squared), small, sums);
                 index += 16;
             }
             index
         }
     }
 
-    /// Add one row of chroma to the tile's lane accumulators.
+    /// Add one row of chroma to the tile's sums.
     ///
     /// SAFETY: `reds`, `greens` and `blues` are the same length.
     pub(super) unsafe fn accumulate_row(
         reds: &[u8],
         greens: &[u8],
         blues: &[u8],
-        lanes: &mut [f32; REDUCTION_LANES],
-        squared_lanes: &mut [f32; REDUCTION_LANES],
-        maximum: &mut f32,
+        chroma: &mut Chroma,
     ) {
         // SAFETY: each kernel runs only after its feature was detected.
         unsafe {
             if is_x86_feature_detected!("avx512f") {
-                accumulate_row_avx512(reds, greens, blues, lanes, squared_lanes, maximum)
+                accumulate_row_avx512(reds, greens, blues, chroma)
             } else if is_x86_feature_detected!("avx2") {
-                accumulate_row_avx2(reds, greens, blues, lanes, squared_lanes, maximum)
+                accumulate_row_avx2(reds, greens, blues, chroma)
             } else {
-                super::scalar::accumulate_row(reds, greens, blues, lanes, squared_lanes, maximum)
+                super::scalar::accumulate_row(reds, greens, blues, chroma)
             }
         }
     }
@@ -775,24 +848,15 @@ mod x86 {
         reds: &[u8],
         greens: &[u8],
         blues: &[u8],
-        lanes: &mut [f32; REDUCTION_LANES],
-        squared_lanes: &mut [f32; REDUCTION_LANES],
-        maximum: &mut f32,
+        chroma: &mut Chroma,
     ) {
-        unsafe { accumulate::<false>(reds, greens, blues, lanes, squared_lanes, maximum) }
+        unsafe { accumulate::<false>(reds, greens, blues, chroma) }
     }
 
     /// SAFETY: as [`accumulate_row`], with AVX-512F.
     #[target_feature(enable = "avx512f")]
-    unsafe fn accumulate_row_avx512(
-        reds: &[u8],
-        greens: &[u8],
-        blues: &[u8],
-        lanes: &mut [f32; REDUCTION_LANES],
-        squared_lanes: &mut [f32; REDUCTION_LANES],
-        maximum: &mut f32,
-    ) {
-        unsafe { accumulate::<true>(reds, greens, blues, lanes, squared_lanes, maximum) }
+    unsafe fn accumulate_row_avx512(reds: &[u8], greens: &[u8], blues: &[u8], chroma: &mut Chroma) {
+        unsafe { accumulate::<true>(reds, greens, blues, chroma) }
     }
 
     /// The row walk, inlined into its callers so that it is compiled with their
@@ -804,31 +868,23 @@ mod x86 {
         reds: &[u8],
         greens: &[u8],
         blues: &[u8],
-        lanes: &mut [f32; REDUCTION_LANES],
-        squared_lanes: &mut [f32; REDUCTION_LANES],
-        maximum: &mut f32,
+        chroma: &mut Chroma,
     ) {
         unsafe {
             let count = reds.len();
             let mut index = 0usize;
-            // The vector accumulators *are* the lanes: each is loaded from the
-            // lane it belongs to and stored back to it, so lane `i` sums exactly
-            // the values it summed before, in the same order.
-            let mut sum = _mm256_loadu_ps(lanes.as_ptr());
-            let mut squared_sum = _mm256_loadu_ps(squared_lanes.as_ptr());
             // Chroma is never negative, so zero is a valid identity to start from.
-            let mut running_maximum = _mm256_setzero_ps();
+            let mut sums = Sums {
+                high: _mm256_setzero_si256(),
+                low: _mm256_setzero_si256(),
+                high_high: _mm256_setzero_si256(),
+                high_low: _mm256_setzero_si256(),
+                low_low: _mm256_setzero_si256(),
+                maximum: _mm256_setzero_ps(),
+            };
             let small = small_chromas().as_ptr();
             if AVX512 {
-                index = accumulate_wide(
-                    reds,
-                    greens,
-                    blues,
-                    small,
-                    &mut sum,
-                    &mut squared_sum,
-                    &mut running_maximum,
-                );
+                index = accumulate_wide(reds, greens, blues, small, &mut sums);
             }
             while index + STEP <= count {
                 let squared = squared8(
@@ -836,36 +892,23 @@ mod x86 {
                     load8(greens.as_ptr().add(index)),
                     load8(blues.as_ptr().add(index)),
                 );
-                step(
-                    squared,
-                    small,
-                    &mut sum,
-                    &mut squared_sum,
-                    &mut running_maximum,
-                );
+                step(squared, small, &mut sums);
                 index += STEP;
             }
-            _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
-            _mm256_storeu_ps(squared_lanes.as_mut_ptr(), squared_sum);
-            *maximum = maximum.max(horizontal_max(running_maximum));
-            // The remainder is shorter than one group, so it goes one pixel at a
-            // time; `index` is a multiple of eight here, which is the lane the
-            // scalar loop would have used next.
-            let mut lane = 0usize;
+            chroma.add_split(Split {
+                high: sum_u32(sums.high),
+                low: sum_u32(sums.low),
+                high_high: sum_u64(sums.high_high),
+                high_low: sum_u64(sums.high_low),
+                low_low: sum_u64(sums.low_low),
+            });
+            chroma.maximum = chroma.maximum.max(horizontal_max(sums.maximum));
+            // The remainder is shorter than one group.
             while index < count {
                 let squared = squared_chroma_4(reds[index], greens[index], blues[index]);
-                if squared == 0 {
-                    lane += 1;
-                    index += 1;
-                    continue;
+                if squared != 0 {
+                    chroma.add(chroma_of_squared_4(squared));
                 }
-                let value = chroma_of_squared_4(squared);
-                lanes[lane] += value;
-                squared_lanes[lane] += value * value;
-                if value > *maximum {
-                    *maximum = value;
-                }
-                lane += 1;
                 index += 1;
             }
         }
@@ -1035,7 +1078,7 @@ mod x86 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MASK_HIT_CAP, REDUCTION_LANES, chroma};
+    use super::super::{CHROMA_UNIT, MASK_HIT_CAP, chroma};
     use super::*;
 
     /// The integer chroma is a rewriting of the `f32` one, not an
@@ -1136,22 +1179,11 @@ mod tests {
         blues: &[u8],
         lookup: &LookupTable,
         threshold: u16,
-    ) -> ([f32; REDUCTION_LANES], [f32; REDUCTION_LANES], f32, u32) {
-        let mut lanes = [0.0f32; REDUCTION_LANES];
-        let mut squared_lanes = [0.0f32; REDUCTION_LANES];
-        let mut maximum = 0.0f32;
-        scalar::accumulate_row(
-            row,
-            greens,
-            blues,
-            &mut lanes,
-            &mut squared_lanes,
-            &mut maximum,
-        );
+    ) -> (Chroma, u32) {
+        let mut chroma = Chroma::default();
+        scalar::accumulate_row(row, greens, blues, &mut chroma);
         (
-            lanes,
-            squared_lanes,
-            maximum,
+            chroma,
             scalar::row_hits(row, greens, blues, lookup, threshold),
         )
     }
@@ -1163,24 +1195,15 @@ mod tests {
         blues: &[u8],
         lookup: &LookupTable,
         threshold: u16,
-    ) -> ([f32; REDUCTION_LANES], [f32; REDUCTION_LANES], f32, u32) {
-        let mut lanes = [0.0f32; REDUCTION_LANES];
-        let mut squared_lanes = [0.0f32; REDUCTION_LANES];
-        let mut maximum = 0.0f32;
+    ) -> (Chroma, u32) {
+        let mut chroma = Chroma::default();
         // SAFETY: NEON is part of the aarch64 baseline, and the x86 module
         // detects what its kernels need.
         unsafe {
-            vector::accumulate_row(
-                row,
-                greens,
-                blues,
-                &mut lanes,
-                &mut squared_lanes,
-                &mut maximum,
-            );
+            vector::accumulate_row(row, greens, blues, &mut chroma);
         }
         let hits = unsafe { vector::row_hits(row, greens, blues, lookup, threshold) };
-        (lanes, squared_lanes, maximum, hits)
+        (chroma, hits)
     }
 
     /// The AVX2 kernels, which the dispatcher skips on an AVX-512 host.
@@ -1191,26 +1214,17 @@ mod tests {
         blues: &[u8],
         lookup: &LookupTable,
         threshold: u16,
-    ) -> Option<([f32; REDUCTION_LANES], [f32; REDUCTION_LANES], f32, u32)> {
+    ) -> Option<(Chroma, u32)> {
         if !is_x86_feature_detected!("avx2") {
             return None;
         }
-        let mut lanes = [0.0f32; REDUCTION_LANES];
-        let mut squared_lanes = [0.0f32; REDUCTION_LANES];
-        let mut maximum = 0.0f32;
+        let mut chroma = Chroma::default();
         // SAFETY: AVX2 was detected and the rows are one length.
         let hits = unsafe {
-            x86::accumulate_row_avx2(
-                row,
-                greens,
-                blues,
-                &mut lanes,
-                &mut squared_lanes,
-                &mut maximum,
-            );
+            x86::accumulate_row_avx2(row, greens, blues, &mut chroma);
             x86::row_hits_avx2(row, greens, blues, lookup, threshold)
         };
-        Some((lanes, squared_lanes, maximum, hits))
+        Some((chroma, hits))
     }
 
     /// The vector kernels have to reproduce the scalar ones bit for bit, on
@@ -1231,27 +1245,10 @@ mod tests {
                 for kind in 0..3u8 {
                     let (reds, greens, blues) = rows(kind, length, 0x2468_1357_9abc_def0);
                     for threshold in thresholds {
-                        let (lanes, squared, maximum, hits) =
-                            lanes_of(&reds, &greens, &blues, lookup, threshold);
-                        let (vector, vector_squared, vector_maximum, vector_hits) =
+                        let (sums, hits) = lanes_of(&reds, &greens, &blues, lookup, threshold);
+                        let (vector, vector_hits) =
                             vector_lanes_of(&reds, &greens, &blues, lookup, threshold);
-                        for lane in 0..REDUCTION_LANES {
-                            assert_eq!(
-                                vector[lane].to_bits(),
-                                lanes[lane].to_bits(),
-                                "lane {lane} of a {length} pixel row of kind {kind}"
-                            );
-                            assert_eq!(
-                                vector_squared[lane].to_bits(),
-                                squared[lane].to_bits(),
-                                "squared lane {lane} of a {length} pixel row of kind {kind}"
-                            );
-                        }
-                        assert_eq!(
-                            vector_maximum.to_bits(),
-                            maximum.to_bits(),
-                            "maximum of a {length} pixel row of kind {kind}"
-                        );
+                        assert_eq!(vector, sums, "sums of a {length} pixel row of kind {kind}");
                         assert_eq!(
                             vector_hits, hits,
                             "hits in a {length} pixel row of kind {kind} at threshold {threshold}"
@@ -1261,7 +1258,7 @@ mod tests {
                         {
                             assert_eq!(
                                 avx2,
-                                (lanes, squared, maximum, hits),
+                                (sums, hits),
                                 "AVX2 on a {length} pixel row of kind {kind} at threshold {threshold}"
                             );
                         }
@@ -1317,10 +1314,7 @@ mod tests {
             };
             assert_eq!(capped(&fused.hits), capped(&timed.hits), "kind {kind}");
             most = most.max(*timed.hits.iter().max().unwrap());
-            for (a, b) in fused.chromas.iter().zip(&timed.chromas) {
-                assert_eq!(a.0.map(f32::to_bits), b.0.map(f32::to_bits));
-                assert_eq!(a.2.to_bits(), b.2.to_bits());
-            }
+            assert_eq!(fused.chromas, timed.chromas, "kind {kind}");
         }
         assert!(most >= MASK_HIT_CAP, "a fixture must reach the cap: {most}");
     }
@@ -1373,40 +1367,57 @@ mod tests {
             .expect("strips");
             assert_eq!(gray, kind == 2, "kind {kind}");
             assert_eq!(strips.hits, whole.hits, "kind {kind}");
-            for (a, b) in strips.chromas.iter().zip(&whole.chromas) {
-                assert_eq!(a.0.map(f32::to_bits), b.0.map(f32::to_bits));
-                assert_eq!(a.1.map(f32::to_bits), b.1.map(f32::to_bits));
-                assert_eq!(a.2.to_bits(), b.2.to_bits());
-            }
+            assert_eq!(strips.chromas, whole.chromas, "kind {kind}");
         }
     }
 
-    /// A row that is not a whole number of vectors long still adds into the
-    /// lanes the scalar loop would have used.
+    /// Every reachable chroma is a whole number of `CHROMA_UNIT`s that fits
+    /// the split the vector kernels use, so the sums lose nothing.
     #[test]
-    fn every_lane_sums_its_own_subsequence() {
+    fn every_chroma_is_a_whole_number_of_units() {
+        for squared in 0..crate::ogsov::HISTOGRAM_LEN as i32 {
+            let value = chroma_of_squared_4(squared);
+            let fixed = fixed_chroma(value);
+            assert_eq!(
+                fixed as f64 * CHROMA_UNIT,
+                value as f64,
+                "squared {squared}"
+            );
+            assert!(fixed <= 1 << 33, "squared {squared}");
+            // The vector split: `high` the whole part of `v * 2^16`, `low` the
+            // rest times `2^17`, both computed in `f32`.
+            let scaled = value * 65536.0;
+            let high = scaled as u32;
+            let low = ((scaled - high as f32) * 131072.0) as u32;
+            assert!(low < 1 << 17, "squared {squared}");
+            assert_eq!(
+                (u64::from(high) << 17) + u64::from(low),
+                fixed,
+                "squared {squared}"
+            );
+        }
+    }
+
+    /// The sums are the exact sums of the chromas, whatever the row length.
+    #[test]
+    fn the_sums_are_exact() {
         let lookup = sparse_lookup();
         for length in [0usize, 1, 7, 8, 9, 16, 17, 40, 512, 513] {
             let (reds, greens, blues) = rows(0, length, 99);
-            let (lanes, _, maximum, _) =
-                lanes_of(&reds, &greens, &blues, &lookup, lookup.min_spread());
-            // Lane `i` takes pixel `i`, then every eighth pixel after it, in
-            // that order -- the same expectation the scalar loop was written
-            // against, summed here without going through it.
-            for (lane, value) in lanes.iter().enumerate() {
-                let mut want = 0.0f32;
-                let mut index = lane;
-                while index < length {
-                    want += chroma(reds[index], greens[index], blues[index]);
-                    index += REDUCTION_LANES;
-                }
-                assert_eq!(value.to_bits(), want.to_bits(), "lane {lane} of {length}");
-            }
-            let want_maximum = (0..length)
+            let (sums, _) = lanes_of(&reds, &greens, &blues, &lookup, lookup.min_spread());
+            let values: Vec<f32> = (0..length)
                 .map(|index| chroma(reds[index], greens[index], blues[index]))
-                .fold(0.0f32, f32::max);
+                .collect();
+            let want: u64 = values.iter().map(|&value| fixed_chroma(value)).sum();
+            let want_squared: u128 = values
+                .iter()
+                .map(|&value| u128::from(fixed_chroma(value)).pow(2))
+                .sum();
+            assert_eq!(sums.sum, want, "sum of {length}");
+            assert_eq!(sums.squared_sum, want_squared, "squared sum of {length}");
+            let want_maximum = values.iter().copied().fold(0.0f32, f32::max);
             assert_eq!(
-                maximum.to_bits(),
+                sums.maximum.to_bits(),
                 want_maximum.to_bits(),
                 "maximum of {length}"
             );

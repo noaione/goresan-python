@@ -13,6 +13,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - OGSOX color detection is about 10% faster, with identical results.
 - Color detection splits RGB and RGBA pages with AVX2 on x86-64, which cuts
   about 2.8 ms from every 2000x1404 page for both models.
+- OGSOX sums each tile's chroma exactly instead of in float32.  A flat colour
+  area no longer decides the page by rounding: before, `(8, 252, 48)` beside
+  gray screentone scored +5 and `(9, 252, 48)` scored -4.5.  Scores on real
+  pages move by less than 0.01, and OGSOX costs about 15% more time.  The
+  Vulkan path still sums in float32 and can differ slightly from the CPU.
 
 ## [0.0.3] - 2026-12-14
 

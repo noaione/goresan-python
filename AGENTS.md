@@ -70,7 +70,8 @@ cd crates/goresan && ../../.venv/bin/maturin develop --features vulkan && ../../
 - SIMD is chosen at run time on x86-64, with NEON on aarch64 and a scalar
   fallback. never force target features in cargo config.
 - the float32 reduction order decides results: keep the seam reducer's lanes and
-  tails, and OGSOX's eight accumulators per tile. no fused multiply-add.
+  tails. no fused multiply-add. OGSOX's tile sums are exact integers
+  (`CHROMA_UNIT`), so their order is free; keep them exact.
 - keep Pillow's resize pass order and rounding and the mirrored Gaussian blur in
   spread detection, and the little-endian float32 edge bands.
 - `spreads.load_features` must keep reading `mangaspreads` and `genga-panel`

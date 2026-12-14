@@ -260,11 +260,20 @@ impl Device {
     }
 }
 
+// shortcut: the shader still sums `f32` lanes, so these sums carry its
+// rounding and the GPU no longer matches the CPU's exact ones bit for bit;
+// move the shader to integer sums to restore parity.
 fn tile_aggregates(words: &[u32; 32]) -> TileAggregates {
     let lanes = words.as_chunks::<4>().0;
+    let total = |field: usize| {
+        lanes
+            .iter()
+            .map(|lane| f64::from(f32::from_bits(lane[field])))
+            .sum::<f64>()
+    };
     TileAggregates {
-        lanes: std::array::from_fn(|lane| f32::from_bits(lanes[lane][0])),
-        squared_lanes: std::array::from_fn(|lane| f32::from_bits(lanes[lane][1])),
+        sum: (total(0) / ogsox::CHROMA_UNIT).round() as u64,
+        squared_sum: (total(1) / (ogsox::CHROMA_UNIT * ogsox::CHROMA_UNIT)).round() as u128,
         maximum: f32::from_bits(lanes.iter().map(|lane| lane[2]).max().unwrap_or(0)),
         hits: lanes.iter().map(|lane| lane[3]).sum(),
     }

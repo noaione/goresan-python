@@ -22,9 +22,11 @@ tiling):
 * labels matched on every fixture for both models;
 * OGSOV confidence agreed with the reference within float32 accumulation noise
   (≤ 1e-5 absolute);
-* OGSOX's signed score agreed with both the full ONNX graph and the
-  fast-feature reference within 1e-5 (the port follows the graph's own
-  eight-lane reduction, so it lands on one or the other depending on the tile).
+* OGSOX's signed score agreed with the full ONNX graph on CPU within 1e-2 on
+  real pages, with the same labels.  The port sums each tile exactly instead
+  of following the graph's `float32` reduction, whose rounding residue is the
+  `std` feature on a flat tile and can flip a page on a one-step colour
+  change; on such pages it agrees with ONNX Runtime on the GPU instead.
 
 ## Benchmarks
 

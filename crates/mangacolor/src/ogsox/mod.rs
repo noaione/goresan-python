@@ -55,43 +55,29 @@ pub const C3_SCALE: f32 = 0.998_046_875;
 /// beats per-tile recomputation.
 pub const DENSE_THRESHOLD: f64 = 0.2;
 
-/// The number of float32 accumulators the graph's reduction kernel keeps.
+/// Every clipped chroma is a whole number of these: `2^-33`.
 ///
-/// The canonical oracle reduces 262,144 values per tile, and that reduction's
-/// order is observable: on a constant-colour tile the graph's own `mean_1`
-/// differs from the mathematically exact value by ~1.5e-4, and `std` — derived
-/// from the cancellation `mean_1 - mean * mean` — is only zero when the
-/// reduction is exact.  Summing in `f64` therefore does *not* reproduce the
-/// oracle: it changes `10 * clamp(2 * std, 0, 1)` from about 0.45 to 0 on a
-/// solid page and moves the score by 1.5, which is the difference between
-/// confidence 100 and confidence 70.
+/// A chroma is `0` or an `f32` in `[2^-10, 1]` (the smallest nonzero one is
+/// `0.5 / 285`), and an `f32` that large has no bits below `2^-33`.  So a
+/// tile's sum of chromas is an integer in this unit, below `2^51`, and its sum
+/// of squared chromas an integer in this unit squared, below `2^84`.
 ///
-/// `tests/measure_reduction.py` established that the graph accumulates
-/// eight lanes, one element per lane in row-major order, and combines them as
-/// a tree; that model reproduced every probed tile bit-exactly (10 of 10
-/// fixture and synthetic tiles, `mean` and `mean_1` both).
-///
-/// This is deliberately the reference host's kernel shape rather than a
-/// portability promise: a host where ONNX Runtime used a different lane count
-/// would round degenerate tiles differently.  Labels are unaffected by that;
-/// confidences near a rounding boundary could differ, which the parity harness
-/// reports explicitly rather than assuming.
-const REDUCTION_LANES: usize = 8;
+/// Sums kept as those integers are exact, which is the point: the graph's own
+/// `float32` reduction leaves a rounding residue whose size depends on the
+/// order it adds in, and on a flat tile that residue *is* the `std` feature.
+/// The ONNX CPU kernel, a GPU and an `f64` sum each round differently there,
+/// and a one-step colour change can flip a page from +5 to -4.5 on the CPU
+/// kernel alone.  Exact sums make a flat tile's spread exactly zero, give
+/// every SIMD path and every walk order the same features, and agree with
+/// the CPU kernel to within `1e-2` of score on real pages.
+pub const CHROMA_UNIT: f64 = 1.0 / (1u64 << 33) as f64;
 
-/// Combine the lane accumulators the way the graph's kernel does.
-///
-/// The order is the 256-bit horizontal add the reference kernel performs:
-/// fold the upper half of the accumulator vector onto the lower half, then
-/// reduce the four folded values pairwise.
+/// A clipped chroma in [`CHROMA_UNIT`]s, exactly.
 #[inline]
-fn reduce_lanes(lanes: &[f32; REDUCTION_LANES]) -> f32 {
-    let folded = [
-        lanes[0] + lanes[4],
-        lanes[1] + lanes[5],
-        lanes[2] + lanes[6],
-        lanes[3] + lanes[7],
-    ];
-    (folded[0] + folded[1]) + (folded[2] + folded[3])
+#[must_use]
+pub fn fixed_chroma(value: f32) -> u64 {
+    // Scaling by a power of two is exact, and the product is a whole number.
+    (value as f64 * (1u64 << 33) as f64) as u64
 }
 
 /// Tile start offsets along one axis, reproducing `np.round(np.linspace(0,
@@ -371,22 +357,15 @@ pub(crate) fn extract_interleaved(
 /// Store every tile's aggregates from a finished sweep.
 fn store_sweep(scratch: &mut OgsoxScratch, sweep: &simd::Sweep) {
     for tile in 0..scratch.origins.len() {
-        // Per-tile aggregates, accumulated exactly the way the graph's own
-        // reduction kernel does: eight float32 accumulators fed one element
-        // per lane in row-major order, then combined as a tree.  See
-        // `REDUCTION_LANES` for why the lane count and combine order are part
-        // of the port rather than an implementation detail.  The row walk
-        // itself lives in `simd`, which does it a vector at a time on
-        // aarch64 and x86-64 and one pixel at a time anywhere else; both
-        // produce these values identically.
-        let (lanes, squared_lanes, maximum) = sweep.chromas[tile];
-        let hits = sweep.hits[tile];
-
+        // Exact integer sums: see `CHROMA_UNIT`.  The row walk itself lives
+        // in `simd`, a vector at a time on aarch64 and x86-64 and one pixel at
+        // a time anywhere else; both produce these values identically.
+        let chroma = sweep.chromas[tile];
         let aggregates = TileAggregates {
-            lanes,
-            squared_lanes,
-            maximum,
-            hits,
+            sum: chroma.sum,
+            squared_sum: chroma.squared_sum,
+            maximum: chroma.maximum,
+            hits: sweep.hits[tile],
         };
         scratch.store_tile(tile, &aggregates);
     }
@@ -399,11 +378,10 @@ fn store_sweep(scratch: &mut OgsoxScratch, sweep: &simd::Sweep) {
 /// nothing else.
 #[derive(Debug, Clone, Copy)]
 pub struct TileAggregates {
-    /// The tile's eight chroma lane sums, filled one pixel per lane in
-    /// row-major order.
-    pub lanes: [f32; REDUCTION_LANES],
-    /// The same lanes, for the squared chroma.
-    pub squared_lanes: [f32; REDUCTION_LANES],
+    /// The sum of the tile's clipped chromas, in [`CHROMA_UNIT`]s.
+    pub sum: u64,
+    /// The sum of their squares, in [`CHROMA_UNIT`]s squared.
+    pub squared_sum: u128,
     /// The largest clipped chroma in the tile.
     pub maximum: f32,
     /// How many pixels were lookup hits.  Only `min(hits, MASK_HIT_CAP)` is
@@ -428,24 +406,32 @@ pub struct TileStatistics {
 
 /// Reduce one tile's aggregates to its nine features.
 ///
-/// This is the graph's own reduction: the lanes are folded the way the
-/// reference kernel folds them, and the nine values are clipped to `[0, 1]`
-/// after they are assembled rather than one at a time.
+/// The statistics are the graph's, taken in `f64` from the exact sums, and the
+/// nine values are clipped to `[0, 1]` after they are assembled rather than
+/// one at a time.
 #[must_use]
 pub fn tile_features(aggregates: &TileAggregates) -> ([f32; OGSOX_FEATURES], TileStatistics) {
-    let sum_3 = reduce_lanes(&aggregates.lanes);
-    let sum_2 = reduce_lanes(&aggregates.squared_lanes);
-    let mean = sum_3 / TILE_PIXELS;
-    let mean_1 = sum_2 / TILE_PIXELS;
-    let variance = mean_1 - mean * mean;
-    let std = variance.max(0.0).sqrt();
+    let pixels = (TILE * TILE) as u128;
+    let (sum, squared_sum) = (aggregates.sum as u128, aggregates.squared_sum);
+    // `n * sum(v^2) - sum(v)^2` in whole units: never negative for exact sums
+    // (Cauchy-Schwarz, with the graph dividing even a partial tile by the full
+    // `n`), and zero on a flat tile.  Both terms are below `2^102`.  Sums
+    // collected elsewhere may be rounded, hence the saturation.
+    let spread = (pixels * squared_sum).saturating_sub(sum * sum);
+    let unit_squared = CHROMA_UNIT * CHROMA_UNIT;
+    let pixels = pixels as f64;
+    let sum = sum as f64 * CHROMA_UNIT;
+    let squared_sum = squared_sum as f64 * unit_squared;
+    let mean = sum / pixels;
+    let mean_1 = squared_sum / pixels;
+    let std = (spread as f64 * unit_squared / (pixels * pixels)).sqrt();
     let root_mean_square = mean_1.sqrt();
-    let ratio = if sum_3 > 0.0 {
-        sum_2.sqrt() / sum_3
+    let ratio = if sum > 0.0 {
+        squared_sum.sqrt() / sum
     } else {
         0.0
     };
-    let c3 = ((ratio - C3_OFFSET) / C3_SCALE).clamp(0.0, 1.0);
+    let c3 = ((ratio - C3_OFFSET as f64) / C3_SCALE as f64).clamp(0.0, 1.0);
     let hits = aggregates.hits as f32;
     let mask_ratios = [
         hits.min(2.0) / 2.0,
@@ -455,21 +441,21 @@ pub fn tile_features(aggregates: &TileAggregates) -> ([f32; OGSOX_FEATURES], Til
     ];
 
     let mut features = [0.0f32; OGSOX_FEATURES];
-    features[0] = mean * 10.0;
-    features[1] = (2.0 * std).clamp(0.0, 1.0) * 10.0;
-    features[2] = root_mean_square * 10.0;
+    features[0] = (mean * 10.0) as f32;
+    features[1] = ((2.0 * std).clamp(0.0, 1.0) * 10.0) as f32;
+    features[2] = (root_mean_square * 10.0) as f32;
     features[3] = aggregates.maximum * 10.0;
-    features[4] = c3 * 100.0;
+    features[4] = (c3 * 100.0) as f32;
     features[5..].copy_from_slice(&mask_ratios);
     for value in features.iter_mut() {
         *value = value.clamp(0.0, 1.0);
     }
 
     let statistics = TileStatistics {
-        mean,
-        mean_1,
+        mean: mean as f32,
+        mean_1: mean_1 as f32,
         maximum: aggregates.maximum,
-        ratio,
+        ratio: ratio as f32,
         mask_ratios,
     };
     (features, statistics)
@@ -682,6 +668,26 @@ impl OgsoxPrediction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flat tile has no spread, whatever its colour: the sums are exact,
+    /// so `n * sum(v^2) - sum(v)^2` cancels to zero.
+    #[test]
+    fn a_flat_tile_has_exactly_zero_std() {
+        for (red, green, blue) in [(8, 252, 48), (9, 252, 48), (255, 0, 0), (0, 0, 255)] {
+            let value = chroma(red, green, blue);
+            let fixed = fixed_chroma(value);
+            let pixels = (TILE * TILE) as u64;
+            let aggregates = TileAggregates {
+                sum: fixed * pixels,
+                squared_sum: u128::from(fixed).pow(2) * u128::from(pixels),
+                maximum: value,
+                hits: 0,
+            };
+            let (features, statistics) = tile_features(&aggregates);
+            assert_eq!(features[1], 0.0, "({red}, {green}, {blue})");
+            assert_eq!(statistics.mean, value, "({red}, {green}, {blue})");
+        }
+    }
 
     #[test]
     fn small_pages_produce_exactly_one_tile() {
