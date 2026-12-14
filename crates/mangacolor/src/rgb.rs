@@ -276,8 +276,9 @@ impl PlanarScratch {
 ///
 /// The channel split is the one pass every caller pays, so aarch64 does it with
 /// the `vld3q`/`vld4q` structure loads (sixteen pixels per instruction, and the
-/// gray comparison rides along in vector registers); elsewhere the portable
-/// loop below is the definition.
+/// gray comparison rides along in vector registers) and x86-64 with AVX2 byte
+/// shuffles where the CPU has them; elsewhere the portable loop below is the
+/// definition.
 fn split_channels(
     pixels: &[u8],
     channels: usize,
@@ -290,6 +291,11 @@ fn split_channels(
     // SAFETY: NEON is part of the aarch64 baseline, and the caller checked that
     // `pixels` holds `count * channels` bytes while the planes hold `count`.
     return unsafe { neon::split(pixels, channels, count, red, green, blue) };
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected, and the lengths are the caller's, as above.
+        return unsafe { x86::split(pixels, channels, count, red, green, blue) };
+    }
     #[cfg(not(target_arch = "aarch64"))]
     scalar::split(pixels, channels, count, red, green, blue)
 }
@@ -393,6 +399,195 @@ mod neon {
     }
 }
 
+/// The x86-64 split: AVX2 byte shuffles de-interleave thirty-two pixels at a
+/// time.
+///
+/// `pshufb` only moves bytes within a 128-bit lane, so each lane is handed its
+/// own sixteen pixels: the low lane the first forty-eight (or sixty-four) bytes
+/// of the group, the high lane the next.  Within a lane it is the SSSE3 split:
+/// one shuffle per input chunk and channel, OR-ed together.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// The shuffle that gathers `channel` of the sixteen RGB pixels a lane
+    /// holds from that lane's `chunk`-th sixteen bytes; bytes that come from
+    /// another chunk are zeroed (`0x80`).
+    const fn rgb_mask(channel: usize, chunk: usize) -> [u8; 16] {
+        let mut mask = [0x80u8; 16];
+        let mut pixel = 0;
+        while pixel < 16 {
+            let byte = pixel * 3 + channel;
+            if byte / 16 == chunk {
+                mask[pixel] = (byte % 16) as u8;
+            }
+            pixel += 1;
+        }
+        mask
+    }
+
+    /// Both lanes shuffle the same way.
+    const fn lanes(mask: [u8; 16]) -> [u8; 32] {
+        let mut wide = [0u8; 32];
+        let mut index = 0;
+        while index < 16 {
+            wide[index] = mask[index];
+            wide[index + 16] = mask[index];
+            index += 1;
+        }
+        wide
+    }
+
+    const RGB_MASKS: [[[u8; 32]; 3]; 3] = {
+        let mut masks = [[[0u8; 32]; 3]; 3];
+        let mut channel = 0;
+        while channel < 3 {
+            let mut chunk = 0;
+            while chunk < 3 {
+                masks[channel][chunk] = lanes(rgb_mask(channel, chunk));
+                chunk += 1;
+            }
+            channel += 1;
+        }
+        masks
+    };
+
+    /// Within a lane: the four pixels' reds, then greens, blues and alphas.
+    const RGBA_MASK: [u8; 32] = lanes([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]);
+
+    /// Two sixteen-byte loads, `low` into the low lane.
+    ///
+    /// SAFETY: AVX2, and sixteen readable bytes at each pointer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pair(low: *const u8, high: *const u8) -> __m256i {
+        unsafe {
+            _mm256_set_m128i(
+                _mm_loadu_si128(high as *const __m128i),
+                _mm_loadu_si128(low as *const __m128i),
+            )
+        }
+    }
+
+    /// SAFETY: AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mask(bytes: &[u8; 32]) -> __m256i {
+        unsafe { _mm256_loadu_si256(bytes.as_ptr() as *const __m256i) }
+    }
+
+    /// Split the interleaved pixels; see the module caller.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2, `pixels` holds `count * channels` bytes and each plane
+    /// holds `count`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn split(
+        pixels: &[u8],
+        channels: usize,
+        count: usize,
+        red: &mut [u8],
+        green: &mut [u8],
+        blue: &mut [u8],
+    ) -> bool {
+        unsafe {
+            let source = pixels.as_ptr();
+            let mut index = 0usize;
+            // Every byte of a gray group compares equal; the lanes are ANDed
+            // and read once at the end.
+            let mut gray = _mm256_set1_epi8(-1);
+            if channels == 4 {
+                let shuffle = mask(&RGBA_MASK);
+                // Per lane `[r r r r g g g g b b b b a a a a]`, then the dwords
+                // gathered into `[r8 g8 b8 a8]` as four quadwords.
+                let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                let gather = |offset: usize| {
+                    let block = _mm256_loadu_si256(source.add(offset) as *const __m256i);
+                    _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(block, shuffle), order)
+                };
+                while index + 32 <= count {
+                    let base = index * 4;
+                    let (v0, v1, v2, v3) = (
+                        gather(base),
+                        gather(base + 32),
+                        gather(base + 64),
+                        gather(base + 96),
+                    );
+                    // `[r0 r1 | b0 b1]` and `[g0 g1 | a0 a1]`, then the halves
+                    // of both pairs recombined into whole planes.
+                    let (rb01, ga01) =
+                        (_mm256_unpacklo_epi64(v0, v1), _mm256_unpackhi_epi64(v0, v1));
+                    let (rb23, ga23) =
+                        (_mm256_unpacklo_epi64(v2, v3), _mm256_unpackhi_epi64(v2, v3));
+                    let r = _mm256_permute2x128_si256::<0x20>(rb01, rb23);
+                    let b = _mm256_permute2x128_si256::<0x31>(rb01, rb23);
+                    let g = _mm256_permute2x128_si256::<0x20>(ga01, ga23);
+                    _mm256_storeu_si256(red.as_mut_ptr().add(index) as *mut __m256i, r);
+                    _mm256_storeu_si256(green.as_mut_ptr().add(index) as *mut __m256i, g);
+                    _mm256_storeu_si256(blue.as_mut_ptr().add(index) as *mut __m256i, b);
+                    gray = _mm256_and_si256(
+                        gray,
+                        _mm256_and_si256(_mm256_cmpeq_epi8(r, g), _mm256_cmpeq_epi8(g, b)),
+                    );
+                    index += 32;
+                }
+            } else {
+                let m = |channel: usize, chunk: usize| mask(&RGB_MASKS[channel][chunk]);
+                let (r0, r1, r2) = (m(0, 0), m(0, 1), m(0, 2));
+                let (g0, g1, g2) = (m(1, 0), m(1, 1), m(1, 2));
+                let (b0, b1, b2) = (m(2, 0), m(2, 1), m(2, 2));
+                let gather = |c0, c1, c2, m0, m1, m2| {
+                    _mm256_or_si256(
+                        _mm256_or_si256(_mm256_shuffle_epi8(c0, m0), _mm256_shuffle_epi8(c1, m1)),
+                        _mm256_shuffle_epi8(c2, m2),
+                    )
+                };
+                while index + 32 <= count {
+                    // Pixels `index..index + 16` in the low lanes, the next
+                    // sixteen in the high ones.
+                    let base = source.add(index * 3);
+                    let c0 = pair(base, base.add(48));
+                    let c1 = pair(base.add(16), base.add(64));
+                    let c2 = pair(base.add(32), base.add(80));
+                    let r = gather(c0, c1, c2, r0, r1, r2);
+                    let g = gather(c0, c1, c2, g0, g1, g2);
+                    let b = gather(c0, c1, c2, b0, b1, b2);
+                    _mm256_storeu_si256(red.as_mut_ptr().add(index) as *mut __m256i, r);
+                    _mm256_storeu_si256(green.as_mut_ptr().add(index) as *mut __m256i, g);
+                    _mm256_storeu_si256(blue.as_mut_ptr().add(index) as *mut __m256i, b);
+                    gray = _mm256_and_si256(
+                        gray,
+                        _mm256_and_si256(_mm256_cmpeq_epi8(r, g), _mm256_cmpeq_epi8(g, b)),
+                    );
+                    index += 32;
+                }
+            }
+            let mut all_gray = _mm256_movemask_epi8(gray) == -1;
+            // A tail shorter than one group goes one pixel at a time.
+            while index < count {
+                let base = index * channels;
+                let (r, g, b) = (
+                    *pixels.get_unchecked(base),
+                    *pixels.get_unchecked(base + 1),
+                    *pixels.get_unchecked(base + 2),
+                );
+                *red.get_unchecked_mut(index) = r;
+                *green.get_unchecked_mut(index) = g;
+                *blue.get_unchecked_mut(index) = b;
+                all_gray &= r == g && g == b;
+                index += 1;
+            }
+            all_gray
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+use neon as vector;
+#[cfg(all(test, target_arch = "x86_64"))]
+use x86 as vector;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,8 +662,12 @@ mod tests {
     }
 
     #[test]
-    fn the_neon_split_matches_the_scalar_one() {
-        #[cfg(target_arch = "aarch64")]
+    fn the_vector_split_matches_the_scalar_one() {
+        #[cfg(target_arch = "x86_64")]
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             for channels in [3usize, 4] {
                 for (count, seed) in [
@@ -519,7 +718,7 @@ mod tests {
                     );
                     // SAFETY: the buffers hold exactly `count` pixels x `channels`.
                     let got = unsafe {
-                        super::neon::split(
+                        super::vector::split(
                             &pixels,
                             channels,
                             count,
@@ -556,6 +755,14 @@ mod tests {
             })
             .collect();
         planes.adopt(&rgba, 17, 4, 4).expect("gray frame");
+        assert!(planes.is_gray());
+        let rgb: Vec<u8> = (0..3 * 257)
+            .flat_map(|index| {
+                let value = (index * 7) as u8;
+                [value, value, value]
+            })
+            .collect();
+        planes.adopt(&rgb, 257, 3, 3).expect("gray rgb frame");
         assert!(planes.is_gray());
         planes
             .adopt(&[1, 2, 3, 255], 1, 1, 4)

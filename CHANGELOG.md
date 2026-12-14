@@ -11,6 +11,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - OGSOV color detection is about four times faster on aarch64, with identical
   results.
 - OGSOX color detection is about 10% faster, with identical results.
+- Color detection splits RGB and RGBA pages with AVX2 on x86-64, which cuts
+  about 2.8 ms from every 2000x1404 page for both models.
 
 ## [0.0.3] - 2026-12-14
 
