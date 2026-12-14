@@ -127,6 +127,29 @@ pub fn detect_ogsov(
     OGSOV_SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(OgsovSession::new);
+        let frame = width.checked_mul(height).filter(|&count| {
+            (channels == 3 || channels == 4)
+                && count.checked_mul(channels) == Some(pixels.len())
+                && (ogsov::MIN_PIXELS..=u32::MAX as u64).contains(&(count as u64))
+        });
+        if frame.is_some() {
+            let OgsovSession { scratch, planes } = session;
+            let features = ogsov::extract_interleaved(
+                pixels,
+                width,
+                height,
+                channels,
+                &model.lookup,
+                scratch,
+                planes,
+            )?;
+            return Ok(match features {
+                Some(features) => ogsov::predict(model, &features, scratch, false),
+                None => ogsov::OgsovPrediction::fast_gray(),
+            });
+        }
+        // Anything the strips do not take, including every frame that is
+        // rejected, goes the whole-frame way, which owns those answers.
         session.planes.adopt(pixels, width, height, channels)?;
         // A frame that is exactly gray cannot be a colour page, and the
         // de-interleave above already compared every channel: answer without

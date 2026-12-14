@@ -30,14 +30,16 @@ use crate::rgb::RgbView;
 ///
 /// The histogram is indexed by [`super::distance_squared`], whose largest value
 /// is [`super::MAX_D2`] — the last bin — and that bound is asserted by a test.
+///
+/// `hits` is the count carried in from frame rows scanned before these.
 pub(super) fn scan(
     rgb: &RgbView<'_>,
     histogram: &mut [u32],
     lookup: &LookupTable,
     threshold: u16,
+    mut hits: u32,
 ) -> u32 {
     let height = rgb.height();
-    let mut hits = 0u32;
     for y in 0..height {
         let reds = rgb.red.row(y);
         let greens = rgb.green.row(y);

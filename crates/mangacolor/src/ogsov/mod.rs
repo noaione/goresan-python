@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::lookup::LookupTable;
 use crate::math;
-use crate::rgb::RgbView;
+use crate::rgb::{PlanarScratch, RgbView};
 use crate::weights::{OGSOV_CLASSIFIERS, OGSOV_HIDDEN, OGSOV_INPUT, OgsovModel};
 
 mod simd;
@@ -248,6 +248,7 @@ pub fn extract_features(
         &mut scratch.histogram,
         lookup,
         lookup.spread_threshold(full_frame),
+        0,
     );
     let scan_finished = debug.then(Instant::now);
 
@@ -265,6 +266,60 @@ pub fn extract_features(
         };
     }
     Ok(features)
+}
+
+/// Rows of an interleaved frame [`extract_interleaved`] splits at a time.
+///
+/// The planes of a strip stay in the L2 cache between the split and the scan,
+/// where a whole frame's planes would be written out and read back.
+const STRIP_ROWS: usize = 32;
+
+/// Extract the features straight from an interleaved RGB or RGBA frame,
+/// splitting it into `planes` a strip of rows at a time.
+///
+/// Returns `None` when every pixel is exactly gray, which the split reports
+/// as it goes.  The pixel walk carries its histogram and hit count across
+/// strips, and both are integers, so the features are the ones
+/// [`extract_features`] gives for the whole frame.
+///
+/// The caller has checked that `pixels` holds `width * height * channels`
+/// bytes, with between [`MIN_PIXELS`] and `u32::MAX` pixels.
+pub(crate) fn extract_interleaved(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    lookup: &LookupTable,
+    scratch: &mut OgsovScratch,
+    planes: &mut PlanarScratch,
+) -> Result<Option<[f32; FEATURE_COUNT]>> {
+    scratch.histogram[..=scratch.highest].fill(0);
+    let threshold = lookup.spread_threshold(false);
+    let row_bytes = width * channels;
+    let mut hits = 0u32;
+    let mut gray = true;
+    for top in (0..height).step_by(STRIP_ROWS) {
+        let rows = STRIP_ROWS.min(height - top);
+        planes.adopt(
+            &pixels[top * row_bytes..(top + rows) * row_bytes],
+            width,
+            rows,
+            channels,
+        )?;
+        gray &= planes.is_gray();
+        hits = simd::scan(
+            &planes.view()?,
+            &mut scratch.histogram,
+            lookup,
+            threshold,
+            hits,
+        );
+    }
+    if gray {
+        // Every count went to bin 0, which the next clear covers.
+        return Ok(None);
+    }
+    Ok(Some(scratch.reduce((width * height) as u64, hits)))
 }
 
 /// One bin's contribution to the cumulative counts and the first two weighted
@@ -917,6 +972,7 @@ mod tests {
             &mut collected.histogram,
             &table,
             table.spread_threshold(false),
+            0,
         );
         let bins = collected.histogram.clone();
         let collected =
@@ -950,6 +1006,63 @@ mod tests {
     }
 
     /// A table with one true entry, so the shortcut has something to skip.
+    /// The strip path gives the whole-frame features, carries the hit count
+    /// across strips up to the cap, and reports an exactly gray frame.
+    #[test]
+    fn interleaved_strips_match_the_whole_frame() {
+        let (width, height) = (45, 3 * STRIP_ROWS + 7);
+        let table = one_hit_table();
+        for (kind, channels) in [(0u8, 3usize), (1, 4), (2, 3)] {
+            let mut pixels = Vec::new();
+            for index in 0..width * height {
+                let (r, g, b) = match kind {
+                    // Mostly gray with a sprinkle of hits, past the cap.
+                    0 if index % 2 == 0 => (1, 2, 3),
+                    0 => ((index % 7) as u8, (index % 7) as u8, (index % 5) as u8),
+                    1 => ((index * 7) as u8, (index * 11) as u8, (index * 13) as u8),
+                    _ => (
+                        (index % 200) as u8,
+                        (index % 200) as u8,
+                        (index % 200) as u8,
+                    ),
+                };
+                pixels.extend_from_slice(&[r, g, b, 255][..channels]);
+            }
+            let mut planes = PlanarScratch::new();
+            planes
+                .adopt(&pixels, width, height, channels)
+                .expect("adopt");
+            let whole = extract_features(
+                &planes.view().expect("view"),
+                &table,
+                &mut OgsovScratch::new(),
+                false,
+                false,
+            )
+            .expect("whole");
+            let strips = extract_interleaved(
+                &pixels,
+                width,
+                height,
+                channels,
+                &table,
+                &mut OgsovScratch::new(),
+                &mut PlanarScratch::new(),
+            )
+            .expect("strips");
+            if kind == 2 {
+                assert!(planes.is_gray() && strips.is_none());
+            } else {
+                let strips = strips.expect("not gray");
+                assert_eq!(
+                    strips.map(f32::to_bits),
+                    whole.map(f32::to_bits),
+                    "kind {kind}"
+                );
+            }
+        }
+    }
+
     fn one_hit_table() -> LookupTable {
         let mut values = vec![false; crate::lookup::MASK_ELEMENTS];
         // One hit at `(b, g, r) = (3, 2, 1)`, whose spread of 2 is the
