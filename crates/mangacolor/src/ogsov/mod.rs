@@ -417,7 +417,21 @@ fn reduce_histogram(
     // them: the bin, and how many of its samples were taken.
     let mut removed = [(0usize, 0u32); TOP_N];
     let mut touched = 0usize;
-    for bin in (0..HISTOGRAM_LEN).rev() {
+    // Most of the 325,126 bins above a page's largest distance are empty: skip
+    // them a chunk at a time, with an OR that vectorises, before the walk.
+    let mut end = HISTOGRAM_LEN;
+    while end > 0 {
+        let from = end.saturating_sub(64);
+        if histogram[from..end]
+            .iter()
+            .fold(0, |any, &count| any | count)
+            != 0
+        {
+            break;
+        }
+        end = from;
+    }
+    for bin in (0..end).rev() {
         let count = histogram[bin];
         if count == 0 {
             continue;
