@@ -746,12 +746,15 @@ mod x86 {
         }
     }
 
-    /// Probe the lookup for every pixel the spread test left a bit set for.
+    /// Probe the lookup for every pixel the spread test left a bit set for,
+    /// a gather at a time.
     ///
-    /// SAFETY: `bits` only names pixels below `reds.len()` from `base`.
+    /// SAFETY: AVX2, and the 32-pixel chunks `bits` names from `base` are
+    /// whole within the rows.
     #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn probe(
-        mut bits: u64,
+        bits: u64,
         base: usize,
         reds: &[u8],
         greens: &[u8],
@@ -759,18 +762,24 @@ mod x86 {
         lookup: &LookupTable,
         threshold: u16,
     ) -> u32 {
+        // A threshold of 256 leaves no candidates, but the byte compare can
+        // only test up to 255.
+        if threshold > 255 {
+            return 0;
+        }
         let mut hits = 0u32;
-        while bits != 0 {
-            let offset = base + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if counts_as_hit(
-                lookup,
-                threshold,
-                reds[offset],
-                greens[offset],
-                blues[offset],
-            ) {
-                hits += 1;
+        for part in [0, 32] {
+            let chunk = (bits >> part) as u32;
+            if chunk != 0 {
+                // SAFETY: the caller's contract.
+                hits += unsafe {
+                    lookup.count32_avx2(
+                        reds.as_ptr().add(base + part),
+                        greens.as_ptr().add(base + part),
+                        blues.as_ptr().add(base + part),
+                        chunk,
+                    )
+                };
             }
         }
         hits

@@ -236,10 +236,10 @@ use x86 as vector;
 
 /// The x86-64 scan, selected at run time.
 ///
-/// The scatter is the scalar one and only the mask test is vectorised, as on
-/// NEON.  AVX2 answers it thirty-two pixels at a time with a byte compare and
-/// `movemask`; AVX-512 sixty-four at a time with a compare straight into a mask
-/// register.
+/// The distances are formed in vector registers and counted as in
+/// [`count32`].  The mask test runs thirty-two pixels at a time with a byte
+/// compare and `movemask` on AVX2, sixty-four at a time into a mask register
+/// on AVX-512, and its candidates are probed with gathers.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -426,17 +426,20 @@ mod x86 {
                     );
                     offset += 32;
                 }
-                if hits < MASK_HIT_CAP {
-                    let mut bits = candidates(index);
-                    // Only the candidates are looked at, one set bit each.
-                    while bits != 0 {
-                        let offset = index + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let (red, green, blue) = (reds[offset], greens[offset], blues[offset]);
-                        let high = red.max(green).max(blue) as i32;
-                        let low = red.min(green).min(blue) as i32;
-                        if high - low >= min_spread_wide && lookup.contains(blue, green, red) {
-                            hits += 1;
+                // A threshold of 256 leaves no candidates, but the byte
+                // compare can only test up to 255.
+                if hits < MASK_HIT_CAP && threshold <= 255 {
+                    let bits = candidates(index);
+                    // Only the candidates are probed, a gather at a time.
+                    for part in (0..WIDE).step_by(32) {
+                        let chunk = (bits >> part) as u32;
+                        if chunk != 0 {
+                            hits += lookup.count32_avx2(
+                                reds.as_ptr().add(index + part),
+                                greens.as_ptr().add(index + part),
+                                blues.as_ptr().add(index + part),
+                                chunk,
+                            );
                         }
                     }
                     hits = hits.min(MASK_HIT_CAP);

@@ -173,6 +173,98 @@ impl LookupTable {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+impl LookupTable {
+    /// How many of the thirty-two pixels at `red`, `green` and `blue` whose
+    /// bit is set in `candidates` are in the table.
+    ///
+    /// The probes are AVX2 gathers, eight pixels at a time: a near-gray pixel
+    /// reads the small copy and only the others the full bitset.  Both are
+    /// read as little-endian `u32` words, which number their bits the way the
+    /// `u64` words do.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2, and thirty-two bytes are readable at each pointer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn count32_avx2(
+        &self,
+        red: *const u8,
+        green: *const u8,
+        blue: *const u8,
+        candidates: u32,
+    ) -> u32 {
+        use std::arch::x86_64::*;
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let lane_bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+            let mut hits = 0u32;
+            for part in 0..4 {
+                let bits = (candidates >> (part * 8)) & 0xff;
+                if bits == 0 {
+                    continue;
+                }
+                let load = |channel: *const u8| {
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(channel.add(part * 8) as *const __m128i))
+                };
+                let (r, g, b) = (load(red), load(green), load(blue));
+                let wanted = _mm256_cmpeq_epi32(
+                    _mm256_and_si256(_mm256_set1_epi32(bits as i32), lane_bits),
+                    lane_bits,
+                );
+                let span = _mm256_set1_epi32(NEAR);
+                let red_offset = _mm256_add_epi32(_mm256_sub_epi32(r, g), span);
+                let blue_offset = _mm256_add_epi32(_mm256_sub_epi32(b, g), span);
+                // Both offsets in `0..2 * NEAR`: a negative one has its high
+                // bits set.
+                let near = _mm256_cmpeq_epi32(
+                    _mm256_and_si256(
+                        _mm256_or_si256(red_offset, blue_offset),
+                        _mm256_set1_epi32(!(2 * NEAR - 1)),
+                    ),
+                    zero,
+                );
+                let mut index = _mm256_or_si256(
+                    _mm256_or_si256(
+                        _mm256_slli_epi32::<12>(g),
+                        _mm256_slli_epi32::<6>(red_offset),
+                    ),
+                    blue_offset,
+                );
+                // Masked-off lanes are not read, so their indices may be
+                // anything.
+                let near_wanted = _mm256_and_si256(wanted, near);
+                let mut words = _mm256_mask_i32gather_epi32::<4>(
+                    zero,
+                    self.near.as_ptr() as *const i32,
+                    _mm256_srli_epi32::<5>(index),
+                    near_wanted,
+                );
+                let far_wanted = _mm256_andnot_si256(near, wanted);
+                if _mm256_movemask_epi8(far_wanted) != 0 {
+                    let full = _mm256_or_si256(
+                        _mm256_or_si256(_mm256_slli_epi32::<16>(b), _mm256_slli_epi32::<8>(g)),
+                        r,
+                    );
+                    words = _mm256_mask_i32gather_epi32::<4>(
+                        words,
+                        self.words.as_ptr() as *const i32,
+                        _mm256_srli_epi32::<5>(full),
+                        far_wanted,
+                    );
+                    index = _mm256_blendv_epi8(index, full, far_wanted);
+                }
+                let found =
+                    _mm256_srlv_epi32(words, _mm256_and_si256(index, _mm256_set1_epi32(31)));
+                let found = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32::<31>(found)));
+                hits += (found as u32 & bits).count_ones();
+            }
+            hits
+        }
+    }
+}
+
 #[inline]
 fn bit(words: &[u64], index: usize) -> bool {
     (words[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1 == 1
@@ -281,6 +373,61 @@ mod tests {
             }
         }
         assert!(near > 0 && near < MASK_ELEMENTS);
+    }
+
+    /// The gathered probe counts what the scalar one does, near the gray
+    /// diagonal, far from it and at the edges of the near-gray span.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_gathered_probe_matches_contains() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let values: Vec<bool> = (0..MASK_ELEMENTS)
+            .map(|index| (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61 < 5)
+            .collect();
+        let table = LookupTable::from_bool_slice(&values, 0);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..20_000 {
+            let mut channels = [[0u8; 32]; 3];
+            for pixel in 0..32 {
+                let base = next() as u8;
+                // Half the rounds stay within the near span, or just past it.
+                let wobble = |value: u64| {
+                    if round % 2 == 0 {
+                        base.wrapping_add((value % 70) as u8).wrapping_sub(35)
+                    } else {
+                        value as u8
+                    }
+                };
+                channels[0][pixel] = wobble(next() >> 8);
+                channels[1][pixel] = base;
+                channels[2][pixel] = wobble(next() >> 16);
+            }
+            let candidates = next() as u32 | if round % 3 == 0 { u32::MAX } else { 0 };
+            let want = (0..32)
+                .filter(|&pixel| candidates >> pixel & 1 == 1)
+                .filter(|&pixel| {
+                    table.contains(channels[2][pixel], channels[1][pixel], channels[0][pixel])
+                })
+                .count() as u32;
+            // SAFETY: AVX2 was detected and each channel holds 32 bytes.
+            let got = unsafe {
+                table.count32_avx2(
+                    channels[0].as_ptr(),
+                    channels[1].as_ptr(),
+                    channels[2].as_ptr(),
+                    candidates,
+                )
+            };
+            assert_eq!(got, want, "round {round}");
+        }
     }
 
     #[test]
