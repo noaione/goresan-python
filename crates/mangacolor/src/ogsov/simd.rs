@@ -298,6 +298,9 @@ mod x86 {
         }
     }
 
+    /// How many bins past the first [`count32`] counts with one add each.
+    const REPEATED_BINS: usize = 3;
+
     /// Count thirty-two pixels into the histogram.
     ///
     /// The distances are formed in vector registers: `4*(R-G)^2 + (R+G-2B)^2` is
@@ -344,14 +347,19 @@ mod x86 {
                 _mm256_unpackhi_epi8(blue, zero),
             );
 
+            // Bit `8k + j` is lane `j` of `dk`, which is also where the array
+            // below stores it.
+            let matching = |bin: __m256i| {
+                let lanes = |d: __m256i| {
+                    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(d, bin))) as u32
+                };
+                lanes(d0) | lanes(d1) << 8 | lanes(d2) << 16 | lanes(d3) << 24
+            };
             let first = _mm256_broadcastd_epi32(_mm256_castsi256_si128(d0));
-            let same = _mm256_and_si256(
-                _mm256_and_si256(_mm256_cmpeq_epi32(d0, first), _mm256_cmpeq_epi32(d1, first)),
-                _mm256_and_si256(_mm256_cmpeq_epi32(d2, first), _mm256_cmpeq_epi32(d3, first)),
-            );
-            if _mm256_movemask_epi8(same) == -1 {
-                let bin = _mm_cvtsi128_si32(_mm256_castsi256_si128(d0)) as usize;
-                *histogram.add(bin) += 32;
+            let mut matched = matching(first);
+            let bin = _mm_cvtsi128_si32(_mm256_castsi256_si128(d0)) as usize;
+            *histogram.add(bin) += matched.count_ones();
+            if matched == u32::MAX {
                 return;
             }
 
@@ -360,8 +368,23 @@ mod x86 {
             _mm256_storeu_si256(distances.as_mut_ptr().add(8) as *mut __m256i, d1);
             _mm256_storeu_si256(distances.as_mut_ptr().add(16) as *mut __m256i, d2);
             _mm256_storeu_si256(distances.as_mut_ptr().add(24) as *mut __m256i, d3);
-            for distance in distances {
-                *histogram.add(distance as usize) += 1;
+            let mut left = !matched;
+            // A mixed group on a scanned page still holds few distinct bins,
+            // each repeated: a run of increments of one counter waits on
+            // itself, so a few more bins are counted a vector compare at a
+            // time before the rest go one by one.
+            for _ in 0..REPEATED_BINS {
+                if left == 0 {
+                    return;
+                }
+                let bin = distances[left.trailing_zeros() as usize];
+                matched = matching(_mm256_set1_epi32(bin));
+                *histogram.add(bin as usize) += matched.count_ones();
+                left &= !matched;
+            }
+            while left != 0 {
+                *histogram.add(distances[left.trailing_zeros() as usize] as usize) += 1;
+                left &= left - 1;
             }
         }
     }
