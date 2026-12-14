@@ -313,11 +313,20 @@ mod x86 {
     /// instead of thirty-two read-modify-writes to mostly the same word, which
     /// would each wait for the one before.
     ///
-    /// SAFETY: AVX2, thirty-two bytes readable at each pointer, and the histogram
-    /// holds one bin per possible distance.
+    /// The first `skip` pixels are not counted: a row's last group overlaps
+    /// the one before it rather than going a pixel at a time.
+    ///
+    /// SAFETY: AVX2, thirty-two bytes readable at each pointer, `skip < 32`,
+    /// and the histogram holds one bin per possible distance.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn count32(reds: *const u8, greens: *const u8, blues: *const u8, histogram: *mut u32) {
+    unsafe fn count32(
+        reds: *const u8,
+        greens: *const u8,
+        blues: *const u8,
+        histogram: *mut u32,
+        skip: u32,
+    ) {
         unsafe {
             let zero = _mm256_setzero_si256();
             let red = _mm256_loadu_si256(reds as *const __m256i);
@@ -331,7 +340,7 @@ mod x86 {
                 _mm256_cmpeq_epi8(green, blue),
             );
             if _mm256_movemask_epi8(gray) == -1 {
-                *histogram += 32;
+                *histogram += 32 - skip;
                 return;
             }
 
@@ -382,8 +391,8 @@ mod x86 {
                 same |= (_mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32) << (part * 8);
                 before = distances;
             }
-            // Pixel 0 always starts a run.
-            let mut starts = !same | 1;
+            // The first counted pixel always starts a run.
+            let mut starts = (!same | 1 << skip) & u32::MAX << skip;
             let mut distances = [0i32; 32];
             for (part, &ordered) in ordered.iter().enumerate() {
                 _mm256_storeu_si256(
@@ -435,6 +444,7 @@ mod x86 {
                         greens.as_ptr().add(offset),
                         blues.as_ptr().add(offset),
                         histogram.as_mut_ptr(),
+                        0,
                     );
                     offset += 32;
                 }
@@ -458,8 +468,36 @@ mod x86 {
                 }
                 index += WIDE;
             }
-            // The remainder is shorter than one group, so it goes one pixel at a
-            // time.
+            // The rest of the row in groups of thirty-two, the last one ending
+            // at the row's end and skipping the pixels already counted.
+            let min_spread = _mm256_set1_epi8(threshold.min(255) as u8 as i8);
+            while index < count && count >= 32 {
+                let at = index.min(count - 32);
+                let skip = (index - at) as u32;
+                // SAFETY: as above, and `at + 32 <= count`.
+                count32(
+                    reds.as_ptr().add(at),
+                    greens.as_ptr().add(at),
+                    blues.as_ptr().add(at),
+                    histogram.as_mut_ptr(),
+                    skip,
+                );
+                if hits < MASK_HIT_CAP && threshold <= 255 {
+                    let bits = candidates_avx2(reds, greens, blues, at, min_spread) as u32
+                        & u32::MAX << skip;
+                    if bits != 0 {
+                        hits += lookup.count32_avx2(
+                            reds.as_ptr().add(at),
+                            greens.as_ptr().add(at),
+                            blues.as_ptr().add(at),
+                            bits,
+                        );
+                    }
+                    hits = hits.min(MASK_HIT_CAP);
+                }
+                index = at + 32;
+            }
+            // A row narrower than one group goes one pixel at a time.
             while index < count {
                 let (red, green, blue) = (reds[index], greens[index], blues[index]);
                 // SAFETY: as above.
