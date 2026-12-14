@@ -62,7 +62,7 @@ fn counts_as_hit(lookup: &LookupTable, threshold: u16, red: u8, green: u8, blue:
 /// A tile at a time reads 512 bytes of every 3 KiB row and hands the
 /// prefetcher a 3 KiB stride; a band at a time reads each plane
 /// contiguously, and the band's 4.5 MB is still in the last-level cache when
-/// the hit scan re-reads it.  The per-tile lanes are fed the same row-major
+/// the timed hit scan re-reads it.  The per-tile lanes are fed the same row-major
 /// pixels in the same order either way, so the order the *tiles* are visited
 /// in is not part of any answer.
 pub(super) struct Sweep {
@@ -81,6 +81,10 @@ pub(super) struct Sweep {
 /// `across` is the number of tiles a band holds; the band windows are derived
 /// from `origins` because `tile_starts` is NumPy's linspace and adjacent bands
 /// overlap whenever a dimension is not a multiple of 512.
+///
+/// Each row's hits are counted right after its chroma, while the row is still
+/// in L1.  A `timed` run keeps the hit scan as its own pass so the two stages
+/// can be measured apart; the counts are integers, so both give one answer.
 pub(super) fn sweep_tiles(
     rgb: &RgbView<'_>,
     origins: &[(usize, usize)],
@@ -131,14 +135,41 @@ pub(super) fn sweep_tiles(
                     squared_lanes,
                     maximum,
                 );
+                // Past the cap the count cannot change a feature, as in
+                // `tile_hits`.
+                if !timed && hits[tile] < MASK_HIT_CAP {
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    unsafe {
+                        hits[tile] += vector::row_hits(
+                            &rgb.red.row(y)[left..left + columns],
+                            &rgb.green.row(y)[left..left + columns],
+                            &rgb.blue.row(y)[left..left + columns],
+                            lookup,
+                            threshold,
+                        );
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    {
+                        hits[tile] += scalar::row_hits(
+                            &rgb.red.row(y)[left..left + columns],
+                            &rgb.green.row(y)[left..left + columns],
+                            &rgb.blue.row(y)[left..left + columns],
+                            lookup,
+                            threshold,
+                        );
+                    }
+                }
             }
         }
         if let Some(started) = started {
             chroma_time += started.elapsed();
         }
+        if !timed {
+            continue;
+        }
         // The band was just read; the hit scan re-reads it a tile at a time
         // from the last-level cache rather than from memory.
-        let started = timed.then(Instant::now);
+        let started = Instant::now();
         for column in 0..across {
             let tile = band * across + column;
             let (top, left) = origins[tile];
@@ -146,9 +177,7 @@ pub(super) fn sweep_tiles(
             let columns = TILE.min(width - left);
             hits[tile] = tile_hits(rgb, lookup, top, left, rows, columns, threshold);
         }
-        if let Some(started) = started {
-            hits_time += started.elapsed();
-        }
+        hits_time += started.elapsed();
     }
     Sweep {
         chromas,
@@ -400,20 +429,17 @@ mod neon {
                     vmaxq_u8(vmaxq_u8(red, green), blue),
                     vminq_u8(vminq_u8(red, green), blue),
                 );
-                if vmaxvq_u8(vcgeq_u8(spread, min_spread)) == 0 {
-                    // Not one pixel in this group can be a hit, which is the usual
-                    // answer on a page that is only nominally r,g,b.
-                    index += WIDE;
-                    continue;
-                }
-                for offset in index..index + WIDE {
-                    if counts_as_hit(
-                        lookup,
-                        threshold,
-                        reds[offset],
-                        greens[offset],
-                        blues[offset],
-                    ) {
+                // One bit per candidate, at `4 * i + 3`, as NEON's `movemask`.
+                // Most groups have none, which is the usual answer on a page
+                // that is only nominally r,g,b.
+                let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(vcgeq_u8(spread, min_spread)));
+                let mut bits =
+                    vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) & 0x8888_8888_8888_8888;
+                while bits != 0 {
+                    let offset = index + (bits.trailing_zeros() / 4) as usize;
+                    bits &= bits - 1;
+                    // The spread test is already answered for a candidate.
+                    if lookup.contains(blues[offset], greens[offset], reds[offset]) {
                         hits += 1;
                     }
                 }
@@ -1128,6 +1154,41 @@ mod tests {
             hits > MASK_HIT_CAP,
             "the fixture must exceed the cap: {hits}"
         );
+    }
+
+    /// The fused sweep counts the same hits as the separate, timed hit scan,
+    /// on overlapping tiles and with some tiles past the cap.
+    #[test]
+    fn a_fused_sweep_counts_what_the_timed_one_counts() {
+        use crate::rgb::{PlaneView, RgbView};
+        let (width, height) = (1100, 600);
+        let mut most = 0u32;
+        for (lookup, kind) in [
+            (sparse_lookup(), 0u8),
+            (dense_lookup(), 0),
+            (dense_lookup(), 1),
+        ] {
+            let (reds, greens, blues) = rows(kind, width * height, 11);
+            let plane = |data| PlaneView::new(data, width, width, height).unwrap();
+            let rgb = RgbView::new(plane(&reds), plane(&greens), plane(&blues)).unwrap();
+            let origins = super::super::tile_origins(width, height);
+            let across = width.div_ceil(TILE);
+            let threshold = lookup.min_spread();
+            let fused = sweep_tiles(&rgb, &origins, across, &lookup, threshold, false);
+            let timed = sweep_tiles(&rgb, &origins, across, &lookup, threshold, true);
+            let capped = |hits: &[u32]| {
+                hits.iter()
+                    .map(|&h| h.min(MASK_HIT_CAP))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(capped(&fused.hits), capped(&timed.hits), "kind {kind}");
+            most = most.max(*timed.hits.iter().max().unwrap());
+            for (a, b) in fused.chromas.iter().zip(&timed.chromas) {
+                assert_eq!(a.0.map(f32::to_bits), b.0.map(f32::to_bits));
+                assert_eq!(a.2.to_bits(), b.2.to_bits());
+            }
+        }
+        assert!(most >= MASK_HIT_CAP, "a fixture must reach the cap: {most}");
     }
 
     /// A row that is not a whole number of vectors long still adds into the
