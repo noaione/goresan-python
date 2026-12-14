@@ -51,15 +51,19 @@ pub(super) fn chroma_of_squared_4(squared: i32) -> f32 {
 /// Squared chromas below this are answered from [`small_chromas`].
 const SMALL_CHROMAS: usize = 1024;
 
-/// [`chroma_of_squared_4`] for every squared chroma below [`SMALL_CHROMAS`],
-/// which on a scanned page is nearly every one that is not zero.
+/// [`chroma_of_squared_4`] in `CHROMA_UNIT`s for every squared chroma below
+/// [`SMALL_CHROMAS`], which on a scanned page is nearly every one that is not
+/// zero.
 ///
-/// The square root and the division share one divider, and this replaces
-/// both with a load of the value the same two operations produce.
+/// This replaces the square root and the division, which share one divider,
+/// and every conversion after them: a small chroma is below `2^29` units, so
+/// it and its square are plain integer lanes.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn small_chromas() -> &'static [f32; SMALL_CHROMAS] {
-    static TABLE: std::sync::OnceLock<[f32; SMALL_CHROMAS]> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|squared| chroma_of_squared_4(squared as i32)))
+fn small_chromas() -> &'static [u32; SMALL_CHROMAS] {
+    static TABLE: std::sync::OnceLock<[u32; SMALL_CHROMAS]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|squared| fixed_chroma(chroma_of_squared_4(squared as i32)) as u32)
+    })
 }
 
 /// Whether one pixel is a lookup hit.
@@ -179,10 +183,7 @@ impl Chroma {
     /// Add a vector walk's sums, each chroma split as `high * 2^17 + low`:
     /// `v = high * 2^17 + low` and `v^2 = high^2 * 2^34 + high * low * 2^18 +
     /// low^2`.
-    #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     #[inline]
     fn add_split(&mut self, split: Split) {
         self.sum += (split.high << 17) + split.low;
@@ -193,10 +194,7 @@ impl Chroma {
 }
 
 /// A run of chromas summed in split form, for [`Chroma::add_split`].
-#[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 struct Split {
     high: u64,
     low: u64,
@@ -610,8 +608,7 @@ mod x86 {
     use std::arch::x86_64::*;
 
     use super::{
-        Chroma, SMALL_CHROMAS, Split, chroma_of_squared_4, counts_as_hit, small_chromas,
-        squared_chroma_4,
+        Chroma, SMALL_CHROMAS, chroma_of_squared_4, counts_as_hit, small_chromas, squared_chroma_4,
     };
     use crate::lookup::LookupTable;
 
@@ -688,64 +685,71 @@ mod x86 {
     }
 
     /// The largest of the eight lanes.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn horizontal_max(value: __m256) -> f32 {
-        let half = _mm_max_ps(
-            _mm256_castps256_ps128(value),
-            _mm256_extractf128_ps::<1>(value),
-        );
-        let quarter = _mm_max_ps(half, _mm_movehl_ps(half, half));
-        let one = _mm_max_ss(quarter, _mm_shuffle_ps::<0b01>(quarter, quarter));
-        _mm_cvtss_f32(one)
-    }
-
-    /// One row's running sums, eight lanes of each.
-    ///
-    /// The `u32` sums hold a row of up to `2^15` pixels, and a tile row is 512.
-    struct Sums {
-        high: __m256i,
-        low: __m256i,
-        high_high: __m256i,
-        high_low: __m256i,
-        low_low: __m256i,
-        maximum: __m256,
-    }
-
-    /// The products of the even and of the odd `u32` lanes, summed into
-    /// four `u64`s.
     ///
     /// SAFETY: the CPU has AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn products(a: __m256i, b: __m256i) -> __m256i {
-        let even = _mm256_mul_epu32(a, b);
-        let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b));
-        _mm256_add_epi64(even, odd)
+    unsafe fn horizontal_max(value: __m256i) -> i32 {
+        let mut lanes = [0i32; 8];
+        // SAFETY: `lanes` is 32 bytes.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, value) };
+        lanes.into_iter().max().unwrap_or(0)
     }
 
-    /// The sum of four `u64` lanes.
+    /// The sum of four `u64` lanes, which may not fit one `u64` together.
     ///
     /// SAFETY: the CPU has AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn sum_u64(value: __m256i) -> u64 {
+    unsafe fn sum_u64(value: __m256i) -> u128 {
         let mut lanes = [0u64; 4];
         // SAFETY: `lanes` is 32 bytes.
         unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, value) };
-        lanes.iter().sum()
+        lanes.into_iter().map(u128::from).sum()
     }
 
-    /// The sum of eight `u32` lanes.
+    /// The longest row the sums below hold; [`accumulate`] splits longer ones.
+    const ROW: usize = 512;
+
+    /// One row's running sums.  Every one is exact.
+    ///
+    /// Groups of small chromas add to `u64` lanes in `CHROMA_UNIT`s: a small
+    /// chroma is below `2^29` units and its square below `2^57.7`, so a lane
+    /// of `ROW / 8` of them stays below `2^64`.
+    ///
+    /// Other groups add to `f64` lanes, low four pixels and high four.  A
+    /// chroma is a multiple of `2^-33` no larger than one, so a row of them
+    /// needs at most 42 bits.  Its square is exact in `f64` and is split at
+    /// `2^-39` into `upper`, a multiple of `2^-39` no larger than one, and
+    /// `lower`, a multiple of `2^-66` no larger than `2^-40` either way: a row
+    /// of each needs at most 48 and 35 bits.
+    ///
+    /// The maximum is kept as the largest squared chroma, which orders the
+    /// chromas the same way.
+    struct Sums {
+        small: __m256i,
+        small_squared: __m256i,
+        sum: [__m256d; 2],
+        upper: [__m256d; 2],
+        lower: [__m256d; 2],
+        maximum: __m256i,
+    }
+
+    /// Adding and then subtracting this rounds a value below `2^12` to the
+    /// nearest multiple of `2^-39`: the sum lies in `[2^13, 2^14)`, whose
+    /// spacing is `2^-39`.
+    const UPPER_ROUNDING: f64 = 1.5 * 8192.0;
+
+    /// The sum of four `f64` lanes; exact, because every partial sum is.
     ///
     /// SAFETY: the CPU has AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn sum_u32(value: __m256i) -> u64 {
-        let mut lanes = [0u32; 8];
+    unsafe fn sum_f64(value: [__m256d; 2]) -> f64 {
+        let mut lanes = [0f64; 4];
         // SAFETY: `lanes` is 32 bytes.
-        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, value) };
-        lanes.iter().map(|&lane| u64::from(lane)).sum()
+        unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), _mm256_add_pd(value[0], value[1])) };
+        lanes.iter().sum()
     }
 
     /// Add eight pixels to the row's sums.
@@ -754,14 +758,10 @@ mod x86 {
     /// page of paper and ink is mostly such groups, and this skips the square
     /// root and the division for them.
     ///
-    /// Each chroma is split as `high * 2^17 + low` in `CHROMA_UNIT`s: `high`
-    /// is the whole part of `v * 2^16` and `low` the fraction left, times
-    /// `2^17`.  Every step is exact, and both conversions truncate.
-    ///
     /// SAFETY: the CPU has AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn step(squared: __m256i, small: *const f32, sums: &mut Sums) {
+    unsafe fn step(squared: __m256i, small: *const u32, sums: &mut Sums) {
         unsafe {
             let all_gray =
                 _mm256_movemask_epi8(_mm256_cmpeq_epi32(squared, _mm256_setzero_si256())) == -1;
@@ -772,21 +772,35 @@ mod x86 {
                 _mm256_set1_epi32(SMALL_CHROMAS as i32),
                 squared,
             )) == -1;
-            let value = if all_small {
-                _mm256_i32gather_ps::<4>(small, squared)
-            } else {
-                chroma8(squared)
-            };
-            let scaled = _mm256_mul_ps(value, _mm256_set1_ps(65536.0));
-            let high = _mm256_cvttps_epi32(scaled);
-            let fraction = _mm256_sub_ps(scaled, _mm256_cvtepi32_ps(high));
-            let low = _mm256_cvttps_epi32(_mm256_mul_ps(fraction, _mm256_set1_ps(131072.0)));
-            sums.high = _mm256_add_epi32(sums.high, high);
-            sums.low = _mm256_add_epi32(sums.low, low);
-            sums.high_high = _mm256_add_epi64(sums.high_high, products(high, high));
-            sums.high_low = _mm256_add_epi64(sums.high_low, products(high, low));
-            sums.low_low = _mm256_add_epi64(sums.low_low, products(low, low));
-            sums.maximum = _mm256_max_ps(sums.maximum, value);
+            sums.maximum = _mm256_max_epi32(sums.maximum, squared);
+            if all_small {
+                let fixed = _mm256_i32gather_epi32::<4>(small as *const i32, squared);
+                let odd = _mm256_srli_epi64::<32>(fixed);
+                let even = _mm256_and_si256(fixed, _mm256_set1_epi64x(u32::MAX as i64));
+                sums.small = _mm256_add_epi64(sums.small, _mm256_add_epi64(even, odd));
+                let squares =
+                    _mm256_add_epi64(_mm256_mul_epu32(fixed, fixed), _mm256_mul_epu32(odd, odd));
+                sums.small_squared = _mm256_add_epi64(sums.small_squared, squares);
+                return;
+            }
+            let value = chroma8(squared);
+            let rounding = _mm256_set1_pd(UPPER_ROUNDING);
+            for (half, wide) in [
+                _mm256_cvtps_pd(_mm256_castps256_ps128(value)),
+                _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(value)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // Separate multiply and adds: the rounding needs each result
+                // rounded on its own.
+                let square = _mm256_mul_pd(wide, wide);
+                let upper = _mm256_sub_pd(_mm256_add_pd(square, rounding), rounding);
+                let lower = _mm256_sub_pd(square, upper);
+                sums.sum[half] = _mm256_add_pd(sums.sum[half], wide);
+                sums.upper[half] = _mm256_add_pd(sums.upper[half], upper);
+                sums.lower[half] = _mm256_add_pd(sums.lower[half], lower);
+            }
         }
     }
 
@@ -802,7 +816,7 @@ mod x86 {
         reds: &[u8],
         greens: &[u8],
         blues: &[u8],
-        small: *const f32,
+        small: *const u32,
         sums: &mut Sums,
     ) -> usize {
         unsafe {
@@ -872,15 +886,29 @@ mod x86 {
     ) {
         unsafe {
             let count = reds.len();
+            if count > ROW {
+                // The sums are exact, so adding a long row in pieces changes nothing.
+                for start in (0..count).step_by(ROW) {
+                    let end = (start + ROW).min(count);
+                    accumulate::<AVX512>(
+                        &reds[start..end],
+                        &greens[start..end],
+                        &blues[start..end],
+                        chroma,
+                    );
+                }
+                return;
+            }
             let mut index = 0usize;
             // Chroma is never negative, so zero is a valid identity to start from.
+            let zero = _mm256_setzero_pd();
             let mut sums = Sums {
-                high: _mm256_setzero_si256(),
-                low: _mm256_setzero_si256(),
-                high_high: _mm256_setzero_si256(),
-                high_low: _mm256_setzero_si256(),
-                low_low: _mm256_setzero_si256(),
-                maximum: _mm256_setzero_ps(),
+                small: _mm256_setzero_si256(),
+                small_squared: _mm256_setzero_si256(),
+                sum: [zero; 2],
+                upper: [zero; 2],
+                lower: [zero; 2],
+                maximum: _mm256_setzero_si256(),
             };
             let small = small_chromas().as_ptr();
             if AVX512 {
@@ -895,14 +923,17 @@ mod x86 {
                 step(squared, small, &mut sums);
                 index += STEP;
             }
-            chroma.add_split(Split {
-                high: sum_u32(sums.high),
-                low: sum_u32(sums.low),
-                high_high: sum_u64(sums.high_high),
-                high_low: sum_u64(sums.high_low),
-                low_low: sum_u64(sums.low_low),
-            });
-            chroma.maximum = chroma.maximum.max(horizontal_max(sums.maximum));
+            // Scaling by a power of two is exact, and each scaled total is a
+            // whole number.
+            let upper = (sum_f64(sums.upper) * (1u64 << 39) as f64) as u128;
+            let lower = (sum_f64(sums.lower) * 2f64.powi(66)) as i128;
+            chroma.sum +=
+                (sum_f64(sums.sum) * (1u64 << 33) as f64) as u64 + sum_u64(sums.small) as u64;
+            chroma.squared_sum = ((chroma.squared_sum + (upper << 27) + sum_u64(sums.small_squared))
+                as i128
+                + lower) as u128;
+            let maximum = chroma_of_squared_4(horizontal_max(sums.maximum));
+            chroma.maximum = chroma.maximum.max(maximum);
             // The remainder is shorter than one group.
             while index < count {
                 let squared = squared_chroma_4(reds[index], greens[index], blues[index]);
@@ -1394,6 +1425,22 @@ mod tests {
                 (u64::from(high) << 17) + u64::from(low),
                 fixed,
                 "squared {squared}"
+            );
+        }
+    }
+
+    /// The x86 kernels sum a row's small chromas in `u64` lanes, one lane per
+    /// eighth of a 512-pixel row: the largest small square has to fit 64
+    /// times.
+    #[test]
+    fn a_lane_of_small_squares_fits_a_u64() {
+        let largest = u64::from(*small_chromas().iter().max().unwrap());
+        assert!(largest < 1 << 29);
+        assert!(u128::from(largest).pow(2) * (512 / 8) <= u128::from(u64::MAX));
+        for (squared, &fixed) in small_chromas().iter().enumerate() {
+            assert_eq!(
+                u64::from(fixed),
+                fixed_chroma(chroma_of_squared_4(squared as i32))
             );
         }
     }
