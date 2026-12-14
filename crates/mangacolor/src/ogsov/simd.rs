@@ -300,20 +300,17 @@ mod x86 {
         }
     }
 
-    /// How many bins past the first [`count32`] counts with one add each.
-    const REPEATED_BINS: usize = 3;
-
     /// Count thirty-two pixels into the histogram.
     ///
     /// The distances are formed in vector registers: `4*(R-G)^2 + (R+G-2B)^2` is
     /// `(2(R-G))^2 + (R+G-2B)^2`, and both terms fit in an `i16`, so one
     /// `_mm256_madd_epi16` over the interleaved pair gives the sum of both
-    /// squares as an exact `i32`.  The lanes come out in a different order from
-    /// the pixels, which does not matter: the histogram only holds counts.
+    /// squares as an exact `i32`.
     ///
-    /// A group whose thirty-two distances are all the same bin -- a white, black
-    /// or flat gray area, which is most of a manga page -- is added with one
-    /// store instead of thirty-two read-modify-writes to the same word, which
+    /// A group of exactly gray pixels -- a white, black or flat gray area,
+    /// which is most of a manga page -- is all bin 0 and is added with one
+    /// store.  Any other group is counted a run of equal distances at a time,
+    /// instead of thirty-two read-modify-writes to mostly the same word, which
     /// would each wait for the one before.
     ///
     /// SAFETY: AVX2, thirty-two bytes readable at each pointer, and the histogram
@@ -326,6 +323,17 @@ mod x86 {
             let red = _mm256_loadu_si256(reds as *const __m256i);
             let green = _mm256_loadu_si256(greens as *const __m256i);
             let blue = _mm256_loadu_si256(blues as *const __m256i);
+            // Exactly gray pixels are distance 0, and on a scanned page most
+            // groups are all gray: the byte compare answers them before any
+            // widening.
+            let gray = _mm256_and_si256(
+                _mm256_cmpeq_epi8(red, green),
+                _mm256_cmpeq_epi8(green, blue),
+            );
+            if _mm256_movemask_epi8(gray) == -1 {
+                *histogram += 32;
+                return;
+            }
 
             #[inline]
             #[target_feature(enable = "avx2")]
@@ -349,44 +357,46 @@ mod x86 {
                 _mm256_unpackhi_epi8(blue, zero),
             );
 
-            // Bit `8k + j` is lane `j` of `dk`, which is also where the array
-            // below stores it.
-            let matching = |bin: __m256i| {
-                let lanes = |d: __m256i| {
-                    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(d, bin))) as u32
-                };
-                lanes(d0) | lanes(d1) << 8 | lanes(d2) << 16 | lanes(d3) << 24
-            };
-            let first = _mm256_broadcastd_epi32(_mm256_castsi256_si128(d0));
-            let mut matched = matching(first);
-            let bin = _mm_cvtsi128_si32(_mm256_castsi256_si128(d0)) as usize;
-            *histogram.add(bin) += matched.count_ones();
-            if matched == u32::MAX {
-                return;
+            // The unpacks left pixels `0..4, 16..20` in `d0`, `4..8, 20..24` in
+            // `d1`, and the next eight of each in `d2` and `d3`; their halves
+            // recombined are the group in pixel order.
+            let ordered = [
+                _mm256_permute2x128_si256::<0x20>(d0, d1),
+                _mm256_permute2x128_si256::<0x20>(d2, d3),
+                _mm256_permute2x128_si256::<0x31>(d0, d1),
+                _mm256_permute2x128_si256::<0x31>(d2, d3),
+            ];
+            // Neighbouring pixels of a scanned page mostly share a distance:
+            // a pixel starts a run where it differs from the one before it,
+            // and each run is one add of its length.  The adds do not wait on
+            // each other the way repeated increments of one counter do.
+            let rotate = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+            let mut same = 0u32;
+            let mut before = ordered[0];
+            for (part, &distances) in ordered.iter().enumerate() {
+                let previous = _mm256_blend_epi32::<1>(
+                    _mm256_permutevar8x32_epi32(distances, rotate),
+                    _mm256_permutevar8x32_epi32(before, rotate),
+                );
+                let equal = _mm256_cmpeq_epi32(distances, previous);
+                same |= (_mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32) << (part * 8);
+                before = distances;
             }
-
+            // Pixel 0 always starts a run.
+            let mut starts = !same | 1;
             let mut distances = [0i32; 32];
-            _mm256_storeu_si256(distances.as_mut_ptr() as *mut __m256i, d0);
-            _mm256_storeu_si256(distances.as_mut_ptr().add(8) as *mut __m256i, d1);
-            _mm256_storeu_si256(distances.as_mut_ptr().add(16) as *mut __m256i, d2);
-            _mm256_storeu_si256(distances.as_mut_ptr().add(24) as *mut __m256i, d3);
-            let mut left = !matched;
-            // A mixed group on a scanned page still holds few distinct bins,
-            // each repeated: a run of increments of one counter waits on
-            // itself, so a few more bins are counted a vector compare at a
-            // time before the rest go one by one.
-            for _ in 0..REPEATED_BINS {
-                if left == 0 {
-                    return;
-                }
-                let bin = distances[left.trailing_zeros() as usize];
-                matched = matching(_mm256_set1_epi32(bin));
-                *histogram.add(bin as usize) += matched.count_ones();
-                left &= !matched;
+            for (part, &ordered) in ordered.iter().enumerate() {
+                _mm256_storeu_si256(
+                    distances.as_mut_ptr().add(part * 8) as *mut __m256i,
+                    ordered,
+                );
             }
-            while left != 0 {
-                *histogram.add(distances[left.trailing_zeros() as usize] as usize) += 1;
-                left &= left - 1;
+            while starts != 0 {
+                let start = starts.trailing_zeros();
+                starts &= starts - 1;
+                // `trailing_zeros` of no bits is 32, the end of the group.
+                let length = starts.trailing_zeros() - start;
+                *histogram.add(distances[start as usize] as usize) += length;
             }
         }
     }
