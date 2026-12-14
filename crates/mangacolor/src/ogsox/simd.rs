@@ -50,6 +50,20 @@ pub(super) fn chroma_of_squared_4(squared: i32) -> f32 {
     ((squared as f32).sqrt() / 570.0f32).min(1.0f32)
 }
 
+/// Squared chromas below this are answered from [`small_chromas`].
+const SMALL_CHROMAS: usize = 1024;
+
+/// [`chroma_of_squared_4`] for every squared chroma below [`SMALL_CHROMAS`],
+/// which on a scanned page is nearly every one that is not zero.
+///
+/// The square root and the division share one divider, and this replaces
+/// both with a load of the value the same two operations produce.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn small_chromas() -> &'static [f32; SMALL_CHROMAS] {
+    static TABLE: std::sync::OnceLock<[f32; SMALL_CHROMAS]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|squared| chroma_of_squared_4(squared as i32)))
+}
+
 /// Whether one pixel is a lookup hit.
 #[inline]
 fn counts_as_hit(lookup: &LookupTable, threshold: u16, red: u8, green: u8, blue: u8) -> bool {
@@ -556,7 +570,9 @@ mod x86 {
     use std::arch::x86_64::*;
 
     use super::super::REDUCTION_LANES;
-    use super::{chroma_of_squared_4, counts_as_hit, squared_chroma_4};
+    use super::{
+        SMALL_CHROMAS, chroma_of_squared_4, counts_as_hit, small_chromas, squared_chroma_4,
+    };
     use crate::lookup::LookupTable;
 
     /// How many pixels one chroma iteration covers: exactly the eight lanes.
@@ -573,10 +589,14 @@ mod x86 {
         let dx = _mm256_sub_epi32(red, green);
         let twice_dx = _mm256_slli_epi32::<1>(dx);
         let yb = _mm256_sub_epi32(_mm256_add_epi32(red, green), _mm256_slli_epi32::<1>(blue));
-        _mm256_add_epi32(
-            _mm256_mullo_epi32(twice_dx, twice_dx),
-            _mm256_mullo_epi32(yb, yb),
-        )
+        // Both terms fit an `i16`: one in each half of the lane, and `madd`
+        // gives the sum of their squares in one operation instead of two
+        // 32-bit multiplies.
+        let pair = _mm256_or_si256(
+            _mm256_and_si256(twice_dx, _mm256_set1_epi32(0xffff)),
+            _mm256_slli_epi32::<16>(yb),
+        );
+        _mm256_madd_epi16(pair, pair)
     }
 
     /// The graph's clipped chroma for eight pixels.
@@ -652,6 +672,7 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     unsafe fn step(
         squared: __m256i,
+        small: *const f32,
         sum: &mut __m256,
         squared_sum: &mut __m256,
         running_maximum: &mut __m256,
@@ -662,7 +683,15 @@ mod x86 {
             if all_gray {
                 return;
             }
-            let value = chroma8(squared);
+            let all_small = _mm256_movemask_epi8(_mm256_cmpgt_epi32(
+                _mm256_set1_epi32(SMALL_CHROMAS as i32),
+                squared,
+            )) == -1;
+            let value = if all_small {
+                _mm256_i32gather_ps::<4>(small, squared)
+            } else {
+                chroma8(squared)
+            };
             *sum = _mm256_add_ps(*sum, value);
             // A product and then a sum: a fused multiply-add would round once.
             *squared_sum = _mm256_add_ps(*squared_sum, _mm256_mul_ps(value, value));
@@ -684,6 +713,7 @@ mod x86 {
         reds: &[u8],
         greens: &[u8],
         blues: &[u8],
+        small: *const f32,
         sum: &mut __m256,
         squared_sum: &mut __m256,
         running_maximum: &mut __m256,
@@ -698,12 +728,14 @@ mod x86 {
                 );
                 step(
                     _mm512_castsi512_si256(squared),
+                    small,
                     sum,
                     squared_sum,
                     running_maximum,
                 );
                 step(
                     _mm512_extracti64x4_epi64::<1>(squared),
+                    small,
                     sum,
                     squared_sum,
                     running_maximum,
@@ -786,11 +818,13 @@ mod x86 {
             let mut squared_sum = _mm256_loadu_ps(squared_lanes.as_ptr());
             // Chroma is never negative, so zero is a valid identity to start from.
             let mut running_maximum = _mm256_setzero_ps();
+            let small = small_chromas().as_ptr();
             if AVX512 {
                 index = accumulate_wide(
                     reds,
                     greens,
                     blues,
+                    small,
                     &mut sum,
                     &mut squared_sum,
                     &mut running_maximum,
@@ -802,7 +836,13 @@ mod x86 {
                     load8(greens.as_ptr().add(index)),
                     load8(blues.as_ptr().add(index)),
                 );
-                step(squared, &mut sum, &mut squared_sum, &mut running_maximum);
+                step(
+                    squared,
+                    small,
+                    &mut sum,
+                    &mut squared_sum,
+                    &mut running_maximum,
+                );
                 index += STEP;
             }
             _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
