@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.0.4] - 2026-12-17
+
 ### Changed
 
 - OGSOV color detection is about four times faster on aarch64, with identical

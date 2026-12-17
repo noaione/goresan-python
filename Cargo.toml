@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 authors = ["serik.at collective <intra@serik.at>", "noaione <noaione@n4o.xyz>", "anon <anon@example.com>"]
 license = "MPL-2.0"
