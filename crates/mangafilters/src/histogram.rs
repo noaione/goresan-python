@@ -125,11 +125,16 @@ fn striped_counts(data: &[u8], stride: usize, width: usize, height: usize) -> Op
     for row in 0..height {
         let start = row * stride;
         let line = data.get(start..start + width)?;
-        for (column, &value) in line.iter().enumerate() {
-            let striped = stripes.get_mut(column & (U8_STRIPES - 1))?;
-            if let Some(count) = striped.get_mut(usize::from(value)) {
+        let (chunks, rest) = line.as_chunks::<U8_STRIPES>();
+        for chunk in chunks {
+            for (table, &value) in stripes.iter_mut().zip(chunk) {
+                let count = &mut table[usize::from(value)];
                 *count = count.saturating_add(1);
             }
+        }
+        for &value in rest {
+            let count = &mut stripes[0][usize::from(value)];
+            *count = count.saturating_add(1);
         }
     }
 
@@ -626,13 +631,16 @@ fn rgb_interleaved_counts<const STRIPES: usize>(
             let px_start = column * 3;
             let px_end = px_start + count * 3;
             luma::rows_rgb_u8(&line[px_start..px_end], &mut samples[..count]);
-            for (offset, &value) in samples[..count].iter().enumerate() {
-                let Some(table) = tables.get_mut(offset % STRIPES) else {
-                    continue;
-                };
-                if let Some(counter) = table.get_mut(usize::from(value)) {
+            let (chunks, rest) = samples[..count].as_chunks::<STRIPES>();
+            for chunk in chunks {
+                for (table, &value) in tables.iter_mut().zip(chunk) {
+                    let counter = &mut table[usize::from(value)];
                     *counter = counter.saturating_add(1);
                 }
+            }
+            for &value in rest {
+                let counter = &mut tables[0][usize::from(value)];
+                *counter = counter.saturating_add(1);
             }
             column += count;
         }
