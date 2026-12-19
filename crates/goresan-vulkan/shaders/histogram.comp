@@ -39,10 +39,10 @@ uint shade(uint x, uint y) {
     uint offset = y * p.src_stride_bytes + x * p.bytes * p.channels;
     uint value = sample_at(offset);
     if (p.channels == 3u) {
-        // BT.601 luma in 16-bit fixed point, rounded to native sample units.
-        value = (value * 19595u
-            + sample_at(offset + p.bytes) * 38470u
-            + sample_at(offset + 2u * p.bytes) * 7471u + 32768u) >> 16u;
+        // BT.709 luma in 16-bit fixed point, the CPU's `mangafilters::luma`.
+        value = (value * 13933u
+            + sample_at(offset + p.bytes) * 46871u
+            + sample_at(offset + 2u * p.bytes) * 4732u + 32768u) >> 16u;
     }
     return min(value, p.bins - 1u);
 }

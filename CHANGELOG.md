@@ -28,6 +28,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
   panel-border check. Recompute them to get it.
 - `SeamScore` gains `trim_left` and `trim_right`.
 
+### Fixed
+
+- The Vulkan histogram reads RGB as BT.709 luma, like the CPU. It still used
+  BT.601, so peaks, levels and posterize on RGB frames differed between the two.
+
 ## [0.0.4] - 2026-12-17
 
 ### Changed
