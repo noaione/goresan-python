@@ -81,19 +81,7 @@ fn gray_px(channels: Channels, px: &[u8]) -> f32 {
     }
 }
 
-fn percentile99(plane: &[u8]) -> f64 {
-    // four interleaved histograms avoid store-to-load stalls on flat regions
-    let mut hists = [[0usize; 256]; 4];
-    let (quads, rest) = plane.as_chunks::<4>();
-    for q in quads {
-        for (h, &v) in hists.iter_mut().zip(q) {
-            h[v as usize] += 1;
-        }
-    }
-    for &v in rest {
-        hists[0][v as usize] += 1;
-    }
-    let hist: [usize; 256] = std::array::from_fn(|i| hists.iter().map(|h| h[i]).sum());
+fn percentile99_from_hist(hist: &[usize; 256], total: usize) -> f64 {
     let nth = |k: usize| -> f64 {
         let mut seen = 0;
         for (v, &c) in hist.iter().enumerate() {
@@ -104,11 +92,11 @@ fn percentile99(plane: &[u8]) -> f64 {
         }
         255.0
     };
-    let virt = (plane.len() - 1) as f64 * (99.0 / 100.0);
+    let virt = (total - 1) as f64 * (99.0 / 100.0);
     let prev = virt.floor();
     let t = virt - prev;
     let a = nth(prev as usize);
-    let b = nth((prev as usize + 1).min(plane.len() - 1));
+    let b = nth((prev as usize + 1).min(total - 1));
     let diff = b - a;
     if t >= 0.5 {
         b - diff * (1.0 - t)
@@ -239,22 +227,14 @@ pub fn edge_features(img: &PageImage<'_>) -> EdgeFeatures {
         }
     }
 
-    let luma = resample::to_luma(img.data, img.channels);
-    let all: Vec<usize> = (0..width).collect();
-    let plane = resample::resize_cols(
-        plane(&luma, w, h, 1),
-        (width, WORK_H),
-        Filter::Bilinear,
-        &all,
-        false,
-    );
+    let hist = resample::luma_bilinear_histogram(img.data, w, h, img.channels, (width, WORK_H));
     let (left_has_panel_border, right_has_panel_border) = panel_borders(img, width);
     EdgeFeatures {
         height: img.height,
         width: img.width,
         left,
         right,
-        paper: percentile99(&plane),
+        paper: percentile99_from_hist(&hist, width * WORK_H),
         left_has_panel_border,
         right_has_panel_border,
     }

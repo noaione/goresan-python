@@ -445,24 +445,23 @@ dispatch_kernel! {
 dispatch_kernel! {
     // Vertical pass over only the source columns in `spans`, packing them contiguously.
     fn vertical_spans(
-        src: &[u8],
-        sw: usize,
-        c: usize,
+        src: Plane<'_>,
         first: usize,
         v: &Coeffs,
         oh: usize,
         spans: &[std::ops::Range<usize>],
         needed: usize,
     ) -> Vec<u8> {
+        let c = src.channels;
         let out_stride = needed * c;
-        let src_stride = sw * c;
+        let src_stride = src.width * c;
         let mut res = vec![0u8; oh * out_stride];
         let mut acc = vec![0i32; out_stride];
         for (y, dst) in res.chunks_exact_mut(out_stride).enumerate() {
             let (ymin, n) = v.bounds[y];
             acc.fill(1i32 << (PRECISION_BITS - 1));
             for (i, &w) in v.k[y * v.ksize..y * v.ksize + n].iter().enumerate() {
-                let row = &src[(ymin + i - first) * src_stride..][..src_stride];
+                let row = &src.data[(ymin + i - first) * src_stride..][..src_stride];
                 let mut offset = 0;
                 for span in spans {
                     let bytes = span.len() * c;
@@ -526,7 +525,16 @@ pub(crate) fn resize_cols(
         let mut out = if let Some(v) = vert.as_ref() {
             if vertical_first {
                 let tmp = vertical(&compact, needed * 4, row_range.start, v, oh);
-                horizontal_remapped(&tmp, needed, 4, 0..oh, horiz.as_ref(), cols, &spans, &offsets)
+                horizontal_remapped(
+                    &tmp,
+                    needed,
+                    4,
+                    0..oh,
+                    horiz.as_ref(),
+                    cols,
+                    &spans,
+                    &offsets,
+                )
             } else {
                 let tmp = horizontal_remapped(
                     &compact,
@@ -563,8 +571,29 @@ pub(crate) fn resize_cols(
         let spans = source_spans(cols, horiz.as_ref());
         let (offsets, needed) = span_offsets(&spans);
         if needed < sw {
-            let tmp = vertical_spans(src, sw, c, 0, &v, oh, &spans, needed);
-            return horizontal_remapped(&tmp, needed, c, 0..oh, horiz.as_ref(), cols, &spans, &offsets);
+            let tmp = vertical_spans(
+                Plane {
+                    data: src,
+                    width: sw,
+                    height: sh,
+                    channels: c,
+                },
+                0,
+                &v,
+                oh,
+                &spans,
+                needed,
+            );
+            return horizontal_remapped(
+                &tmp,
+                needed,
+                c,
+                0..oh,
+                horiz.as_ref(),
+                cols,
+                &spans,
+                &offsets,
+            );
         }
         let tmp = vertical(src, sw * c, 0, &v, oh);
         return horizontal(&tmp, sw, c, 0..oh, horiz.as_ref(), cols);
@@ -622,7 +651,12 @@ fn premultiply_spans(
             let bytes = span.len() * 4;
             let dst = &mut dst_row[offset..offset + bytes];
             let src = &src_row[span.start * 4..span.end * 4];
-            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
                 let a = s[3] as u32;
                 *d = [
                     muldiv255(s[0] as u32, a) as u8,
@@ -650,27 +684,32 @@ fn unpremultiply(rgba: &mut [u8]) {
 }
 
 /// Pillow's `alpha_composite` over opaque white needs two coefficients that depend only on alpha.
-fn white_coeffs() -> [(u32, u32); 256] {
+const WHITE_COEFFS: [(u32, u32); 256] = {
     const P: u32 = 7;
-    std::array::from_fn(|sa| {
-        let sa = sa as u32;
+    let mut table = [(0u32, 0u32); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let sa = i as u32;
         if sa == 0 {
-            return (0, 255 << P);
+            table[i] = (0, 255 << P);
+        } else {
+            let outa255 = sa * 255 + 255 * (255 - sa);
+            let coef1 = sa * 255 * 255 * (1 << P) / outa255;
+            table[i] = (coef1, 255 * (1 << P) - coef1);
         }
-        let outa255 = sa * 255 + 255 * (255 - sa);
-        let coef1 = sa * 255 * 255 * (1 << P) / outa255;
-        (coef1, 255 * (1 << P) - coef1)
-    })
-}
+        i += 1;
+    }
+    table
+};
 
 /// An RGBA pixel composited over opaque white, as luma.
 #[inline]
-fn composite_white_luma(px: &[u8; 4], coeffs: &[(u32, u32); 256]) -> u8 {
+fn composite_white_luma(px: &[u8; 4]) -> u8 {
     const P: u32 = 7;
     if px[3] == 0 {
         return 255;
     }
-    let (coef1, coef2) = coeffs[px[3] as usize];
+    let (coef1, coef2) = WHITE_COEFFS[px[3] as usize];
     let mix = |c: u8| {
         let t = c as u32 * coef1 + 255 * coef2 + (0x80 << P);
         (((t >> 8) + t) >> 8 >> P) as u8
@@ -678,26 +717,748 @@ fn composite_white_luma(px: &[u8; 4], coeffs: &[(u32, u32); 256]) -> u8 {
     luma(mix(px[0]), mix(px[1]), mix(px[2]))
 }
 
-/// The page as a BT.709 luma plane (composited onto white when it has alpha).
-pub(crate) fn to_luma(data: &[u8], channels: crate::Channels) -> std::borrow::Cow<'_, [u8]> {
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn luma_neon_16(
+    r: std::arch::aarch64::uint8x16_t,
+    g: std::arch::aarch64::uint8x16_t,
+    b: std::arch::aarch64::uint8x16_t,
+) -> std::arch::aarch64::uint8x16_t {
+    use std::arch::aarch64::*;
+    const RED: u16 = 13_933;
+    const GREEN: u16 = 46_871;
+    const BLUE: u16 = 4_732;
+    const ROUND: u32 = 32_768;
+
+    // SAFETY: pure NEON register arithmetic, no memory access.
+    unsafe {
+        let w_r = vdup_n_u16(RED);
+        let w_g = vdup_n_u16(GREEN);
+        let w_b = vdup_n_u16(BLUE);
+        let w_rq = vdupq_n_u16(RED);
+        let w_gq = vdupq_n_u16(GREEN);
+        let w_bq = vdupq_n_u16(BLUE);
+        let round = vdupq_n_u32(ROUND);
+
+        let r0 = vmovl_u8(vget_low_u8(r));
+        let g0 = vmovl_u8(vget_low_u8(g));
+        let b0 = vmovl_u8(vget_low_u8(b));
+        let s00 = vmlal_u16(
+            vmlal_u16(
+                vmlal_u16(round, vget_low_u16(r0), w_r),
+                vget_low_u16(g0),
+                w_g,
+            ),
+            vget_low_u16(b0),
+            w_b,
+        );
+        let s01 = vmlal_high_u16(
+            vmlal_high_u16(vmlal_high_u16(round, r0, w_rq), g0, w_gq),
+            b0,
+            w_bq,
+        );
+        let out0 = vcombine_u16(vshrn_n_u32::<16>(s00), vshrn_n_u32::<16>(s01));
+
+        let r1 = vmovl_high_u8(r);
+        let g1 = vmovl_high_u8(g);
+        let b1 = vmovl_high_u8(b);
+        let s10 = vmlal_u16(
+            vmlal_u16(
+                vmlal_u16(round, vget_low_u16(r1), w_r),
+                vget_low_u16(g1),
+                w_g,
+            ),
+            vget_low_u16(b1),
+            w_b,
+        );
+        let s11 = vmlal_high_u16(
+            vmlal_high_u16(vmlal_high_u16(round, r1, w_rq), g1, w_gq),
+            b1,
+            w_bq,
+        );
+        let out1 = vcombine_u16(vshrn_n_u32::<16>(s10), vshrn_n_u32::<16>(s11));
+
+        vmovn_high_u16(vmovn_u16(out0), out1)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn rgb_to_luma_neon(src: &[u8], dst: &mut [u8]) {
+    use std::arch::aarch64::{vld3q_u8, vst1q_u8};
+
+    let pixels = dst.len();
+    assert!(src.len() >= pixels * 3);
+    let mut i = 0;
+    // SAFETY: `i + 16 <= pixels` guarantees 48 bytes in `src` and 16 in `dst`.
+    unsafe {
+        while i + 16 <= pixels {
+            let rgb = vld3q_u8(src.as_ptr().add(i * 3));
+            vst1q_u8(dst.as_mut_ptr().add(i), luma_neon_16(rgb.0, rgb.1, rgb.2));
+            i += 16;
+        }
+    }
+    for (d, p) in dst[i..]
+        .iter_mut()
+        .zip(src[i * 3..pixels * 3].as_chunks::<3>().0)
+    {
+        *d = luma(p[0], p[1], p[2]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn rgba_to_luma_neon(src: &[u8], dst: &mut [u8]) {
+    use std::arch::aarch64::{vld4q_u8, vminvq_u8, vst1q_u8};
+
+    let pixels = dst.len();
+    assert!(src.len() >= pixels * 4);
+    let mut i = 0;
+    // SAFETY: `i + 16 <= pixels` guarantees 64 bytes in `src` and 16 in `dst`.
+    unsafe {
+        while i + 16 <= pixels {
+            let rgba = vld4q_u8(src.as_ptr().add(i * 4));
+            if vminvq_u8(rgba.3) == 255 {
+                vst1q_u8(
+                    dst.as_mut_ptr().add(i),
+                    luma_neon_16(rgba.0, rgba.1, rgba.2),
+                );
+            } else {
+                for (d, p) in dst[i..i + 16]
+                    .iter_mut()
+                    .zip(src[i * 4..(i + 16) * 4].as_chunks::<4>().0)
+                {
+                    *d = composite_white_luma(p);
+                }
+            }
+            i += 16;
+        }
+    }
+    for (d, p) in dst[i..]
+        .iter_mut()
+        .zip(src[i * 4..pixels * 4].as_chunks::<4>().0)
+    {
+        *d = composite_white_luma(p);
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+dispatch_kernel! {
+    fn rgb_to_luma_generic(src: &[u8], dst: &mut [u8]) {
+        for (d, p) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
+            *d = luma(p[0], p[1], p[2]);
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+dispatch_kernel! {
+    fn rgba_to_luma_generic(src: &[u8], dst: &mut [u8]) {
+        let (chunks, tail) = src.as_chunks::<4>().0.as_chunks::<16>();
+        let (dst_chunks, dst_tail) = dst.as_chunks_mut::<16>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(chunks) {
+            if sc.iter().all(|p| p[3] == 255) {
+                for (d, p) in dc.iter_mut().zip(sc) {
+                    *d = luma(p[0], p[1], p[2]);
+                }
+            } else {
+                for (d, p) in dc.iter_mut().zip(sc) {
+                    *d = composite_white_luma(p);
+                }
+            }
+        }
+        for (d, p) in dst_tail.iter_mut().zip(tail) {
+            *d = composite_white_luma(p);
+        }
+    }
+}
+
+/// Convert `dst.len()` pixels from `src` to BT.709 luma (compositing RGBA over white).
+fn to_luma_slice(src: &[u8], channels: crate::Channels, dst: &mut [u8]) {
     use crate::Channels::*;
     match channels {
-        Gray => data.into(),
-        Rgb => data
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|p| luma(p[0], p[1], p[2]))
-            .collect::<Vec<_>>()
-            .into(),
+        Gray => dst.copy_from_slice(&src[..dst.len()]),
+        Rgb => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: NEON is enabled on this target.
+            unsafe {
+                rgb_to_luma_neon(src, dst);
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            rgb_to_luma_generic(src, dst);
+        }
         Rgba => {
-            let coeffs = white_coeffs();
-            data.as_chunks::<4>()
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: NEON is enabled on this target.
+            unsafe {
+                rgba_to_luma_neon(src, dst);
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            rgba_to_luma_generic(src, dst);
+        }
+    }
+}
+
+/// The page as a BT.709 luma plane (composited onto white when it has alpha).
+fn to_luma(data: &[u8], channels: crate::Channels) -> std::borrow::Cow<'_, [u8]> {
+    if channels == crate::Channels::Gray {
+        return data.into();
+    }
+    let pixels = data.len() / channels.count();
+    let mut out = vec![0u8; pixels];
+    to_luma_slice(data, channels, &mut out);
+    out.into()
+}
+
+/// Accumulate a row into four interleaved histograms to avoid store-to-load stalls.
+#[inline]
+fn count_row(row: &[u8], hists: &mut [[usize; 256]; 4]) {
+    let (quads, rest) = row.as_chunks::<4>();
+    for q in quads {
+        for (h, &v) in hists.iter_mut().zip(q) {
+            h[v as usize] += 1;
+        }
+    }
+    for &v in rest {
+        hists[0][v as usize] += 1;
+    }
+}
+
+dispatch_kernel! {
+    fn vertical_row(
+        src: &[u8],
+        ow: usize,
+        first: usize,
+        ymin: usize,
+        weights: &[i32],
+        acc: &mut [i32],
+        out: &mut [u8],
+    ) {
+        acc.fill(1i32 << (PRECISION_BITS - 1));
+        for (i, &w) in weights.iter().enumerate() {
+            let row = &src[(ymin + i - first) * ow..][..ow];
+            for (a, &p) in acc.iter_mut().zip(row) {
+                *a += p as i32 * w;
+            }
+        }
+        for (d, &a) in out.iter_mut().zip(&*acc) {
+            *d = clip8(a);
+        }
+    }
+}
+
+/// Resize the page's BT.709 luma plane to `(ow, oh)` with Pillow's bilinear filter
+/// and return its 256-bin histogram without materializing the full resized plane.
+pub(crate) fn luma_bilinear_histogram(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    channels: crate::Channels,
+    (ow, oh): (usize, usize),
+) -> [usize; 256] {
+    const STRIP: usize = 32;
+    let c = channels.count();
+    let horiz = (ow != w).then(|| precompute(w, ow, Filter::Bilinear));
+    let vert = (oh != h).then(|| precompute(h, oh, Filter::Bilinear));
+    let vertical_first = h > oh && (h - oh) as i64 > (w as i64 - ow as i64) * 2;
+    let packed_h = horiz.as_ref().map(|co| {
+        let all: Vec<usize> = (0..ow).collect();
+        pack_bounds(&all, co)
+    });
+
+    let mut hists = [[0usize; 256]; 4];
+
+    // Case A: no vertical resize.
+    let Some(v) = vert else {
+        if let Some((bounds, weights)) = packed_h.as_ref() {
+            let mut luma_buf = if channels == crate::Channels::Gray {
+                Vec::new()
+            } else {
+                vec![0u8; STRIP.min(h) * w]
+            };
+            let mut h_buf = vec![0u8; STRIP.min(h) * ow];
+            for r0 in (0..h).step_by(STRIP) {
+                let rows = STRIP.min(h - r0);
+                let dst = &mut h_buf[..rows * ow];
+                if channels == crate::Channels::Gray {
+                    horizontal_pass_1(dst, data, w, r0..r0 + rows, bounds, weights);
+                } else {
+                    let luma_dst = &mut luma_buf[..rows * w];
+                    to_luma_slice(&data[r0 * w * c..(r0 + rows) * w * c], channels, luma_dst);
+                    horizontal_pass_1(dst, luma_dst, w, 0..rows, bounds, weights);
+                }
+                for row in dst.chunks_exact(ow) {
+                    count_row(row, &mut hists);
+                }
+            }
+        } else if channels == crate::Channels::Gray {
+            count_row(data, &mut hists);
+        } else {
+            let mut luma_buf = vec![0u8; STRIP.min(h) * w];
+            for r0 in (0..h).step_by(STRIP) {
+                let rows = STRIP.min(h - r0);
+                let luma_dst = &mut luma_buf[..rows * w];
+                to_luma_slice(&data[r0 * w * c..(r0 + rows) * w * c], channels, luma_dst);
+                for row in luma_dst.chunks_exact(w) {
+                    count_row(row, &mut hists);
+                }
+            }
+        }
+        return std::array::from_fn(|i| hists.iter().map(|hist| hist[i]).sum());
+    };
+
+    // Case C: vertical pass first.
+    if vertical_first {
+        let luma = to_luma(data, channels);
+        let mut h_buf = vec![0u8; STRIP.min(oh) * ow];
+        let mut v_buf = vec![0u8; STRIP.min(oh) * w];
+        let mut acc = vec![0i32; w];
+        for y0 in (0..oh).step_by(STRIP) {
+            let rows = STRIP.min(oh - y0);
+            let v_dst = &mut v_buf[..rows * w];
+            for (dy, dst) in v_dst.chunks_exact_mut(w).enumerate() {
+                let y = y0 + dy;
+                let (ymin, n) = v.bounds[y];
+                let wi = &v.k[y * v.ksize..y * v.ksize + n];
+                vertical_row(&luma, w, 0, ymin, wi, &mut acc, dst);
+            }
+            if let Some((bounds, weights)) = packed_h.as_ref() {
+                let dst = &mut h_buf[..rows * ow];
+                horizontal_pass_1(dst, v_dst, w, 0..rows, bounds, weights);
+                for row in dst.chunks_exact(ow) {
+                    count_row(row, &mut hists);
+                }
+            } else {
+                for row in v_dst.chunks_exact(w) {
+                    count_row(row, &mut hists);
+                }
+            }
+        }
+        return std::array::from_fn(|i| hists.iter().map(|hist| hist[i]).sum());
+    }
+
+    // Case B: horizontal pass first with a sliding cache of filtered rows.
+    let mut max_src_rows = 0usize;
+    for y0 in (0..oh).step_by(STRIP) {
+        let y1 = (y0 + STRIP).min(oh);
+        let mut rs = usize::MAX;
+        let mut re = 0usize;
+        for &(ymin, n) in &v.bounds[y0..y1] {
+            if n > 0 {
+                rs = rs.min(ymin);
+                re = re.max(ymin + n);
+            }
+        }
+        if rs != usize::MAX {
+            max_src_rows = max_src_rows.max(re - rs);
+        }
+    }
+    let mut h_buf = vec![0u8; max_src_rows * ow];
+    let mut luma_buf = if channels == crate::Channels::Gray {
+        Vec::new()
+    } else {
+        vec![0u8; STRIP.min(h) * w]
+    };
+    let mut acc = vec![0i32; ow];
+    let mut row_out = vec![0u8; ow];
+    let mut cached_start = 0usize;
+    let mut cached_end = 0usize;
+
+    for y0 in (0..oh).step_by(STRIP) {
+        let y1 = (y0 + STRIP).min(oh);
+        let mut r_start = usize::MAX;
+        let mut r_end = 0usize;
+        for &(ymin, n) in &v.bounds[y0..y1] {
+            if n > 0 {
+                r_start = r_start.min(ymin);
+                r_end = r_end.max(ymin + n);
+            }
+        }
+        if r_start == usize::MAX {
+            for _ in y0..y1 {
+                row_out.fill(clip8(1i32 << (PRECISION_BITS - 1)));
+                count_row(&row_out, &mut hists);
+            }
+            continue;
+        }
+
+        let (fetch_start, dst_offset) = if r_start >= cached_start && r_start < cached_end {
+            let keep = cached_end.min(r_end) - r_start;
+            let shift = r_start - cached_start;
+            if shift > 0 {
+                h_buf.copy_within(shift * ow..(shift + keep) * ow, 0);
+            }
+            (r_start + keep, keep)
+        } else {
+            (r_start, 0)
+        };
+
+        let missing = r_end - fetch_start;
+        if missing > 0 {
+            let mut written = dst_offset;
+            for chunk_start in (fetch_start..r_end).step_by(STRIP) {
+                let rows = STRIP.min(r_end - chunk_start);
+                let dst = &mut h_buf[written * ow..(written + rows) * ow];
+                if let Some((bounds, weights)) = packed_h.as_ref() {
+                    if channels == crate::Channels::Gray {
+                        horizontal_pass_1(
+                            dst,
+                            data,
+                            w,
+                            chunk_start..chunk_start + rows,
+                            bounds,
+                            weights,
+                        );
+                    } else {
+                        let luma_dst = &mut luma_buf[..rows * w];
+                        to_luma_slice(
+                            &data[chunk_start * w * c..(chunk_start + rows) * w * c],
+                            channels,
+                            luma_dst,
+                        );
+                        horizontal_pass_1(dst, luma_dst, w, 0..rows, bounds, weights);
+                    }
+                } else if channels == crate::Channels::Gray {
+                    dst.copy_from_slice(&data[chunk_start * w..(chunk_start + rows) * w]);
+                } else {
+                    to_luma_slice(
+                        &data[chunk_start * w * c..(chunk_start + rows) * w * c],
+                        channels,
+                        dst,
+                    );
+                }
+                written += rows;
+            }
+        }
+        cached_start = r_start;
+        cached_end = r_end;
+
+        for y in y0..y1 {
+            let (ymin, n) = v.bounds[y];
+            let wi = &v.k[y * v.ksize..y * v.ksize + n];
+            vertical_row(&h_buf, ow, r_start, ymin, wi, &mut acc, &mut row_out);
+            count_row(&row_out, &mut hists);
+        }
+    }
+
+    std::array::from_fn(|i| hists.iter().map(|hist| hist[i]).sum())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Channels;
+
+    fn ref_horizontal(
+        src: &[u8],
+        sw: usize,
+        c: usize,
+        rows: std::ops::Range<usize>,
+        h: Option<&Coeffs>,
+        cols: &[usize],
+    ) -> Vec<u8> {
+        let nc = cols.len();
+        let mut out = vec![0u8; rows.len() * nc * c];
+        let Some(h) = h else {
+            horizontal_copy(&mut out, src, sw, c, rows, cols);
+            return out;
+        };
+        for (dst, r) in out.chunks_exact_mut(nc * c).zip(rows) {
+            let row = &src[r * sw * c..(r + 1) * sw * c];
+            for (j, &x) in cols.iter().enumerate() {
+                let (xmin, xmax) = h.bounds[x];
+                for ch in 0..c {
+                    let mut acc = 1i32 << (PRECISION_BITS - 1);
+                    for i in 0..xmax {
+                        acc += row[(xmin + i) * c + ch] as i32 * h.k[x * h.ksize + i];
+                    }
+                    dst[j * c + ch] = clip8(acc);
+                }
+            }
+        }
+        out
+    }
+
+    fn ref_premultiply(rgba: &[u8]) -> Vec<u8> {
+        let mut out = rgba.to_vec();
+        for px in out.as_chunks_mut::<4>().0 {
+            let a = px[3] as u32;
+            for v in &mut px[..3] {
+                *v = muldiv255(*v as u32, a) as u8;
+            }
+        }
+        out
+    }
+
+    fn ref_resize(
+        src: Plane<'_>,
+        (ow, oh): (usize, usize),
+        filter: Filter,
+        cols: &[usize],
+        premultiply_rgba: bool,
+    ) -> Vec<u8> {
+        let owned;
+        let data = if premultiply_rgba && src.channels == 4 && (ow, oh) != (src.width, src.height) {
+            owned = ref_premultiply(src.data);
+            owned.as_slice()
+        } else {
+            src.data
+        };
+        let horiz = (ow != src.width).then(|| precompute(src.width, ow, filter));
+        let vert = (oh != src.height).then(|| precompute(src.height, oh, filter));
+        let vertical_first =
+            src.height > oh && (src.height - oh) as i64 > (src.width as i64 - ow as i64) * 2;
+        let mut out = if let Some(v) = vert {
+            if vertical_first {
+                let tmp = vertical(data, src.width * src.channels, 0, &v, oh);
+                ref_horizontal(&tmp, src.width, src.channels, 0..oh, horiz.as_ref(), cols)
+            } else {
+                let (b0, _) = v.bounds[0];
+                let (bl, nl) = v.bounds[oh - 1];
+                let tmp = ref_horizontal(
+                    data,
+                    src.width,
+                    src.channels,
+                    b0..bl + nl,
+                    horiz.as_ref(),
+                    cols,
+                );
+                vertical(&tmp, cols.len() * src.channels, b0, &v, oh)
+            }
+        } else {
+            ref_horizontal(
+                data,
+                src.width,
+                src.channels,
+                0..src.height,
+                horiz.as_ref(),
+                cols,
+            )
+        };
+        if premultiply_rgba && src.channels == 4 && (ow, oh) != (src.width, src.height) {
+            unpremultiply(&mut out);
+        }
+        out
+    }
+
+    fn make_pattern(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn white_coeffs_opaque_matches_luma() {
+        for r in (0..=255u8).step_by(5) {
+            for g in (0..=255u8).step_by(17) {
+                for b in (0..=255u8).step_by(17) {
+                    assert_eq!(composite_white_luma(&[r, g, b, 255]), luma(r, g, b));
+                }
+            }
+        }
+        for c in 0..=255u8 {
+            assert_eq!(composite_white_luma(&[c, c, c, 255]), c);
+        }
+    }
+
+    #[test]
+    fn to_luma_slice_matches_scalar_across_widths_and_alphas() {
+        for w in 0..=65 {
+            // Gray
+            let g = make_pattern(w, 1 + w as u64);
+            let mut got = vec![0u8; w];
+            to_luma_slice(&g, Channels::Gray, &mut got);
+            assert_eq!(got, g, "gray w={w}");
+
+            // RGB
+            let rgb = make_pattern(w * 3, 100 + w as u64);
+            let want: Vec<u8> = rgb
+                .as_chunks::<3>()
                 .0
                 .iter()
-                .map(|p| composite_white_luma(p, &coeffs))
-                .collect::<Vec<_>>()
-                .into()
+                .map(|p| luma(p[0], p[1], p[2]))
+                .collect();
+            let mut got = vec![0u8; w];
+            to_luma_slice(&rgb, Channels::Rgb, &mut got);
+            assert_eq!(got, want, "rgb w={w}");
+
+            // RGBA: random alpha, all opaque, all transparent, single non-255 per lane
+            let mut rgba = make_pattern(w * 4, 200 + w as u64);
+            let want: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(composite_white_luma)
+                .collect();
+            to_luma_slice(&rgba, Channels::Rgba, &mut got);
+            assert_eq!(got, want, "rgba random w={w}");
+
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            let want: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(composite_white_luma)
+                .collect();
+            to_luma_slice(&rgba, Channels::Rgba, &mut got);
+            assert_eq!(got, want, "rgba opaque w={w}");
+
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = 0;
+            }
+            to_luma_slice(&rgba, Channels::Rgba, &mut got);
+            assert!(got.iter().all(|&v| v == 255), "rgba zero alpha w={w}");
+        }
+
+        // Single non-255 alpha in each of the 16 lanes
+        for lane in 0..16 {
+            let mut rgba = make_pattern(19 * 4, 900 + lane as u64);
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            rgba[lane * 4 + 3] = 123;
+            let want: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(composite_white_luma)
+                .collect();
+            let mut got = vec![0u8; 19];
+            to_luma_slice(&rgba, Channels::Rgba, &mut got);
+            assert_eq!(got, want, "rgba single lane={lane}");
+        }
+    }
+
+    #[test]
+    fn resize_cols_matches_reference_exactly() {
+        let shapes = [
+            // vertical_first = false (downscale both)
+            (100, 140, 60, 84),
+            // vertical_first = true (height shrinks > 2x width shrink)
+            (100, 200, 80, 40),
+            // ow == sw, vertical_first = true
+            (80, 160, 80, 40),
+            // oh == sh (horizontal only)
+            (100, 60, 60, 60),
+            // identity
+            (64, 48, 64, 48),
+            // upscale both
+            (30, 40, 60, 80),
+            // odd sizes
+            (37, 53, 21, 17),
+            // upscale width, downscale height
+            (25, 90, 40, 30),
+        ];
+
+        for filter in [Filter::Box, Filter::Bilinear] {
+            for channels in [Channels::Gray, Channels::Rgb, Channels::Rgba] {
+                let c = channels.count();
+                for &(sw, sh, ow, oh) in &shapes {
+                    let data = make_pattern(sw * sh * c, (sw * 31 + sh * 17 + c) as u64);
+                    let src = Plane {
+                        data: &data,
+                        width: sw,
+                        height: sh,
+                        channels: c,
+                    };
+                    let margin = (ow / 6).max(1).min(ow / 2);
+                    let col_sets: [Vec<usize>; 3] = [
+                        (0..margin).chain(ow - margin..ow).collect(),
+                        (ow / 4..(ow / 4 + margin).min(ow)).collect(),
+                        (0..ow).collect(),
+                    ];
+                    let premul_modes: &[bool] = if channels == Channels::Rgba {
+                        &[false, true]
+                    } else {
+                        &[false]
+                    };
+                    for cols in &col_sets {
+                        for &premul in premul_modes {
+                            let got = resize_cols(src, (ow, oh), filter, cols, premul);
+                            let want = ref_resize(src, (ow, oh), filter, cols, premul);
+                            assert_eq!(
+                                got,
+                                want,
+                                "c={c} {sw}x{sh}->{ow}x{oh} premul={premul} nc={}",
+                                cols.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn luma_bilinear_histogram_matches_reference_exactly() {
+        let cases = [
+            // Case A: no vert, no horiz
+            (1, 1, 1, 1),
+            (17, 19, 17, 19),
+            // Case A: horiz only
+            (97, 45, 53, 45),
+            // Case B: horiz-first downscale (typical manga page)
+            (140, 200, 84, 120),
+            (103, 141, 61, 85),
+            // Case B: vertical-only, !vertical_first (upscale)
+            (40, 30, 40, 60),
+            // Case B: upscale both
+            (19, 23, 41, 53),
+            // Case C: vertical-first
+            (40, 200, 24, 120),
+            (40, 120, 40, 50),
+            // Larger strip-boundary case (> 32 rows)
+            (120, 240, 72, 144),
+        ];
+
+        for channels in [Channels::Gray, Channels::Rgb, Channels::Rgba] {
+            let c = channels.count();
+            for &(sw, sh, ow, oh) in &cases {
+                let data = make_pattern(sw * sh * c, (sw * 13 + sh * 29 + ow + c) as u64);
+                let got = luma_bilinear_histogram(&data, sw, sh, channels, (ow, oh));
+
+                let ref_luma: Vec<u8> = match channels {
+                    Channels::Gray => data.clone(),
+                    Channels::Rgb => data
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|p| luma(p[0], p[1], p[2]))
+                        .collect(),
+                    Channels::Rgba => data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(composite_white_luma)
+                        .collect(),
+                };
+                let cols: Vec<usize> = (0..ow).collect();
+                let resized = ref_resize(
+                    Plane {
+                        data: &ref_luma,
+                        width: sw,
+                        height: sh,
+                        channels: 1,
+                    },
+                    (ow, oh),
+                    Filter::Bilinear,
+                    &cols,
+                    false,
+                );
+                let mut want = [0usize; 256];
+                for &v in &resized {
+                    want[v as usize] += 1;
+                }
+                assert_eq!(got, want, "c={c} {sw}x{sh}->{ow}x{oh}");
+            }
         }
     }
 }
