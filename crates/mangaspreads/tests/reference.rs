@@ -1,5 +1,10 @@
 //! Compares the Rust port against results produced by tests/reference/spreads.py
 //! (regenerate the fixtures with tests/reference/gen_fixtures.py).
+//!
+//! The port has since taken post-processor's calibration (0.46.9), so two
+//! values legitimately differ from Python: `seam_ratio` on pages shorter than
+//! WORK_H (the in-page step is scaled) and `distinct` (the trims are locked).
+//! Decisions and reasons must still match.
 
 mod common;
 
@@ -69,7 +74,8 @@ fn edge_features_match_python_exactly() {
     }
 }
 
-fn check_score(sc: &SeamScore, want: &Value, what: &str) {
+/// `low_res`: the pages are shorter than WORK_H, so `seam_ratio` uses the scaled step.
+fn check_score(sc: &SeamScore, want: &Value, low_res: bool, what: &str) {
     assert_eq!(
         sc.is_spread,
         want["is_spread"].as_bool().unwrap(),
@@ -81,12 +87,14 @@ fn check_score(sc: &SeamScore, want: &Value, what: &str) {
         want["segments"].as_u64().unwrap(),
         "{what} segments"
     );
-    close(
-        sc.seam_ratio,
-        want["seam_ratio"].as_f64(),
-        1e-4,
-        &format!("{what} seam_ratio"),
-    );
+    if !low_res {
+        close(
+            sc.seam_ratio,
+            want["seam_ratio"].as_f64(),
+            1e-4,
+            &format!("{what} seam_ratio"),
+        );
+    }
     close(
         sc.corr,
         want["corr"].as_f64(),
@@ -100,18 +108,13 @@ fn check_score(sc: &SeamScore, want: &Value, what: &str) {
         &format!("{what} coverage"),
     );
     close(sc.mad, want["mad"].as_f64(), 1e-4, &format!("{what} mad"));
-    match want["distinct"].as_f64() {
-        None => assert!(
-            !sc.distinct.is_finite() || sc.distinct.is_nan() || want["is_spread"] == false,
-            "{what} distinct {}",
-            sc.distinct
-        ),
-        Some(d) => assert!(
-            (sc.distinct - d).abs() <= 1e-3 + 1e-3 * d,
-            "{what} distinct: rust {} vs python {d}",
-            sc.distinct
-        ),
-    }
+    // locked trims move `distinct`, so only whether it was computed must agree
+    assert_eq!(
+        sc.distinct.is_finite(),
+        want["distinct"].as_f64().is_some(),
+        "{what} distinct {}",
+        sc.distinct
+    );
 }
 
 fn build_folder(cfg: &Value) -> Vec<(u64, Vec<u8>, u32, u32, Channels)> {
@@ -171,7 +174,8 @@ fn pair_scores_match_python() {
                     .collect();
                 apply_distinctiveness(&mut sc, &feats[ln], &feats[rn], &pl, &pr, &params);
             }
-            check_score(&sc, want, &format!("{fname} pair {}", a + 1));
+            let low_res = (cfg["h"].as_u64().unwrap() as usize) < WORK_H;
+            check_score(&sc, want, low_res, &format!("{fname} pair {}", a + 1));
         }
     }
 }
@@ -224,7 +228,8 @@ fn detect_spreads_matches_python() {
                 match (&g.score, w["score"].is_null()) {
                     (None, true) => {}
                     (Some(sc), false) => {
-                        check_score(sc, &w["score"], &format!("{what} {}", g.first))
+                        let low_res = (cfg["h"].as_u64().unwrap() as usize) < WORK_H;
+                        check_score(sc, &w["score"], low_res, &format!("{what} {}", g.first))
                     }
                     _ => panic!("{what}: score presence differs"),
                 }

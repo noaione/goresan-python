@@ -12,22 +12,16 @@ from goresan import spreads
 def test_feature_cache_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
     features = spreads.edge_features(np.full((36, 17), 240, dtype=np.uint8))
     restored = loads(dumps(features))  # ruff: ignore[suspicious-pickle-usage]
-    assert (restored.height, restored.width, restored.paper, restored.left, restored.right) == (
-        features.height,
-        features.width,
-        features.paper,
-        features.left,
-        features.right,
-    )
+    assert restored.__getnewargs__() == features.__getnewargs__()
 
-    # Caches written by mangaspreads and by genga-panel 0.0.1.
+    # Caches written by mangaspreads and by genga-panel 0.0.1, which predate the panel-border flags.
     for package_name, native_name in (("mangaspreads", "_mangaspreads"), ("genga_panel", "spreads")):
         package = ModuleType(package_name)
         native = ModuleType(f"{package_name}.{native_name}")
 
         class EdgeFeatures:
             def __getnewargs__(self):
-                return features.__getnewargs__()
+                return features.__getnewargs__()[:5]
 
         EdgeFeatures.__module__ = native.__name__
         EdgeFeatures.__qualname__ = "EdgeFeatures"
@@ -42,6 +36,7 @@ def test_feature_cache_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
         assert isinstance(loaded, dict)
         assert isinstance(loaded[12], spreads.EdgeFeatures)
         assert loaded[12].left == features.left
+        assert not loaded[12].left_has_panel_border and not loaded[12].right_has_panel_border
         assert loaded[13] is None
 
 

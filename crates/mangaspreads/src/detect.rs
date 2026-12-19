@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::features::{Band, EdgeFeatures, edge_features};
 use crate::image::{Error, PageImage};
 use crate::score::{
-    DetectionParams, SeamScore, apply_distinctiveness, score_features, smooth_band,
+    DetectionParams, SeamScore, apply_distinctiveness, apply_parity_consensus, score_features,
+    smooth_band,
 };
 
 /// A decoded page and the number it has in the book.
@@ -159,6 +160,7 @@ pub fn detect_from_features(
             .collect();
         let index: HashMap<u64, usize> =
             portrait.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+        let (mut firsts, mut scores) = (Vec::new(), Vec::new());
 
         for &a in &usable {
             let Some(b) = a.checked_add(1) else { continue };
@@ -181,12 +183,19 @@ pub fn detect_from_features(
                 apply_distinctiveness(&mut sc, lf, rf, &pool_l, &pool_r, &opts.params);
             }
             if sc.is_spread {
+                firsts.push(a);
+                scores.push(sc);
+            }
+        }
+        apply_parity_consensus(&firsts, &mut scores, &opts.params);
+        for (a, sc) in firsts.into_iter().zip(scores) {
+            if sc.is_spread {
                 let key = if sc.distinct.is_nan() {
                     sc.seam_ratio
                 } else {
                     sc.distinct
                 };
-                candidates.push((key, a, b, Some(sc)));
+                candidates.push((key, a, a + 1, Some(sc)));
             }
         }
     }

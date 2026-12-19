@@ -46,6 +46,10 @@ pub struct EdgeFeatures {
     pub right: Band,
     /// Brightness of blank paper on this page.
     pub paper: f64,
+    /// A straight vertical panel frame runs along the inner left margin.
+    pub left_has_panel_border: bool,
+    /// A straight vertical panel frame runs along the inner right margin.
+    pub right_has_panel_border: bool,
 }
 
 impl EdgeFeatures {
@@ -66,6 +70,15 @@ fn gray_rgba(px: &[u8]) -> f32 {
     let a = px[3] as f32 / 255.0f32;
     let mix = |c: u8| (c as f32 * a + 255.0f32 * (1.0f32 - a)) as u8;
     gray(mix(px[0]), mix(px[1]), mix(px[2]))
+}
+
+#[inline]
+fn gray_px(channels: Channels, px: &[u8]) -> f32 {
+    match channels {
+        Channels::Gray => px[0] as f32,
+        Channels::Rgb => gray(px[0], px[1], px[2]),
+        Channels::Rgba => gray_rgba(px),
+    }
 }
 
 fn percentile99(plane: &[u8]) -> f64 {
@@ -113,6 +126,94 @@ fn plane(data: &[u8], width: usize, height: usize, channels: usize) -> Plane<'_>
     }
 }
 
+/// Box-resize the page to `size`, keeping only `cols` of the output.
+fn sample_cols(img: &PageImage<'_>, size: (usize, usize), cols: &[usize]) -> Vec<u8> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let c = img.channels.count();
+    if img.channels == Channels::Rgba && size != (w, h) {
+        let pre = resample::premultiply(img.data);
+        let mut r = resample::resize(plane(&pre, w, h, c), size, Filter::Box, cols);
+        resample::unpremultiply(&mut r);
+        r
+    } else {
+        resample::resize(plane(img.data, w, h, c), size, Filter::Box, cols)
+    }
+}
+
+/// Rows the inner margins are sampled at when looking for a panel frame.
+const BORDER_H: usize = 300;
+
+/// Look for a panel frame in the inner ~8% of each side. Framed single pages
+/// with gray or gradient margins can otherwise match across the seam.
+fn panel_borders(img: &PageImage<'_>, width: usize) -> (bool, bool) {
+    if width < 4 * EDGE_BAND {
+        return (false, false);
+    }
+    let bw = ((width as f64 * 0.08).round() as usize)
+        .clamp(12, 72)
+        .min(width / 2);
+    let cols: Vec<usize> = (0..bw).chain(width - bw..width).collect();
+    let small = sample_cols(img, (width, BORDER_H), &cols);
+    let (c, nc) = (img.channels.count(), cols.len());
+    // column-major, column 0 = the page edge
+    let mut left = vec![0.0f32; bw * BORDER_H];
+    let mut right = vec![0.0f32; bw * BORDER_H];
+    for y in 0..BORDER_H {
+        let at = |j: usize| gray_px(img.channels, &small[(y * nc + j) * c..(y * nc + j + 1) * c]);
+        for j in 0..bw {
+            left[j * BORDER_H + y] = at(j);
+            right[j * BORDER_H + y] = at(nc - 1 - j);
+        }
+    }
+    (
+        has_panel_frame(&left, bw, BORDER_H),
+        has_panel_frame(&right, bw, BORDER_H),
+    )
+}
+
+fn has_panel_frame(grid: &[f32], bw: usize, h: usize) -> bool {
+    let col = |c: usize| &grid[c * h..(c + 1) * h];
+    let rows = h / 20..h - h / 20;
+    let active = rows.len();
+    for c in 3..bw {
+        let (cur, prev) = (col(c), col(c - 2));
+        let (mut dark_steps, mut steps) = (0usize, 0usize);
+        for y in rows.clone() {
+            let diff = prev[y] - cur[y];
+            dark_steps += usize::from(cur[y] < 100.0 && diff >= 40.0);
+            steps += usize::from(diff.abs() >= 40.0);
+        }
+        let gutter = c - 2;
+        // a light or halftone gutter bounded by a crisp dark stroke
+        if dark_steps * 100 >= active * 50 {
+            let dark: usize = (0..gutter)
+                .map(|g| col(g)[rows.clone()].iter().filter(|&&v| v < 100.0).count())
+                .sum();
+            if dark * 100 < gutter * active * 8 {
+                return true;
+            }
+        }
+        // a stroke of either polarity behind a horizontally flat gutter of 4+ columns
+        if c >= 6 && steps * 100 >= active * 50 {
+            let flat = rows
+                .clone()
+                .filter(|&y| {
+                    let (lo, hi) =
+                        (0..gutter).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), g| {
+                            let v = grid[g * h + y];
+                            (lo.min(v), hi.max(v))
+                        });
+                    hi - lo < 25.0
+                })
+                .count();
+            if flat * 100 >= active * 88 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn edge_features(img: &PageImage<'_>) -> EdgeFeatures {
     let (w, h) = (img.width as usize, img.height as usize);
     let width = ((w * WORK_H) as f64 / h as f64)
@@ -120,33 +221,17 @@ pub fn edge_features(img: &PageImage<'_>) -> EdgeFeatures {
         .max((2 * EDGE_BAND) as f64) as usize;
     let cols: Vec<usize> = (0..EDGE_BAND).chain(width - EDGE_BAND..width).collect();
     let c = img.channels.count();
-    let same_size = width == w && WORK_H == h;
-
-    let small = if img.channels == Channels::Rgba && !same_size {
-        let pre = resample::premultiply(img.data);
-        let mut r = resample::resize(plane(&pre, w, h, c), (width, WORK_H), Filter::Box, &cols);
-        resample::unpremultiply(&mut r);
-        r
-    } else {
-        resample::resize(
-            plane(img.data, w, h, c),
-            (width, WORK_H),
-            Filter::Box,
-            &cols,
-        )
-    };
+    let small = sample_cols(img, (width, WORK_H), &cols);
 
     let nc = cols.len();
     let mut left = Band::zeros();
     let mut right = Band::zeros();
     for row in 0..WORK_H {
         for j in 0..nc {
-            let px = &small[(row * nc + j) * c..(row * nc + j + 1) * c];
-            let g = match img.channels {
-                Channels::Gray => px[0] as f32,
-                Channels::Rgb => gray(px[0], px[1], px[2]),
-                Channels::Rgba => gray_rgba(px),
-            };
+            let g = gray_px(
+                img.channels,
+                &small[(row * nc + j) * c..(row * nc + j + 1) * c],
+            );
             if j < EDGE_BAND {
                 left.col_mut(j)[row] = g;
             } else {
@@ -163,11 +248,14 @@ pub fn edge_features(img: &PageImage<'_>) -> EdgeFeatures {
         Filter::Bilinear,
         &all,
     );
+    let (left_has_panel_border, right_has_panel_border) = panel_borders(img, width);
     EdgeFeatures {
         height: img.height,
         width: img.width,
         left,
         right,
         paper: percentile99(&plane),
+        left_has_panel_border,
+        right_has_panel_border,
     }
 }

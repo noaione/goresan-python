@@ -6,7 +6,27 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- Spread detection takes post-processor's calibration and rejects more false
+  spreads:
+  - a seam is rejected when a straight panel frame runs along either inner
+    margin (`"panel border near inner edge"`).
+  - a seam is rejected when it is too flat or uniform, such as a screentone
+    margin (`DetectionParams.min_macro_std`, default 6).
+  - a seam is rejected when its detail does not correlate
+    (`DetectionParams.min_corr`, default 0.25). Densely hatched seams that
+    line up overall are still accepted.
+  - the distinctiveness test keeps the columns the seam was matched on, so a
+    1 px white gutter no longer lets blank pages beat a real spread.
+  - when most spreads in a book start on one page parity, a spread on the
+    other parity must pass the strict rule.
+- Low-resolution pages (shorter than 1200 px) get a fairer `seam_ratio`.
+- `EdgeFeatures` gains `left_has_panel_border` and `right_has_panel_border`,
+  and its pickles carry them. Caches from older versions, `genga-panel` and
+  `mangaspreads` still load, with both flags off, so they skip the
+  panel-border check. Recompute them to get it.
+- `SeamScore` gains `trim_left` and `trim_right`.
 
 ## [0.0.4] - 2026-12-17
 

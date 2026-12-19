@@ -56,8 +56,18 @@ struct EdgeFeatures(core::EdgeFeatures);
 
 #[pymethods]
 impl EdgeFeatures {
+    // the panel-border flags default to off, so older five-field pickles still load
     #[new]
-    fn new(height: u32, width: u32, paper: f64, left: &[u8], right: &[u8]) -> PyResult<Self> {
+    #[pyo3(signature = (height, width, paper, left, right, left_has_panel_border=false, right_has_panel_border=false))]
+    fn new(
+        height: u32,
+        width: u32,
+        paper: f64,
+        left: &[u8],
+        right: &[u8],
+        left_has_panel_border: bool,
+        right_has_panel_border: bool,
+    ) -> PyResult<Self> {
         let band = |raw: &[u8]| {
             let (chunks, tail) = raw.as_chunks::<4>();
             if !tail.is_empty() {
@@ -73,6 +83,8 @@ impl EdgeFeatures {
             left: band(left)?,
             right: band(right)?,
             paper,
+            left_has_panel_border,
+            right_has_panel_border,
         }))
     }
 
@@ -97,6 +109,18 @@ impl EdgeFeatures {
         self.0.portrait()
     }
 
+    /// A straight vertical panel frame runs along the inner left margin.
+    #[getter]
+    fn left_has_panel_border(&self) -> bool {
+        self.0.left_has_panel_border
+    }
+
+    /// A straight vertical panel frame runs along the inner right margin.
+    #[getter]
+    fn right_has_panel_border(&self) -> bool {
+        self.0.right_has_panel_border
+    }
+
     /// Left band as little-endian float32, column-major (`EDGE_BAND` columns of `WORK_H` rows).
     #[getter]
     fn left<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
@@ -111,13 +135,23 @@ impl EdgeFeatures {
     fn __getnewargs__<'py>(
         &self,
         py: Python<'py>,
-    ) -> (u32, u32, f64, Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+    ) -> (
+        u32,
+        u32,
+        f64,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        bool,
+        bool,
+    ) {
         (
             self.0.height,
             self.0.width,
             self.0.paper,
             band_bytes(py, &self.0.left),
             band_bytes(py, &self.0.right),
+            self.0.left_has_panel_border,
+            self.0.right_has_panel_border,
         )
     }
 
@@ -156,6 +190,10 @@ struct SeamScore {
     distinct: f64,
     /// Mean absolute difference across the seam.
     mad: f64,
+    /// Columns trimmed from the left page's inner edge for the best fit.
+    trim_left: usize,
+    /// Columns trimmed from the right page's inner edge for the best fit.
+    trim_right: usize,
 }
 
 impl From<core::SeamScore> for SeamScore {
@@ -169,6 +207,8 @@ impl From<core::SeamScore> for SeamScore {
             segments: s.segments,
             distinct: s.distinct,
             mad: s.mad,
+            trim_left: s.trim_left,
+            trim_right: s.trim_right,
         }
     }
 }
@@ -243,18 +283,25 @@ struct DetectionParams {
     min_coverage: f64,
     min_segments: usize,
     height_tol: f64,
+    /// The smoothed seam strip must vary at least this much.
+    min_macro_std: f64,
+    /// Minimum median correlation of the seam detail (hatched seams are exempt).
+    min_corr: f64,
 }
 
 #[pymethods]
 impl DetectionParams {
     #[new]
-    #[pyo3(signature = (*, max_distinct=0.7, max_seam_ratio=2.5, min_coverage=0.05, min_segments=3, height_tol=0.02))]
+    #[pyo3(signature = (*, max_distinct=0.7, max_seam_ratio=2.5, min_coverage=0.05, min_segments=3, height_tol=0.02, min_macro_std=6.0, min_corr=0.25))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_distinct: f64,
         max_seam_ratio: f64,
         min_coverage: f64,
         min_segments: usize,
         height_tol: f64,
+        min_macro_std: f64,
+        min_corr: f64,
     ) -> Self {
         Self {
             max_distinct,
@@ -262,17 +309,21 @@ impl DetectionParams {
             min_coverage,
             min_segments,
             height_tol,
+            min_macro_std,
+            min_corr,
         }
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "DetectionParams(max_distinct={}, max_seam_ratio={}, min_coverage={}, min_segments={}, height_tol={})",
+            "DetectionParams(max_distinct={}, max_seam_ratio={}, min_coverage={}, min_segments={}, height_tol={}, min_macro_std={}, min_corr={})",
             self.max_distinct,
             self.max_seam_ratio,
             self.min_coverage,
             self.min_segments,
-            self.height_tol
+            self.height_tol,
+            self.min_macro_std,
+            self.min_corr
         )
     }
 }
@@ -284,6 +335,8 @@ fn core_params(p: Option<DetectionParams>) -> core::DetectionParams {
         min_coverage: p.min_coverage,
         min_segments: p.min_segments,
         height_tol: p.height_tol,
+        min_macro_std: p.min_macro_std,
+        min_corr: p.min_corr,
     })
 }
 

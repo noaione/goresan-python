@@ -24,6 +24,10 @@ class DetectionParams:
     min_coverage: float
     min_segments: int
     height_tol: float
+    min_macro_std: float
+    """The smoothed seam strip must vary at least this much."""
+    min_corr: float
+    """Minimum median correlation of the seam detail (hatched seams are exempt)."""
 
     def __init__(
         self,
@@ -33,12 +37,23 @@ class DetectionParams:
         min_coverage: float = 0.05,
         min_segments: int = 3,
         height_tol: float = 0.02,
+        min_macro_std: float = 6.0,
+        min_corr: float = 0.25,
     ) -> None: ...
 
 class EdgeFeatures:
     """Edge bands of one page (a few tens of KB instead of the image)."""
 
-    def __init__(self, height: int, width: int, paper: float, left: bytes, right: bytes) -> None: ...
+    def __init__(
+        self,
+        height: int,
+        width: int,
+        paper: float,
+        left: bytes,
+        right: bytes,
+        left_has_panel_border: bool = False,
+        right_has_panel_border: bool = False,
+    ) -> None: ...
     @property
     def height(self) -> int: ...
     @property
@@ -49,11 +64,16 @@ class EdgeFeatures:
     @property
     def portrait(self) -> bool: ...
     @property
+    def left_has_panel_border(self) -> bool:
+        """A straight vertical panel frame runs along the inner left margin."""
+    @property
+    def right_has_panel_border(self) -> bool: ...
+    @property
     def left(self) -> bytes:
         """Little-endian float32, column-major (`EDGE_BAND` columns of `WORK_H` rows)."""
     @property
     def right(self) -> bytes: ...
-    def __getnewargs__(self) -> tuple[int, int, float, bytes, bytes]: ...
+    def __getnewargs__(self) -> tuple[int, int, float, bytes, bytes, bool, bool]: ...
 
 class SeamScore:
     is_spread: bool
@@ -66,6 +86,9 @@ class SeamScore:
     distinct: float
     """Seam fit / best fit with any other page; NaN when not computed."""
     mad: float
+    trim_left: int
+    """Columns trimmed from the left page's inner edge for the best fit."""
+    trim_right: int
 
 class SpreadResult:
     first: int

@@ -50,6 +50,12 @@ params = mangaspreads.DetectionParams(max_distinct=0.5)
 | `min_coverage` | `0.05` | Share of the emptier edge that must be artwork. |
 | `min_segments` | `3` | Pieces of the edge that must have detail on both sides. |
 | `height_tol` | `0.02` | How far apart two page heights may be. |
+| `min_macro_std` | `6.0` | How much the smoothed seam must vary (rejects flat or screentone margins). |
+| `min_corr` | `0.25` | Median correlation the seam detail needs; densely hatched seams are exempt. |
+
+Seams along a straight panel frame are always rejected. When most spreads in a
+book start on one page parity, spreads on the other parity must pass the strict
+rule.
 
 With fewer than 16 other pages to compare against, a stricter fixed rule is
 used. Bad input raises `ValueError` or `TypeError`.

@@ -18,5 +18,6 @@ pub use detect::{
 pub use features::{Band, EDGE_BAND, EdgeFeatures, WORK_H, edge_features};
 pub use image::{Channels, Error, PageImage};
 pub use score::{
-    DetectionParams, SeamScore, apply_distinctiveness, score_features, score_seam, smooth_band,
+    DetectionParams, SeamScore, apply_distinctiveness, apply_parity_consensus, score_features,
+    score_seam, smooth_band,
 };
