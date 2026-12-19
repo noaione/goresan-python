@@ -324,30 +324,18 @@ impl Frame {
             Samples::U16(samples) if channels == 3 && !median_filter => {
                 Histogram::from_rgb_u16_interleaved(samples, width * 3, width, height, max)
             }
-            Samples::U8(samples) => count_luma(width, height, max, median_filter, |index| {
-                if channels == 1 {
-                    u16::from(samples[index])
-                } else {
-                    let index = index * 3;
-                    u16::from(mangafilters::luma::luma(
-                        samples[index],
-                        samples[index + 1],
-                        samples[index + 2],
-                    ))
-                }
-            }),
-            Samples::U16(samples) => count_luma(width, height, max, median_filter, |index| {
-                if channels == 1 {
-                    samples[index]
-                } else {
-                    let index = index * 3;
-                    mangafilters::luma::luma_u16(
-                        samples[index],
-                        samples[index + 1],
-                        samples[index + 2],
-                    )
-                }
-            }),
+            Samples::U8(samples) if channels == 1 => {
+                mangafilters::median::from_plane(samples, width, width, height)
+            }
+            Samples::U8(samples) => {
+                mangafilters::median::from_rgb_interleaved(samples, width * 3, width, height)
+            }
+            Samples::U16(samples) if channels == 1 => {
+                mangafilters::median::from_u16_plane(samples, width, width, height, max)
+            }
+            Samples::U16(samples) => {
+                mangafilters::median::from_rgb_u16_interleaved(samples, width * 3, width, height, max)
+            }
             Samples::F32(_) => return Err(PyTypeError::new_err("expected integer samples")),
         };
         histogram.ok_or_else(|| PyMemoryError::new_err("could not allocate the image histogram"))
@@ -413,25 +401,4 @@ impl HistogramInput {
             Self::Gpu(frame) => Ok((frame.get().histogram(median)?, frame.get().integer_depth()?)),
         }
     }
-}
-
-fn count_luma(
-    width: usize,
-    height: usize,
-    max: u16,
-    median_filter: bool,
-    sample: impl Fn(usize) -> u16,
-) -> Option<Histogram> {
-    if median_filter {
-        return mangafilters::median::histogram(width, height, max, |x, y| sample(y * width + x));
-    }
-    let pixels = width * height;
-    let bins = usize::from(max) + 1;
-    let mut counts = Vec::new();
-    counts.try_reserve_exact(bins).ok()?;
-    counts.resize(bins, 0);
-    for index in 0..pixels {
-        counts[usize::from(sample(index).min(max))] += 1;
-    }
-    Histogram::from_counts_for_range(counts, pixels as u64, max)
 }
