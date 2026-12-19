@@ -333,9 +333,13 @@ impl Frame {
             Samples::U16(samples) if channels == 1 => {
                 mangafilters::median::from_u16_plane(samples, width, width, height, max)
             }
-            Samples::U16(samples) => {
-                mangafilters::median::from_rgb_u16_interleaved(samples, width * 3, width, height, max)
-            }
+            Samples::U16(samples) => mangafilters::median::from_rgb_u16_interleaved(
+                samples,
+                width * 3,
+                width,
+                height,
+                max,
+            ),
             Samples::F32(_) => return Err(PyTypeError::new_err("expected integer samples")),
         };
         histogram.ok_or_else(|| PyMemoryError::new_err("could not allocate the image histogram"))

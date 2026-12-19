@@ -190,7 +190,8 @@ mod neon {
     use std::arch::aarch64::{
         uint8x16_t, uint16x8_t, vcombine_u16, vdup_n_u16, vdupq_n_u16, vdupq_n_u32, vget_low_u8,
         vget_low_u16, vld1q_u8, vld3q_u8, vld3q_u16, vmlal_high_u16, vmlal_u16, vmovl_high_u8,
-        vmovl_u8, vmovn_high_u16, vmovn_u16, vreinterpretq_u16_u8, vshrn_n_u32, vst1q_u8, vst1q_u16,
+        vmovl_u8, vmovn_high_u16, vmovn_u16, vreinterpretq_u16_u8, vshrn_n_u32, vst1q_u8,
+        vst1q_u16,
     };
 
     #[inline]

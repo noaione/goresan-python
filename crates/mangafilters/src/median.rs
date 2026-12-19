@@ -315,7 +315,6 @@ fn median_row_u8(top: &[u8], center: &[u8], bottom: &[u8], out: &mut [u8]) {
     {
         // SAFETY: NEON is enabled and lengths were asserted above.
         unsafe { neon::median_row_u8(top, center, bottom, out) };
-        return;
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -336,7 +335,6 @@ fn median_row_u16(top: &[u16], center: &[u16], bottom: &[u16], out: &mut [u16]) 
     {
         // SAFETY: NEON is enabled and lengths were asserted above.
         unsafe { neon::median_row_u16(top, center, bottom, out) };
-        return;
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -724,8 +722,8 @@ mod tests {
                     from_rgb_u16_interleaved(&rgb16, rgb_stride16, width, height, max_val).unwrap();
                 assert_eq!(got_r16.counts(), want_r16.counts(), "r16 {width}x{height}");
 
-                let got_cb = histogram(width, height, 255, |x, y| gray8[y * stride8 + x].into())
-                    .unwrap();
+                let got_cb =
+                    histogram(width, height, 255, |x, y| gray8[y * stride8 + x].into()).unwrap();
                 assert_eq!(got_cb.counts(), want_g8.counts(), "cb {width}x{height}");
             }
         }
