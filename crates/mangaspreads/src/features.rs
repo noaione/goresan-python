@@ -130,14 +130,13 @@ fn plane(data: &[u8], width: usize, height: usize, channels: usize) -> Plane<'_>
 fn sample_cols(img: &PageImage<'_>, size: (usize, usize), cols: &[usize]) -> Vec<u8> {
     let (w, h) = (img.width as usize, img.height as usize);
     let c = img.channels.count();
-    if img.channels == Channels::Rgba && size != (w, h) {
-        let pre = resample::premultiply(img.data);
-        let mut r = resample::resize(plane(&pre, w, h, c), size, Filter::Box, cols);
-        resample::unpremultiply(&mut r);
-        r
-    } else {
-        resample::resize(plane(img.data, w, h, c), size, Filter::Box, cols)
-    }
+    resample::resize_cols(
+        plane(img.data, w, h, c),
+        size,
+        Filter::Box,
+        cols,
+        img.channels == Channels::Rgba,
+    )
 }
 
 /// Rows the inner margins are sampled at when looking for a panel frame.
@@ -242,11 +241,12 @@ pub fn edge_features(img: &PageImage<'_>) -> EdgeFeatures {
 
     let luma = resample::to_luma(img.data, img.channels);
     let all: Vec<usize> = (0..width).collect();
-    let plane = resample::resize(
+    let plane = resample::resize_cols(
         plane(&luma, w, h, 1),
         (width, WORK_H),
         Filter::Bilinear,
         &all,
+        false,
     );
     let (left_has_panel_border, right_has_panel_border) = panel_borders(img, width);
     EdgeFeatures {
