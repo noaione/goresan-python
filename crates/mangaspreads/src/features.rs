@@ -58,10 +58,10 @@ impl EdgeFeatures {
     }
 }
 
-/// OpenCV's COLOR_RGB2GRAY in 15-bit fixed point.
+/// BT.709 luma, the same as every other goresan filter.
 #[inline]
 fn gray(r: u8, g: u8, b: u8) -> f32 {
-    ((r as i32 * 9798 + g as i32 * 19235 + b as i32 * 3735 + 16384) >> 15) as f32
+    mangafilters::luma::luma(r, g, b) as f32
 }
 
 /// Transparent areas are composited onto white, mirroring numpy's float32 arithmetic.

@@ -380,6 +380,7 @@ name = "mangaspreads"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "mangafilters",
  "serde_json",
  "thiserror",
 ]

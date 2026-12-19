@@ -27,6 +27,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `mangaspreads` still load, with both flags off, so they skip the
   panel-border check. Recompute them to get it.
 - `SeamScore` gains `trim_left` and `trim_right`.
+- Spread detection reads RGB and RGBA pages as BT.709 luma, like every other
+  filter, instead of BT.601. Recompute cached features of colour pages.
 
 ### Fixed
 

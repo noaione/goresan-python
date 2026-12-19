@@ -11,6 +11,7 @@ rust-version.workspace = true
 description = "Detect seamless manga spreads image"
 
 [dependencies]
+mangafilters.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

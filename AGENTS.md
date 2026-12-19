@@ -75,6 +75,9 @@ cd crates/goresan && ../../.venv/bin/maturin develop --features vulkan && ../../
   (`CHROMA_UNIT`), so their order is free; keep them exact.
 - keep Pillow's resize pass order and rounding and the mirrored Gaussian blur in
   spread detection, and the little-endian float32 edge bands.
+- the spread fixtures come from `../mangaspreads/tests/reference` with its
+  gray and paper luma patched to BT.709. regenerate them with that patch, or
+  colour pages go back to BT.601.
 - `spreads.load_features` must keep reading `mangaspreads` and `genga-panel`
   pickles. keep `pulp` out of the dependency tree.
 - integer samples stay in their native units. `uint16` buffers need an explicit

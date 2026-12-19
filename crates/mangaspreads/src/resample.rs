@@ -1,6 +1,8 @@
 //! Pillow's 8-bit resize (BOX / BILINEAR) and the colour conversions around it,
 //! reproduced with the same fixed-point arithmetic so results match bit for bit.
 
+use mangafilters::luma::luma;
+
 use crate::simd::dispatch_kernel;
 
 const PRECISION_BITS: u32 = 22;
@@ -247,12 +249,6 @@ pub(crate) fn unpremultiply(rgba: &mut [u8]) {
     }
 }
 
-/// Pillow's RGB -> L.
-#[inline]
-pub(crate) fn luma(r: u8, g: u8, b: u8) -> u8 {
-    ((r as u32 * 19595 + g as u32 * 38470 + b as u32 * 7471 + 0x8000) >> 16) as u8
-}
-
 /// Pillow's `alpha_composite` over opaque white needs two coefficients that depend only on alpha.
 fn white_coeffs() -> [(u32, u32); 256] {
     const P: u32 = 7;
@@ -282,7 +278,7 @@ fn composite_white_luma(px: &[u8; 4], coeffs: &[(u32, u32); 256]) -> u8 {
     luma(mix(px[0]), mix(px[1]), mix(px[2]))
 }
 
-/// The page as an L plane (composited onto white when it has alpha).
+/// The page as a BT.709 luma plane (composited onto white when it has alpha).
 pub(crate) fn to_luma(data: &[u8], channels: crate::Channels) -> std::borrow::Cow<'_, [u8]> {
     use crate::Channels::*;
     match channels {

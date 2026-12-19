@@ -1,5 +1,7 @@
 //! Compares the Rust port against results produced by tests/reference/spreads.py
-//! (regenerate the fixtures with tests/reference/gen_fixtures.py).
+//! (regenerate the fixtures with tests/reference/gen_fixtures.py), with its
+//! `to_gray_f32` and paper luma switched from BT.601 to BT.709 weights
+//! (13933, 46871, 4732, rounded, `>> 16`).
 //!
 //! The port has since taken post-processor's calibration (0.46.9), so two
 //! values legitimately differ from Python: `seam_ratio` on pages shorter than
