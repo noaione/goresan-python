@@ -69,6 +69,15 @@ pub fn rows_u8(red: &[u8], green: &[u8], blue: &[u8], out: &mut [u8]) {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if count >= 16 {
+            // SAFETY: NEON is enabled and `count` is bounded by all four lengths.
+            unsafe { neon::rows_u8(red, green, blue, out, count) };
+            return;
+        }
+    }
+
     for index in 0..count {
         out[index] = luma(red[index], green[index], blue[index]);
     }
@@ -99,6 +108,15 @@ pub fn rows_u16(red: &[u8], green: &[u8], blue: &[u8], out: &mut [u16]) {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if count >= 8 {
+            // SAFETY: NEON is enabled and each byte slice holds `count * 2` bytes.
+            unsafe { neon::rows_u16(red, green, blue, out, count) };
+            return;
+        }
+    }
+
     for (index, sample) in out.iter_mut().enumerate().take(count) {
         let start = index * 2;
         *sample = luma_u16(
@@ -106,6 +124,255 @@ pub fn rows_u16(red: &[u8], green: &[u8], blue: &[u8], out: &mut [u16]) {
             u16::from_ne_bytes([green[start], green[start + 1]]),
             u16::from_ne_bytes([blue[start], blue[start + 1]]),
         );
+    }
+}
+
+/// Fills `out` with the BT.709 luma of an interleaved 8-bit RGB row.
+pub fn rows_rgb_u8(rgb: &[u8], out: &mut [u8]) {
+    let count = (rgb.len() / 3).min(out.len());
+    if count == 0 {
+        return;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if count >= 16 {
+            // SAFETY: NEON is enabled, `rgb` holds `count * 3` bytes, `out` holds `count`.
+            unsafe { neon::rows_rgb_u8(rgb, out, count) };
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if count >= 16 && std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 was detected and `count` bounds both slices.
+            unsafe { x86::rows_rgb_u8(rgb, out, count) };
+            return;
+        }
+    }
+
+    for (dst, pixel) in out[..count]
+        .iter_mut()
+        .zip(rgb[..count * 3].as_chunks::<3>().0)
+    {
+        *dst = luma(pixel[0], pixel[1], pixel[2]);
+    }
+}
+
+/// Fills `out` with the BT.709 luma of an interleaved native 16-bit RGB row.
+pub fn rows_rgb_u16(rgb: &[u16], out: &mut [u16]) {
+    let count = (rgb.len() / 3).min(out.len());
+    if count == 0 {
+        return;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if count >= 8 {
+            // SAFETY: NEON is enabled, `rgb` holds `count * 3` samples, `out` holds `count`.
+            unsafe { neon::rows_rgb_u16(rgb, out, count) };
+            return;
+        }
+    }
+
+    for (dst, pixel) in out[..count]
+        .iter_mut()
+        .zip(rgb[..count * 3].as_chunks::<3>().0)
+    {
+        *dst = luma_u16(pixel[0], pixel[1], pixel[2]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use super::{BLUE, GREEN, RED, ROUND, luma, luma_u16};
+    use std::arch::aarch64::{
+        uint8x16_t, uint16x8_t, vcombine_u16, vdup_n_u16, vdupq_n_u16, vdupq_n_u32, vget_low_u8,
+        vget_low_u16, vld1q_u8, vld3q_u8, vld3q_u16, vmlal_high_u16, vmlal_u16, vmovl_high_u8,
+        vmovl_u8, vmovn_high_u16, vmovn_u16, vreinterpretq_u16_u8, vshrn_n_u32, vst1q_u8, vst1q_u16,
+    };
+
+    #[inline]
+    unsafe fn luma16_u8(red: uint8x16_t, green: uint8x16_t, blue: uint8x16_t) -> uint8x16_t {
+        // SAFETY: pure NEON register operations.
+        unsafe {
+            let w_r = vdup_n_u16(RED as u16);
+            let w_g = vdup_n_u16(GREEN as u16);
+            let w_b = vdup_n_u16(BLUE as u16);
+            let w_rq = vdupq_n_u16(RED as u16);
+            let w_gq = vdupq_n_u16(GREEN as u16);
+            let w_bq = vdupq_n_u16(BLUE as u16);
+            let round = vdupq_n_u32(ROUND);
+
+            let r0 = vmovl_u8(vget_low_u8(red));
+            let g0 = vmovl_u8(vget_low_u8(green));
+            let b0 = vmovl_u8(vget_low_u8(blue));
+            let s00 = vmlal_u16(
+                vmlal_u16(
+                    vmlal_u16(round, vget_low_u16(r0), w_r),
+                    vget_low_u16(g0),
+                    w_g,
+                ),
+                vget_low_u16(b0),
+                w_b,
+            );
+            let s01 = vmlal_high_u16(
+                vmlal_high_u16(vmlal_high_u16(round, r0, w_rq), g0, w_gq),
+                b0,
+                w_bq,
+            );
+            let out0 = vcombine_u16(vshrn_n_u32::<16>(s00), vshrn_n_u32::<16>(s01));
+
+            let r1 = vmovl_high_u8(red);
+            let g1 = vmovl_high_u8(green);
+            let b1 = vmovl_high_u8(blue);
+            let s10 = vmlal_u16(
+                vmlal_u16(
+                    vmlal_u16(round, vget_low_u16(r1), w_r),
+                    vget_low_u16(g1),
+                    w_g,
+                ),
+                vget_low_u16(b1),
+                w_b,
+            );
+            let s11 = vmlal_high_u16(
+                vmlal_high_u16(vmlal_high_u16(round, r1, w_rq), g1, w_gq),
+                b1,
+                w_bq,
+            );
+            let out1 = vcombine_u16(vshrn_n_u32::<16>(s10), vshrn_n_u32::<16>(s11));
+
+            vmovn_high_u16(vmovn_u16(out0), out1)
+        }
+    }
+
+    #[inline]
+    unsafe fn luma8_u16(red: uint16x8_t, green: uint16x8_t, blue: uint16x8_t) -> uint16x8_t {
+        // SAFETY: pure NEON register operations.
+        unsafe {
+            let w_r = vdup_n_u16(RED as u16);
+            let w_g = vdup_n_u16(GREEN as u16);
+            let w_b = vdup_n_u16(BLUE as u16);
+            let w_rq = vdupq_n_u16(RED as u16);
+            let w_gq = vdupq_n_u16(GREEN as u16);
+            let w_bq = vdupq_n_u16(BLUE as u16);
+            let round = vdupq_n_u32(ROUND);
+
+            let low = vmlal_u16(
+                vmlal_u16(
+                    vmlal_u16(round, vget_low_u16(red), w_r),
+                    vget_low_u16(green),
+                    w_g,
+                ),
+                vget_low_u16(blue),
+                w_b,
+            );
+            let high = vmlal_high_u16(
+                vmlal_high_u16(vmlal_high_u16(round, red, w_rq), green, w_gq),
+                blue,
+                w_bq,
+            );
+            vcombine_u16(vshrn_n_u32::<16>(low), vshrn_n_u32::<16>(high))
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rows_u8(
+        red: &[u8],
+        green: &[u8],
+        blue: &[u8],
+        out: &mut [u8],
+        count: usize,
+    ) {
+        let whole = count & !15;
+        let mut index = 0;
+        // SAFETY: `index + 16 <= count` bounds all four slices.
+        unsafe {
+            while index < whole {
+                let r = vld1q_u8(red.as_ptr().add(index));
+                let g = vld1q_u8(green.as_ptr().add(index));
+                let b = vld1q_u8(blue.as_ptr().add(index));
+                vst1q_u8(out.as_mut_ptr().add(index), luma16_u8(r, g, b));
+                index += 16;
+            }
+        }
+        while index < count {
+            out[index] = luma(red[index], green[index], blue[index]);
+            index += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rows_u16(
+        red: &[u8],
+        green: &[u8],
+        blue: &[u8],
+        out: &mut [u16],
+        count: usize,
+    ) {
+        let whole = count & !7;
+        let mut index = 0;
+        // SAFETY: byte slices are loaded via `vld1q_u8` so alignment is arbitrary,
+        // and `index + 8 <= count` bounds every access.
+        unsafe {
+            while index < whole {
+                let offset = index * 2;
+                let r = vreinterpretq_u16_u8(vld1q_u8(red.as_ptr().add(offset)));
+                let g = vreinterpretq_u16_u8(vld1q_u8(green.as_ptr().add(offset)));
+                let b = vreinterpretq_u16_u8(vld1q_u8(blue.as_ptr().add(offset)));
+                vst1q_u16(out.as_mut_ptr().add(index), luma8_u16(r, g, b));
+                index += 8;
+            }
+        }
+        while index < count {
+            let start = index * 2;
+            out[index] = luma_u16(
+                u16::from_ne_bytes([red[start], red[start + 1]]),
+                u16::from_ne_bytes([green[start], green[start + 1]]),
+                u16::from_ne_bytes([blue[start], blue[start + 1]]),
+            );
+            index += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rows_rgb_u8(rgb: &[u8], out: &mut [u8], count: usize) {
+        let whole = count & !15;
+        let mut index = 0;
+        // SAFETY: `index + 16 <= count` ensures 48 bytes in `rgb` and 16 bytes in `out`.
+        unsafe {
+            while index < whole {
+                let px = vld3q_u8(rgb.as_ptr().add(index * 3));
+                vst1q_u8(out.as_mut_ptr().add(index), luma16_u8(px.0, px.1, px.2));
+                index += 16;
+            }
+        }
+        while index < count {
+            let start = index * 3;
+            out[index] = luma(rgb[start], rgb[start + 1], rgb[start + 2]);
+            index += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rows_rgb_u16(rgb: &[u16], out: &mut [u16], count: usize) {
+        let whole = count & !7;
+        let mut index = 0;
+        // SAFETY: `&[u16]` is 2-byte aligned and `index + 8 <= count` ensures
+        // 24 samples in `rgb` and 8 samples in `out`.
+        unsafe {
+            while index < whole {
+                let px = vld3q_u16(rgb.as_ptr().add(index * 3));
+                vst1q_u16(out.as_mut_ptr().add(index), luma8_u16(px.0, px.1, px.2));
+                index += 8;
+            }
+        }
+        while index < count {
+            let start = index * 3;
+            out[index] = luma_u16(rgb[start], rgb[start + 1], rgb[start + 2]);
+            index += 1;
+        }
     }
 }
 
@@ -329,6 +596,38 @@ mod x86 {
             index += 1;
         }
     }
+
+    /// Computes `count` samples of interleaved 8-bit RGB luma by staging into
+    /// planar stack chunks and reusing [`rows_u8`].
+    ///
+    /// # Safety
+    /// `rgb` holds at least `count * 3` bytes and `out` holds at least `count`.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn rows_rgb_u8(rgb: &[u8], out: &mut [u8], count: usize) {
+        const CHUNK: usize = 64;
+        let mut r = [0u8; CHUNK];
+        let mut g = [0u8; CHUNK];
+        let mut b = [0u8; CHUNK];
+        let mut offset = 0;
+        while offset < count {
+            let n = CHUNK.min(count - offset);
+            for (i, px) in rgb[offset * 3..(offset + n) * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                r[i] = px[0];
+                g[i] = px[1];
+                b[i] = px[2];
+            }
+            // SAFETY: `n <= CHUNK` and `offset + n <= count`.
+            unsafe {
+                rows_u8(&r[..n], &g[..n], &b[..n], &mut out[offset..offset + n], n);
+            }
+            offset += n;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +771,41 @@ mod tests {
         assert_eq!(out[0], luma(1, 3, 6));
         assert_eq!(out[1], luma(2, 4, 7));
         assert_eq!(&out[2..], &[7, 7], "only two samples were written");
+    }
+
+    #[test]
+    fn interleaved_rgb_agrees_with_scalar_across_widths() {
+        let mut noise = Noise(0x9e37_79b9);
+        for length in 0..=129 {
+            let rgb8: Vec<u8> = (0..length * 3).map(|_| noise.next() as u8).collect();
+            let want8: Vec<u8> = rgb8
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| luma(p[0], p[1], p[2]))
+                .collect();
+            let mut got8 = vec![0u8; length];
+            rows_rgb_u8(&rgb8, &mut got8);
+            assert_eq!(got8, want8, "rgb8 width {length}");
+
+            let rgb16: Vec<u16> = (0..length * 3).map(|_| noise.next() as u16).collect();
+            let want16: Vec<u16> = rgb16
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| luma_u16(p[0], p[1], p[2]))
+                .collect();
+            let mut got16 = vec![0u16; length];
+            rows_rgb_u16(&rgb16, &mut got16);
+            assert_eq!(got16, want16, "rgb16 width {length}");
+        }
+
+        let mut out8 = [9u8; 4];
+        rows_rgb_u8(&[1, 2, 3, 4, 5, 6, 7], &mut out8);
+        assert_eq!(out8, [luma(1, 2, 3), luma(4, 5, 6), 9, 9]);
+
+        let mut out16 = [9u16; 4];
+        rows_rgb_u16(&[10, 20, 30, 40, 50, 60, 70], &mut out16);
+        assert_eq!(out16, [luma_u16(10, 20, 30), luma_u16(40, 50, 60), 9, 9]);
     }
 }

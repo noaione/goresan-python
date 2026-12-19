@@ -350,6 +350,85 @@ impl Histogram {
         })
     }
 
+    /// Counts an interleaved 8-bit RGB frame through BT.709 luma.
+    ///
+    /// `stride` is measured in bytes per row. Uses the same adaptive 4-way
+    /// striping heuristic as [`Histogram::from_rgb_planes`].
+    #[must_use]
+    pub fn from_rgb_interleaved(
+        data: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<Self> {
+        let row_bytes = width.checked_mul(3)?;
+        if row_bytes > stride {
+            return None;
+        }
+        validate_plane_length(data.len(), stride, row_bytes, height)?;
+
+        let counts = if rgb_interleaved_striping_pays(data, stride, width, height) {
+            rgb_interleaved_counts::<U8_STRIPES>(data, stride, width, height)?
+        } else {
+            rgb_interleaved_counts::<1>(data, stride, width, height)?
+        };
+        Some(Self {
+            counts: Counts::U8(counts),
+            total_pixels: pixel_count(width, height),
+            max_value: u8::MAX as u16,
+        })
+    }
+
+    /// Counts an interleaved native 16-bit RGB frame through BT.709 luma.
+    ///
+    /// `stride` is measured in `u16` elements per row. Values above
+    /// `max_value` are clamped to it.
+    #[must_use]
+    pub fn from_rgb_u16_interleaved(
+        data: &[u16],
+        stride: usize,
+        width: usize,
+        height: usize,
+        max_value: u16,
+    ) -> Option<Self> {
+        let row_samples = width.checked_mul(3)?;
+        if row_samples > stride {
+            return None;
+        }
+        validate_plane_length(data.len(), stride, row_samples, height)?;
+
+        let length = usize::from(max_value).checked_add(1)?;
+        let mut counts = Vec::new();
+        counts.try_reserve_exact(length).ok()?;
+        counts.resize(length, 0u64);
+
+        let mut samples = [0u16; LUMA_CHUNK];
+        for row in 0..height {
+            let start = row * stride;
+            let line = data.get(start..start + row_samples)?;
+            let mut column = 0;
+            while column < width {
+                let count = LUMA_CHUNK.min(width - column);
+                let px_start = column * 3;
+                let px_end = px_start + count * 3;
+                luma::rows_rgb_u16(&line[px_start..px_end], &mut samples[..count]);
+                for &value in &samples[..count] {
+                    let value = value.min(max_value);
+                    if let Some(counter) = counts.get_mut(usize::from(value)) {
+                        *counter = counter.saturating_add(1);
+                    }
+                }
+                column += count;
+            }
+        }
+
+        Some(Self {
+            counts: Counts::Wide(counts),
+            total_pixels: pixel_count(width, height),
+            max_value,
+        })
+    }
+
     /// Builds an 8-bit histogram from counts and an independent pixel total.
     #[must_use]
     pub const fn from_counts(counts: [u64; BINS], total_pixels: u64) -> Self {
@@ -516,6 +595,93 @@ fn rgb_striping_pays(planes: [&[u8]; 3], strides: [usize; 3], width: usize, heig
                 return false;
             };
             luma::rows_u8(red, green, blue, &mut samples[..pairs + 1]);
+            for pair in samples[..=pairs].windows(2) {
+                if pair[0] == pair[1] {
+                    equal += 1;
+                }
+                total += 1;
+            }
+        }
+    }
+
+    total > 0 && equal * 100 >= total * STRIPE_MIN_REPEAT_PERCENT
+}
+
+fn rgb_interleaved_counts<const STRIPES: usize>(
+    data: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+) -> Option<[u64; BINS]> {
+    let row_bytes = width.checked_mul(3)?;
+    let mut tables = [[0u64; BINS]; STRIPES];
+    let mut samples = [0u8; LUMA_CHUNK];
+
+    for row in 0..height {
+        let start = row * stride;
+        let line = data.get(start..start + row_bytes)?;
+        let mut column = 0;
+        while column < width {
+            let count = LUMA_CHUNK.min(width - column);
+            let px_start = column * 3;
+            let px_end = px_start + count * 3;
+            luma::rows_rgb_u8(&line[px_start..px_end], &mut samples[..count]);
+            for (offset, &value) in samples[..count].iter().enumerate() {
+                let Some(table) = tables.get_mut(offset % STRIPES) else {
+                    continue;
+                };
+                if let Some(counter) = table.get_mut(usize::from(value)) {
+                    *counter = counter.saturating_add(1);
+                }
+            }
+            column += count;
+        }
+    }
+
+    let mut counts = [0u64; BINS];
+    for table in &tables {
+        for (bin, &count) in table.iter().enumerate() {
+            if let Some(total) = counts.get_mut(bin) {
+                *total = total.saturating_add(count);
+            }
+        }
+    }
+    Some(counts)
+}
+
+fn rgb_interleaved_striping_pays(data: &[u8], stride: usize, width: usize, height: usize) -> bool {
+    if width < 2 || pixel_count(width, height) < STRIPE_MIN_PIXELS {
+        return false;
+    }
+
+    let Some(row_bytes) = width.checked_mul(3) else {
+        return false;
+    };
+    let rows = PROBE_ROWS.min(height);
+    let pairs = PROBE_PAIRS_PER_WINDOW.min(width - 1);
+    let windows = PROBE_WINDOWS.min((width - 1) / pairs);
+    let step = if windows > 1 {
+        (width - pairs - 1) / (windows - 1)
+    } else {
+        0
+    };
+    let mut samples = [0u8; PROBE_PAIRS_PER_WINDOW + 1];
+    let mut equal = 0u64;
+    let mut total = 0u64;
+    for index in 0..rows {
+        let row = index * height / rows;
+        let start = row * stride;
+        let Some(line) = data.get(start..start + row_bytes) else {
+            return false;
+        };
+        for window in 0..windows {
+            let column = window * step;
+            let px_start = column * 3;
+            let px_end = px_start + (pairs + 1) * 3;
+            let Some(chunk) = line.get(px_start..px_end) else {
+                return false;
+            };
+            luma::rows_rgb_u8(chunk, &mut samples[..pairs + 1]);
             for pair in samples[..=pairs].windows(2) {
                 if pair[0] == pair[1] {
                     equal += 1;
@@ -971,5 +1137,109 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn interleaved_rgb_matches_planar_readers() {
+        let (width, height) = (257usize, 70usize);
+        let planar_strides = [width, width, width];
+        let stride8 = width * 3 + 5;
+        let stride16 = width * 3 + 4;
+        let mut state = 0xfeed_face_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for mode in 0..2 {
+            let mut planes8 = [
+                vec![0u8; width * height],
+                vec![0u8; width * height],
+                vec![0u8; width * height],
+            ];
+            let mut inter8 = vec![0xAAu8; stride8 * height];
+            let mut planes16 = [
+                vec![0u8; width * height * 2],
+                vec![0u8; width * height * 2],
+                vec![0u8; width * height * 2],
+            ];
+            let mut inter16 = vec![0xFFF0u16; stride16 * height];
+
+            for y in 0..height {
+                for x in 0..width {
+                    let (r8, g8, b8) = if mode == 0 {
+                        (120u8, 125u8, 130u8)
+                    } else {
+                        (next() as u8, next() as u8, next() as u8)
+                    };
+                    let idx = y * width + x;
+                    planes8[0][idx] = r8;
+                    planes8[1][idx] = g8;
+                    planes8[2][idx] = b8;
+                    let base8 = y * stride8 + x * 3;
+                    inter8[base8..base8 + 3].copy_from_slice(&[r8, g8, b8]);
+
+                    let (r16, g16, b16) = if mode == 0 {
+                        (500u16, 510u16, 520u16)
+                    } else {
+                        (
+                            (next() % 1100) as u16,
+                            (next() % 1100) as u16,
+                            (next() % 1100) as u16,
+                        )
+                    };
+                    planes16[0][idx * 2..idx * 2 + 2].copy_from_slice(&r16.to_ne_bytes());
+                    planes16[1][idx * 2..idx * 2 + 2].copy_from_slice(&g16.to_ne_bytes());
+                    planes16[2][idx * 2..idx * 2 + 2].copy_from_slice(&b16.to_ne_bytes());
+                    let base16 = y * stride16 + x * 3;
+                    inter16[base16..base16 + 3].copy_from_slice(&[r16, g16, b16]);
+                }
+            }
+
+            let want8 = Histogram::from_rgb_planes(
+                [&planes8[0], &planes8[1], &planes8[2]],
+                planar_strides,
+                width,
+                height,
+            )
+            .unwrap();
+            let got8 = Histogram::from_rgb_interleaved(&inter8, stride8, width, height).unwrap();
+            assert_eq!(got8.counts(), want8.counts(), "u8 mode {mode}");
+            assert_eq!(got8.total_pixels(), want8.total_pixels());
+
+            let want16 = Histogram::from_rgb_u16_planes(
+                [&planes16[0], &planes16[1], &planes16[2]],
+                [width * 2; 3],
+                width,
+                height,
+                1023,
+            )
+            .unwrap();
+            let got16 =
+                Histogram::from_rgb_u16_interleaved(&inter16, stride16, width, height, 1023)
+                    .unwrap();
+            assert_eq!(got16.counts(), want16.counts(), "u16 mode {mode}");
+            assert_eq!(got16.max_value(), 1023);
+        }
+
+        // Zero-sized and invalid bounds
+        assert_eq!(
+            Histogram::from_rgb_interleaved(&[], 0, 0, 0)
+                .unwrap()
+                .total_pixels(),
+            0
+        );
+        assert!(Histogram::from_rgb_interleaved(&[0; 23], 24, 8, 1).is_none());
+        assert!(Histogram::from_rgb_interleaved(&[0; 24], 23, 8, 1).is_none());
+        assert_eq!(
+            Histogram::from_rgb_u16_interleaved(&[], 0, 0, 0, 1023)
+                .unwrap()
+                .total_pixels(),
+            0
+        );
+        assert!(Histogram::from_rgb_u16_interleaved(&[0; 23], 24, 8, 1, 1023).is_none());
+        assert!(Histogram::from_rgb_u16_interleaved(&[0; 24], 23, 8, 1, 1023).is_none());
     }
 }

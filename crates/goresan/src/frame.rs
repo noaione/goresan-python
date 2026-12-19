@@ -315,8 +315,14 @@ impl Frame {
             Samples::U8(samples) if channels == 1 && !median_filter => {
                 Histogram::from_plane(samples, width, width, height)
             }
+            Samples::U8(samples) if channels == 3 && !median_filter => {
+                Histogram::from_rgb_interleaved(samples, width * 3, width, height)
+            }
             Samples::U16(samples) if channels == 1 && !median_filter => {
                 Histogram::from_u16_plane(u16_bytes(samples), width * 2, width, height, max)
+            }
+            Samples::U16(samples) if channels == 3 && !median_filter => {
+                Histogram::from_rgb_u16_interleaved(samples, width * 3, width, height, max)
             }
             Samples::U8(samples) => count_luma(width, height, max, median_filter, |index| {
                 if channels == 1 {
