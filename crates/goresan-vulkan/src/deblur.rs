@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nimages::deblur::{Gaussian, LUMA_WEIGHTS, Method, Params, Plan, SampleFormat};
+use mangafilters::deblur::{Gaussian, LUMA_WEIGHTS, Method, Params, Plan, SampleFormat};
 
 use crate::runtime::{Batch, Buffer, Core, Grid, Pipeline, Readback};
 use crate::{Device, Error, Plane, Result};

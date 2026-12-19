@@ -1,4 +1,4 @@
-use nimages::deblur::LUMA_WEIGHTS;
+use mangafilters::deblur::LUMA_WEIGHTS;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use unsize::{Algorithm, Magnitude, SignCounts};

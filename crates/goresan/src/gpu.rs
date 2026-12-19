@@ -190,7 +190,7 @@ impl GpuFrame {
             .map_err(to_py_err)
     }
 
-    pub(crate) fn histogram(&self, median: bool) -> PyResult<nimages::histogram::Histogram> {
+    pub(crate) fn histogram(&self, median: bool) -> PyResult<mangafilters::histogram::Histogram> {
         let plane = &self.planes[0];
         self.device
             .histogram(
@@ -202,8 +202,8 @@ impl GpuFrame {
             .map_err(to_py_err)
     }
 
-    pub(crate) fn deblur(&self, params: &nimages::deblur::Params) -> PyResult<Self> {
-        use nimages::deblur::SampleFormat;
+    pub(crate) fn deblur(&self, params: &mangafilters::deblur::Params) -> PyResult<Self> {
+        use mangafilters::deblur::SampleFormat;
 
         let mut planes = self.planes.clone();
         let luma = &mut planes[0];

@@ -17,7 +17,7 @@ vulkan = ["dep:goresan-vulkan"]
 pyo3.workspace = true
 thiserror.workspace = true
 
-nimages.workspace = true
+mangafilters.workspace = true
 mangaspreads = { path = "../mangaspreads" }
 mangacolor = { path = "../mangacolor" }
 unsize = { path = "../unsize" }

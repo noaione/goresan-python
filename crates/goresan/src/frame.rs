@@ -1,7 +1,7 @@
 use std::mem::size_of_val;
 use std::slice;
 
-use nimages::histogram::Histogram;
+use mangafilters::histogram::Histogram;
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -323,7 +323,7 @@ impl Frame {
                     u16::from(samples[index])
                 } else {
                     let index = index * 3;
-                    u16::from(nimages::luma::luma(
+                    u16::from(mangafilters::luma::luma(
                         samples[index],
                         samples[index + 1],
                         samples[index + 2],
@@ -335,7 +335,11 @@ impl Frame {
                     samples[index]
                 } else {
                     let index = index * 3;
-                    nimages::luma::luma_u16(samples[index], samples[index + 1], samples[index + 2])
+                    mangafilters::luma::luma_u16(
+                        samples[index],
+                        samples[index + 1],
+                        samples[index + 2],
+                    )
                 }
             }),
             Samples::F32(_) => return Err(PyTypeError::new_err("expected integer samples")),
@@ -413,7 +417,7 @@ fn count_luma(
     sample: impl Fn(usize) -> u16,
 ) -> Option<Histogram> {
     if median_filter {
-        return nimages::median::histogram(width, height, max, |x, y| sample(y * width + x));
+        return mangafilters::median::histogram(width, height, max, |x, y| sample(y * width + x));
     }
     let pixels = width * height;
     let bins = usize::from(max) + 1;

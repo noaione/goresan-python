@@ -1,5 +1,5 @@
-use nimages::book_peak::{BookOptions, BookPage, consensus};
-use nimages::peaks::{self, PeakResult};
+use mangafilters::book_peak::{BookOptions, BookPage, consensus};
+use mangafilters::peaks::{self, PeakResult};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

@@ -1,4 +1,4 @@
-use nimages::histogram::Histogram;
+use mangafilters::histogram::Histogram;
 
 use crate::runtime::{Grid, Readback};
 use crate::{Device, Error, Plane, Result};

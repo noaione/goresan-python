@@ -1,4 +1,4 @@
-use nimages::gray_shades;
+use mangafilters::gray_shades;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

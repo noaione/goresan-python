@@ -1,5 +1,5 @@
-use nimages::histogram::Histogram;
-use nimages::posterize::{self, PosterizeError};
+use mangafilters::histogram::Histogram;
+use mangafilters::posterize::{self, PosterizeError};
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 

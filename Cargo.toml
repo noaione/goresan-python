@@ -5,6 +5,7 @@ members = [
     "crates/goresan-vulkan",
     "crates/mangaspreads",
     "crates/mangacolor",
+    "crates/mangafilters",
     "crates/unsize",
 ]
 
@@ -26,7 +27,7 @@ thiserror = "2"
 pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
 
 # Image manipulation
-nimages = { git = "https://github.com/noaione/vs-nimages", rev = "3072f84622d107d3725791341414f1473cd363b9" }
+mangafilters = { path = "crates/mangafilters" }
 ash = "0.38"
 
 # Resolution detection

@@ -1,4 +1,4 @@
-use nimages::levels::{self, LevelError};
+use mangafilters::levels::{self, LevelError};
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 

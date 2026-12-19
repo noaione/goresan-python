@@ -11,5 +11,5 @@ description = "Standalone Vulkan compute backend for decoded pages"
 [dependencies]
 ash.workspace = true
 mangacolor = { path = "../mangacolor" }
-nimages.workspace = true
+mangafilters.workspace = true
 thiserror.workspace = true

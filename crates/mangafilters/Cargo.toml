@@ -1,0 +1,11 @@
+[package]
+name = "mangafilters"
+version = "0.4.0"
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Autolevel, peak detection, posterize and deblur over plain 8 to 16 bit planes"

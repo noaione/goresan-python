@@ -14,7 +14,8 @@ caller.
 - `crates/mangacolor`: the OGSOV and OGSOX classifiers. `MODELS.md` describes the
   `.mclrpack` files, which are never shipped in wheels.
 - `crates/unsize`: resolution detection
-- `nimages`: the filter algorithms, a git dependency pinned to one commit.
+- `crates/mangafilters`: the filter algorithms, vendored from `vs-nimages`
+  (`crates/nimages` at 3072f84).
 - references: `../mangaspreads` for the original spread API and tests,
   `../vs-nimages` for filter behaviour and golden fixtures, `../vs-mangacolor`
   for Vulkan color features.
@@ -32,12 +33,12 @@ version-specific 3.14t build.
 - **format with the project tools.** `cargo fmt --all`, `cargo clippy
   --all-targets -- -D warnings`, `ruff check`, `ruff format` and `pyrefly`,
   installed into `.venv` at the repository root.
-- **keep the layers.** `mangaspreads`, `mangacolor` and `nimages` stay usable
-  from Rust alone. buffer handling, exception mapping and stubs live in the
+- **keep the layers.** `mangaspreads`, `mangacolor` and `mangafilters` stay
+  usable from Rust alone. buffer handling, exception mapping and stubs live in the
   binding crate.
 - **no `image` crate** anywhere in the workspace.
 - **errors** use the workspace `thiserror`. keep public variants and messages;
-  map `nimages` errors at the binding boundary.
+  map `mangafilters` errors at the binding boundary.
 - **licences.** this project is MPL-2.0.
 
 ## testing

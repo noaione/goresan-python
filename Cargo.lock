@@ -273,8 +273,8 @@ version = "0.0.4"
 dependencies = [
  "goresan-vulkan",
  "mangacolor",
+ "mangafilters",
  "mangaspreads",
- "nimages",
  "pyo3",
  "thiserror",
  "unsize",
@@ -286,7 +286,7 @@ version = "0.0.4"
 dependencies = [
  "ash",
  "mangacolor",
- "nimages",
+ "mangafilters",
  "thiserror",
 ]
 
@@ -372,6 +372,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mangafilters"
+version = "0.4.0"
+
+[[package]]
 name = "mangaspreads"
 version = "0.1.0"
 dependencies = [
@@ -385,11 +389,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "nimages"
-version = "0.4.0"
-source = "git+https://github.com/noaione/vs-nimages?rev=3072f84622d107d3725791341414f1473cd363b9#3072f84622d107d3725791341414f1473cd363b9"
 
 [[package]]
 name = "novtb"

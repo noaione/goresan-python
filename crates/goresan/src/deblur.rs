@@ -1,4 +1,4 @@
-use nimages::deblur::{
+use mangafilters::deblur::{
     DeblurError, LUMA_WEIGHTS, Method, Params, Quantisation, SampleFormat, Workspace,
 };
 use pyo3::exceptions::{PyMemoryError, PyValueError};
