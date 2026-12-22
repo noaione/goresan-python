@@ -35,7 +35,7 @@ pxdct = "0.3.8"
 fast_transpose = "0.2.8"
 
 # Color model packs
-lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 
 # Benching/golden slop
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
