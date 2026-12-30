@@ -38,6 +38,16 @@ fn luma_bin(pixel: &[u8]) -> usize {
 /// Whether at most `max_stray` pixels have red or blue further than
 /// `max_delta` from green.
 pub fn is_low_chroma(pixels: &[u8], channels: usize, max_delta: u8, max_stray: usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if channels == 3 || channels == 4 {
+        // SAFETY: NEON is part of the aarch64 baseline and the function checks
+        // remaining chunk lengths before every load.
+        return unsafe { is_low_chroma_neon(pixels, channels, max_delta, max_stray) };
+    }
+    is_low_chroma_scalar(pixels, channels, max_delta, max_stray)
+}
+
+fn is_low_chroma_scalar(pixels: &[u8], channels: usize, max_delta: u8, max_stray: usize) -> bool {
     pixels
         .chunks_exact(channels)
         .filter(|pixel| {
@@ -45,6 +55,53 @@ pub fn is_low_chroma(pixels: &[u8], channels: usize, max_delta: u8, max_stray: u
         })
         .nth(max_stray)
         .is_none()
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn is_low_chroma_neon(
+    pixels: &[u8],
+    channels: usize,
+    max_delta: u8,
+    max_stray: usize,
+) -> bool {
+    use std::arch::aarch64::*;
+
+    // Process 16 pixels per iteration; only count lanes when a violation occurs.
+    let threshold = unsafe { vdupq_n_u8(max_delta) };
+    let chunk_bytes = 16 * channels;
+    let mut ptr = pixels.as_ptr();
+    let mut remaining = pixels.len();
+    let mut strays = 0usize;
+
+    while remaining >= chunk_bytes {
+        // SAFETY: `remaining >= 16 * channels`.
+        let (r, g, b) = unsafe {
+            if channels == 3 {
+                let v = vld3q_u8(ptr);
+                (v.0, v.1, v.2)
+            } else {
+                let v = vld4q_u8(ptr);
+                (v.0, v.1, v.2)
+            }
+        };
+        let exceed = unsafe {
+            let max_diff = vmaxq_u8(vabdq_u8(r, g), vabdq_u8(b, g));
+            vcgtq_u8(max_diff, threshold)
+        };
+        if unsafe { vmaxvq_u8(exceed) } != 0 {
+            let count = unsafe { usize::from(vaddvq_u8(vshrq_n_u8::<7>(exceed))) };
+            strays = strays.saturating_add(count);
+            if strays > max_stray {
+                return false;
+            }
+        }
+        ptr = unsafe { ptr.add(chunk_bytes) };
+        remaining -= chunk_bytes;
+    }
+
+    let tail = unsafe { std::slice::from_raw_parts(ptr, remaining) };
+    let allowed = max_stray - strays;
+    is_low_chroma_scalar(tail, channels, max_delta, allowed)
 }
 
 /// Whether the page is gray art under one smooth tint, such as yellowed paper.
@@ -167,6 +224,30 @@ mod tests {
         assert!(is_low_chroma(&pixels, 3, 8, 4));
         pixels[4 * 3] = 189;
         assert!(!is_low_chroma(&pixels, 3, 8, 4));
+    }
+
+    #[test]
+    fn low_chroma_matches_scalar_across_lengths_and_channels() {
+        for channels in [3usize, 4] {
+            for count in [0usize, 1, 15, 16, 17, 31, 32, 33, 50] {
+                let mut pixels = vec![120u8; count * channels];
+                for i in (0..count).step_by(7) {
+                    pixels[i * channels] = 135;
+                    if channels == 4 {
+                        pixels[i * channels + 3] = 255;
+                    }
+                }
+                for max_delta in [0u8, 8, 14, 15, 255] {
+                    for max_stray in [0usize, 1, 2, 4, 8] {
+                        assert_eq!(
+                            is_low_chroma(&pixels, channels, max_delta, max_stray),
+                            is_low_chroma_scalar(&pixels, channels, max_delta, max_stray),
+                            "ch={channels} count={count} delta={max_delta} stray={max_stray}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
