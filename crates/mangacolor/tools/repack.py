@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import lzma
 import struct
+import zipfile
+import zlib
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -39,6 +41,39 @@ OGSOX_SHAPES = {
     "bc1": (64,),
     "Wc2": (2, 64),
     "bc2": (2,),
+}
+
+
+def residual_shapes(channels: int) -> list[tuple[int, ...]]:
+    """Scale, depthwise 3x3 and pointwise 1x1 convolution."""
+    return [(1, channels, 1, 1), (channels, 1, 3, 3), (channels,), (channels, channels, 1, 1), (channels,)]
+
+
+# Shapes of `<graph>.t0`, `<graph>.t1`, ... in the source NPZ.
+OGSOX_V2_SHAPES = {
+    "avx8": [
+        *((8, 3, 1, 1), (8,)),
+        *residual_shapes(16),
+        *residual_shapes(16),
+        *((112,), (112,), (128, 112), (128,), (32, 128), (32,), (32,), (32,), (1, 32), (1,)),
+    ],
+    "turbo": [
+        *((24, 22, 1, 1), (24,)),
+        *residual_shapes(24),
+        *residual_shapes(24),
+        *residual_shapes(24),
+        *((16, 12), (16,), (16,), (16,), (264,), (264,), (64, 280), (64,), (64,), (64,), (1, 64), (1,)),
+    ],
+    "struct": [
+        *((8, 3, 1, 1), (8,)),
+        *((16, 49, 1, 1), (16,), *residual_shapes(16)),
+        *((24, 16, 1, 1), (24,), *residual_shapes(24)),
+        *((32, 24, 1, 1), (32,), *residual_shapes(32)),
+        *((48, 32, 1, 1), (48,), *residual_shapes(48)),
+        *((108,), (108,), (64, 108), (64,), (96, 64), (96,)),
+        *((252,), (252,), (128, 252), (128,), (32, 128), (32,), (32,), (32,), (1, 32), (1,)),
+    ],
+    "head": [(1, 1, 131), (1, 1, 131), (1, 393), (1,)] * 5,
 }
 
 
@@ -112,16 +147,27 @@ def read_ogsox(source: Path) -> list[np.ndarray]:
     return tensors
 
 
+def read_ogsox_v2(source: Path) -> list[np.ndarray]:
+    shapes = {
+        f"{graph}.t{index}": shape for graph, group in OGSOX_V2_SHAPES.items() for index, shape in enumerate(group)
+    }
+    shapes |= {"head.cal_a": (5,), "head.cal_b": (5,)}
+    with np.load(source, allow_pickle=False) as arrays:
+        return [
+            read_tensor(arrays[name], shape, f"{source}: {name}", item_sizes=(4,)) for name, shape in shapes.items()
+        ]
+
+
 def pack_model(
     family: str,
     magic: bytes,
     format_version: int,
     tensors: list[np.ndarray],
-    mask: np.ndarray,
+    mask: np.ndarray | None,
     *,
     revision: int,
 ) -> tuple[str, bytes]:
-    min_spread, lookup = encode_lookup(mask)
+    min_spread, lookup = (256, b"") if mask is None else encode_lookup(mask)
     parameters = b"".join(values.tobytes(order="C") for values in tensors)
     planes = np.frombuffer(parameters, dtype=np.uint8).reshape(-1, 4).T.copy()
     # Move each exponent to its own byte without changing any float32 bits.
@@ -155,7 +201,7 @@ def main() -> None:
         "--weights", type=Path, required=True, help="directory containing the source NPZ and ONNX files"
     )
     parser.add_argument("--output", type=Path, required=True, help="root of the packed model directory")
-    parser.add_argument("--model", choices=("all", "ogsov", "ogsox"), default="all")
+    parser.add_argument("--model", choices=("all", "ogsov", "ogsox", "ogsox-v2"), default="all")
     args = parser.parse_args()
 
     ogsov = args.weights / "ogsov_weights.npz"
@@ -163,24 +209,27 @@ def main() -> None:
         ogsov = args.weights / "ogsov.npz"
     ogsox = args.weights / "ogsox_classifier_optimized.onnx"
     lookup = args.weights / "ogsox_lookup_table.npz"
+    ogsox_v2 = args.weights / "ogsox_v2.npz"
     packages = []
     try:
-        ogsov_mask = read_mask(ogsov) if args.model != "ogsox" else None
+        ogsov_mask = read_mask(ogsov) if args.model in ("all", "ogsov") else None
         if ogsov_mask is not None:
             packages.append(pack_model("ogsov", b"OGSV", 1, read_ogsov(ogsov), ogsov_mask, revision=1))
-        if args.model != "ogsov":
+        if args.model in ("all", "ogsox"):
             lookup_source = lookup if lookup.is_file() else ogsov
             ogsox_mask = ogsov_mask if lookup_source == ogsov and ogsov_mask is not None else read_mask(lookup_source)
             if ogsov_mask is not None and not np.array_equal(ogsov_mask, ogsox_mask):
                 raise ValueError(f"{ogsov} and {lookup} have different mask_lookup tables")
             packages.append(pack_model("ogsox", b"OGSX", 2, read_ogsox(ogsox), ogsox_mask, revision=1))
+        if args.model == "ogsox-v2" or (args.model == "all" and ogsox_v2.is_file()):
+            packages.append(pack_model("ogsox", b"OGX2", 1, read_ogsox_v2(ogsox_v2), None, revision=2))
 
         args.output.mkdir(parents=True, exist_ok=True)
         for name, packed in packages:
             path = args.output / name
             write_pack(path, packed)
             print(f"{path} ({len(packed)} bytes)")
-    except (OSError, KeyError, ValueError, DecodeError, lzma.LZMAError) as error:
+    except (OSError, KeyError, ValueError, DecodeError, lzma.LZMAError, zipfile.BadZipFile, zlib.error) as error:
         parser.error(str(error))
 
 

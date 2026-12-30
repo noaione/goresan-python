@@ -1,9 +1,9 @@
 # Mangacolor model packs
 
-Each `.mclrpack` holds one model. The two current packs are
-`ogsov-v1.mclrpack` and `ogsox-v1.mclrpack`. Load either file explicitly
-through the same entry point. The header identifies the model even if you
-rename the file.
+Each `.mclrpack` holds one model. The current packs are `ogsov-v1.mclrpack`,
+`ogsox-v1.mclrpack` and `ogsox-v2.mclrpack`. Load a file explicitly through
+the same entry point. The header identifies the model even if you rename the
+file.
 
 ```python
 from goresan import color
@@ -14,9 +14,9 @@ prediction = model.detect(decoded_rgb)
 
 Keep the loaded model to classify more pages. `model.family` is `OGSOV` or
 `OGSOX` and `model.revision` identifies its revision. `detect()` returns an
-`OgsovPrediction` or `OgsoxPrediction` accordingly. Rust callers use
-`mangacolor::Model::from_file()` and match the `Prediction` enum returned by
-`Model::detect()`.
+`OgsovPrediction`, `OgsoxPrediction` or `OgsoxV2Prediction` accordingly. Rust
+callers use `mangacolor::Model::from_file()` and match the `Prediction` enum
+returned by `Model::detect()`.
 
 ## Repack source weights
 
@@ -29,7 +29,12 @@ The input directory contains `ogsov_weights.npz` (or `ogsov.npz`) and
 `ogsox_classifier_optimized.onnx`. OGSOX uses `ogsox_lookup_table.npz` when
 present and otherwise takes the lookup from the OGSOV NPZ. When packing both
 models with a separate OGSOX lookup, the script verifies that both sources
-agree. Use `--model ogsov` or `--model ogsox` to pack an individual model.
+agree. Use `--model ogsov`, `--model ogsox` or `--model ogsox-v2` to pack an
+individual model.
+
+OGSOX v2 is read from `ogsox_v2.npz`, the archive that post-processor's
+`scripts/export_ogsox_v2_npz.py` writes from the four source ONNX graphs. The
+default `--model all` includes it when the file is present.
 
 ## File layout
 
@@ -40,15 +45,15 @@ header precedes the 12-byte model header. Together they use `<4sI4sII`.
 | --- | --- | --- |
 | 0 | Container magic | `MCLR` |
 | 4 | Container version | `1` |
-| 8 | Model magic | `OGSV` for OGSOV, `OGSX` for OGSOX |
-| 12 | Model layout version | `OGSV` v1 or v2, `OGSX` v2 or v3 |
-| 16 | Minimum channel spread | Smallest spread among lookup hits, or `256` for an empty lookup |
+| 8 | Model magic | `OGSV` for OGSOV, `OGSX` for OGSOX, `OGX2` for OGSOX v2 |
+| 12 | Model layout version | `OGSV` v1 or v2, `OGSX` v2 or v3, `OGX2` v1 or v2 |
+| 16 | Minimum channel spread | Smallest spread among lookup hits, or `256` for an empty or absent lookup |
 | 20 | Body | Parameters followed by the lookup, encoded as described below |
 
 The container version controls framing. The model magic and layout version
-determine the parameter order, shapes and body encoding. The current layouts
-all describe the first revision of their respective models. OGSOXv2 can use
-its own model magic within the same container version.
+determine the parameter order, shapes and body encoding. `OGSV` and `OGSX`
+describe the first revision of their models, `OGX2` the second revision of
+OGSOX.
 
 ### Parameter order
 
@@ -72,17 +77,24 @@ only column of its original `(64, 1)` tensor.
 | `Wa1`, `ba1`, `Wa2` | `(16, 64)`, `(64,)`, `(64,)` |
 | `Wc1`, `bc1`, `Wc2`, `bc2` | `(64, 16)`, `(64,)`, `(2, 64)`, `(2,)` |
 
+OGSOX v2 stores 104,989 parameters in the order of its source NPZ: `avx8.t0` to
+`avx8.t21`, `turbo.t0` to `turbo.t28`, `struct.t0` to `struct.t45`, `head.t0` to
+`head.t19`, `head.cal_a` and `head.cal_b`. Convolutions keep their ONNX
+`(out, in, height, width)` order. `OGSOX_V2_SHAPES` in `tools/repack.py` lists
+every shape.
+
 ### Body encoding
 
-`OGSV` v1 and `OGSX` v2 store the parameter bytes directly. `OGSV` v2 and
-`OGSX` v3 store the body in one XZ stream. The first bytes of the decompressed
+`OGSV` v1, `OGSX` v2 and `OGX2` v1 store the parameter bytes directly. `OGSV`
+v2, `OGSX` v3 and `OGX2` v2 store the body in one XZ stream. The first bytes of the decompressed
 stream are four consecutive byte planes. Each plane has one byte per
 parameter, in parameter order. For each IEEE 754 float32 word, the planes
 contain fraction bits 0–7, fraction bits 8–15, fraction bits 16–22 with the
 sign in bit 7, and the eight exponent bits, respectively. This permutation
 preserves all 32 bits. The repacker emits the raw layout if XZ would be larger.
 
-In both encodings the lookup follows the parameters. A `u32` run count is
+OGSOX v2 has no lookup, so its body ends with the parameters. For the other
+models the lookup follows them in both encodings. A `u32` run count is
 followed by that many `u32` lengths. Runs alternate false and true, starting
 with false. They cover exactly `256³` entries in C order with blue, green and
 red axes. The first length can be zero if the table starts true.
