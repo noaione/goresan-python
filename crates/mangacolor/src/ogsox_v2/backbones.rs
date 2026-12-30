@@ -220,10 +220,10 @@ fn deviation<const C: usize>(data: &[f32], mean: &[f32; C]) -> [f32; C] {
     sum.map(|sum| (sum / pixels.len() as f32).sqrt())
 }
 
-/// Per-channel mean of the `k` largest values.
-fn top_mean<const C: usize>(data: &[f32], k: usize) -> [f32; C] {
+/// Per-channel mean of the `k` largest values, reusing `values` as scratch.
+fn top_mean<const C: usize>(data: &[f32], k: usize, values: &mut [f32]) -> [f32; C] {
     let pixels = data.as_chunks::<C>().0;
-    let mut values = vec![0.0; pixels.len()];
+    let values = &mut values[..pixels.len()];
     std::array::from_fn(|c| {
         for (value, pixel) in values.iter_mut().zip(pixels) {
             *value = pixel[c];
@@ -270,9 +270,10 @@ impl Projection {
     }
 
     fn eval(&self, features: &[f32], out: &mut [f32]) {
-        let mut normalized = vec![0.0; features.len()];
-        self.norm_in.apply(features, &mut normalized);
-        let mut hidden: [f32; 128] = self.hidden.eval(&normalized);
+        let mut normalized_buf = [0.0f32; 252];
+        let normalized = &mut normalized_buf[..features.len()];
+        self.norm_in.apply(features, normalized);
+        let mut hidden: [f32; 128] = self.hidden.eval(normalized);
         silu_in_place(&mut hidden);
         let embedding: [f32; 32] = self.norm_out.eval(&self.embed.eval::<32>(&hidden));
         let embedding = embedding.map(|value| soft_clamp(value, 5.0));
@@ -288,6 +289,9 @@ pub(super) struct Scratch {
     a: Vec<f32>,
     b: Vec<f32>,
     c: Vec<f32>,
+    d: Vec<[f32; 3]>,
+    high_pass: Vec<[f32; 3]>,
+    top: [f32; 256],
 }
 
 impl Scratch {
@@ -297,6 +301,9 @@ impl Scratch {
             a: vec![0.0; TILE_CELLS * 24],
             b: vec![0.0; TILE_CELLS * 24],
             c: vec![0.0; TILE_CELLS * 24],
+            d: vec![[0.0; 3]; TILE_CELLS],
+            high_pass: vec![[0.0; 3]; TILE_CELLS],
+            top: [0.0; 256],
         }
     }
 }
@@ -319,7 +326,7 @@ impl Avx8 {
 
     pub(super) fn eval(&self, tile: &Tile, scratch: &mut Scratch, out: &mut [f32]) {
         const FULL: usize = TILE_CELLS * 16;
-        let Scratch { input, a, b, c } = scratch;
+        let Scratch { input, a, b, c, .. } = scratch;
         let input = &mut input[..FULL];
         let mut stem_mean = [0.0f32; 8];
         let mut abs_mean = [0.0f32; 8];
@@ -338,15 +345,22 @@ impl Avx8 {
         avg_pool(&c[..FULL], 64, 4, 16, &mut a[..256 * 16]);
         avg_pool(&a[..256 * 16], 16, 4, 16, &mut b[..16 * 16]);
 
-        let mut features = [
-            max_mean::<16>(&c[..FULL]),
-            max_mean(&a[..256 * 16]),
-            max_mean(&b[..16 * 16]),
-        ]
-        .concat()
-        .concat();
-        features.extend(stem_mean.map(|sum| sum * CELL_WEIGHT));
-        features.extend(abs_mean.map(|sum| sum * CELL_WEIGHT));
+        let [max0, mean0] = max_mean::<16>(&c[..FULL]);
+        let [max1, mean1] = max_mean::<16>(&a[..256 * 16]);
+        let [max2, mean2] = max_mean::<16>(&b[..16 * 16]);
+        let mut features = [0.0f32; 112];
+        features[0..16].copy_from_slice(&max0);
+        features[16..32].copy_from_slice(&mean0);
+        features[32..48].copy_from_slice(&max1);
+        features[48..64].copy_from_slice(&mean1);
+        features[64..80].copy_from_slice(&max2);
+        features[80..96].copy_from_slice(&mean2);
+        for (i, sum) in stem_mean.into_iter().enumerate() {
+            features[96 + i] = sum * CELL_WEIGHT;
+        }
+        for (i, sum) in abs_mean.into_iter().enumerate() {
+            features[104 + i] = sum * CELL_WEIGHT;
+        }
         self.projection.eval(&features, out);
     }
 }
@@ -383,7 +397,14 @@ impl Turbo {
 
     pub(super) fn eval(&self, tile: &Tile, scratch: &mut Scratch, out: &mut [f32]) {
         const FULL: usize = TILE_CELLS * 24;
-        let Scratch { input, a, b, c } = scratch;
+        let Scratch {
+            input,
+            a,
+            b,
+            c,
+            top,
+            ..
+        } = scratch;
 
         let mut mean_rgb = [0.0f32; 3];
         let mut mean_d = [0.0f32; 3];
@@ -431,23 +452,24 @@ impl Turbo {
         let [max0, mean0] = max_mean::<24>(fine);
         let [max1, mean1] = max_mean::<24>(middle);
         let [max2, mean2] = max_mean::<24>(coarse);
-        let spatial = [
-            max0,
-            mean0,
-            deviation(fine, &mean0),
-            max1,
-            top_mean(middle, 8),
-            mean1,
-            deviation(middle, &mean1),
-            max2,
-            top_mean(coarse, 4),
-            mean2,
-            deviation(coarse, &mean2),
-        ]
-        .concat();
-        let mut global: [f32; 16] = self
-            .global
-            .eval(&[mean_rgb, std_rgb, mean_d, std_d].concat());
+        let mut spatial = [0.0f32; 264];
+        spatial[0..24].copy_from_slice(&max0);
+        spatial[24..48].copy_from_slice(&mean0);
+        spatial[48..72].copy_from_slice(&deviation(fine, &mean0));
+        spatial[72..96].copy_from_slice(&max1);
+        spatial[96..120].copy_from_slice(&top_mean::<24>(middle, 8, top));
+        spatial[120..144].copy_from_slice(&mean1);
+        spatial[144..168].copy_from_slice(&deviation(middle, &mean1));
+        spatial[168..192].copy_from_slice(&max2);
+        spatial[192..216].copy_from_slice(&top_mean::<24>(coarse, 4, top));
+        spatial[216..240].copy_from_slice(&mean2);
+        spatial[240..264].copy_from_slice(&deviation(coarse, &mean2));
+        let mut global_in = [0.0f32; 12];
+        global_in[0..3].copy_from_slice(&mean_rgb);
+        global_in[3..6].copy_from_slice(&std_rgb);
+        global_in[6..9].copy_from_slice(&mean_d);
+        global_in[9..12].copy_from_slice(&std_d);
+        let mut global: [f32; 16] = self.global.eval(&global_in);
         relu_in_place(&mut global);
 
         let mut fused = [0.0; 280];
@@ -525,9 +547,17 @@ impl StructV2 {
     }
 
     pub(super) fn eval(&self, tile: &Tile, scratch: &mut Scratch, out: &mut [f32]) {
-        let Scratch { input, a, b, c } = scratch;
+        let Scratch {
+            input,
+            a,
+            b,
+            c,
+            d,
+            high_pass,
+            ..
+        } = scratch;
         let input = &mut input[..TILE_CELLS * 49];
-        let context = self.stem_input(tile, input);
+        let context = self.stem_input(tile, input, d, high_pass);
 
         let mut stage1: [[f32; 16]; 2] = self.stages[0].eval(input, 64, a, b, c);
         avg_pool(&c[..4096 * 16], 64, 2, 16, &mut a[..1024 * 16]);
@@ -537,9 +567,10 @@ impl StructV2 {
         avg_pool(&c[..256 * 32], 16, 2, 32, &mut a[..64 * 32]);
         let stage4: [[f32; 48]; 2] = self.stages[3].eval(&a[..64 * 32], 8, b, input, c);
 
-        let normalized: [f32; 108] = self
-            .film_norm
-            .eval(&[stage4.as_flattened(), &context].concat());
+        let mut film_in = [0.0f32; 108];
+        film_in[0..96].copy_from_slice(stage4.as_flattened());
+        film_in[96..108].copy_from_slice(&context);
+        let normalized: [f32; 108] = self.film_norm.eval(&film_in);
         let mut hidden: [f32; 64] = self.film_hidden.eval(&normalized);
         silu_in_place(&mut hidden);
         let mut film: [f32; 96] = self.film.eval(&hidden);
@@ -559,26 +590,29 @@ impl StructV2 {
             modulate(stats, &film[32..64], &film[64..]);
         }
 
-        let features = [
-            stage1.as_flattened(),
-            stage2.as_flattened(),
-            stage3.as_flattened(),
-            stage4.as_flattened(),
-            &context,
-        ]
-        .concat();
+        let mut features = [0.0f32; 252];
+        features[0..32].copy_from_slice(stage1.as_flattened());
+        features[32..80].copy_from_slice(stage2.as_flattened());
+        features[80..144].copy_from_slice(stage3.as_flattened());
+        features[144..240].copy_from_slice(stage4.as_flattened());
+        features[240..252].copy_from_slice(&context);
         self.projection.eval(&features, out);
     }
 
     /// Fill the 49 input channels and return the 12 page-context features.
-    fn stem_input(&self, tile: &Tile, input: &mut [f32]) -> [f32; 12] {
-        let d: Vec<[f32; 3]> = tile
-            .iter()
-            .map(|block| differences(block.mean_rgb))
-            .collect();
+    fn stem_input(
+        &self,
+        tile: &Tile,
+        input: &mut [f32],
+        d: &mut [[f32; 3]],
+        high_pass: &mut [[f32; 3]],
+    ) -> [f32; 12] {
+        for (slot, block) in d.iter_mut().zip(tile) {
+            *slot = differences(block.mean_rgb);
+        }
         let mut mean = [0.0f32; 3];
         let mut mean_range = [0.0f32; 3];
-        for (block, d) in tile.iter().zip(&d) {
+        for (block, d) in tile.iter().zip(d.iter()) {
             for i in 0..3 {
                 mean[i] += d[i];
                 mean_range[i] += block.max_d[i] - block.min_d[i];
@@ -588,7 +622,6 @@ impl StructV2 {
 
         // How far each block sits from its 3x3 neighbourhood; the edges
         // average only the neighbours that exist.
-        let mut high_pass = vec![[0.0f32; 3]; TILE_CELLS];
         let mut mean_high_pass = [0.0f32; 3];
         let mut variance = [0.0f32; 3];
         let around = |at: usize| at.saturating_sub(1)..(at + 2).min(TILE_BLOCKS);

@@ -10,6 +10,7 @@
 //! tiles.  Tiles of one solid colour are answered once per colour.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
@@ -220,17 +221,54 @@ fn tile_starts(length: usize) -> Vec<usize> {
     starts
 }
 
+struct Session {
+    ring: Vec<StemBlock>,
+    tile: Vec<StemBlock>,
+    scratch: Scratch,
+    solids: HashMap<[u8; 3], [f32; VECTOR]>,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            ring: Vec::new(),
+            tile: vec![StemBlock::default(); TILE_CELLS],
+            scratch: Scratch::new(),
+            solids: HashMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
 fn tile_vectors(model: &OgsoxV2Model, page: &Page) -> Vec<[f32; VECTOR]> {
+    SESSION.with(|session| {
+        let mut session = session.borrow_mut();
+        let session = session.get_or_insert_with(Session::new);
+        tile_vectors_with(model, page, session)
+    })
+}
+
+fn tile_vectors_with(
+    model: &OgsoxV2Model,
+    page: &Page,
+    session: &mut Session,
+) -> Vec<[f32; VECTOR]> {
     let (rows, columns) = (tile_starts(page.height), tile_starts(page.width));
     // The last 64 block rows, so tiles on the block grid share their overlap
     // in both directions.
     let grid = page.width / BLOCK;
-    let mut ring = vec![StemBlock::default(); TILE_BLOCKS * grid];
+    let ring_len = TILE_BLOCKS * grid;
+    session.ring.resize(ring_len, StemBlock::default());
+    let ring = &mut session.ring[..ring_len];
+    let tile = &mut session.tile;
+    let scratch = &mut session.scratch;
+    let solids = &mut session.solids;
+    solids.clear();
     let mut filled = 0;
 
-    let mut tile = vec![StemBlock::default(); TILE_CELLS];
-    let mut scratch = Scratch::new();
-    let mut solids = HashMap::new();
     let mut vectors = Vec::with_capacity(rows.len() * columns.len());
     for &y in &rows {
         let row_on_grid = y % BLOCK == 0;
@@ -251,13 +289,13 @@ fn tile_vectors(model: &OgsoxV2Model, page: &Page) -> Vec<[f32; VECTOR]> {
                     row.copy_from_slice(&ring[slot..slot + TILE_BLOCKS]);
                 }
             } else {
-                fill_tile(model, page, x, y, &mut tile);
+                fill_tile(model, page, x, y, tile);
             }
-            let vector = match solid_color(&tile) {
+            let vector = match solid_color(tile) {
                 Some(color) => *solids
                     .entry(color)
-                    .or_insert_with(|| tile_vector(model, &tile, &mut scratch)),
-                None => tile_vector(model, &tile, &mut scratch),
+                    .or_insert_with(|| tile_vector(model, tile, scratch)),
+                None => tile_vector(model, tile, scratch),
             };
             vectors.push(vector);
         }

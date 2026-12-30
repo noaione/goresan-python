@@ -407,45 +407,56 @@ mod neon {
         }
     }
 
-    /// Evaluate a 3->8 stem over four pixels in parallel and accumulate max
-    /// (and optionally sum) of absolute outputs.
+    /// Evaluate a 3->8 stem over 16 pixels (four `float32x4_t` quarters),
+    /// broadcasting each weight once across all four quarters instead of
+    /// reloading it per quarter.
     #[inline(always)]
-    unsafe fn eval_stem_4(
+    unsafe fn eval_stem_16(
         stem: &Stem,
-        rf: float32x4_t,
-        gf: float32x4_t,
-        bf: float32x4_t,
-        max_acc: &mut [float32x4_t; 8],
-        sum_acc: Option<&mut [float32x4_t; 8]>,
+        pixels: &[(float32x4_t, float32x4_t, float32x4_t); 4],
+        max_out: &mut [f32; 8],
+        mean_out: Option<&mut [f32; 8]>,
     ) {
         let ([wr, wg, wb], bias) = stem.weights();
         unsafe {
-            match sum_acc {
-                Some(sum) => {
-                    for (o, (mx, sm)) in max_acc.iter_mut().zip(sum.iter_mut()).enumerate() {
-                        let v = vaddq_f32(
-                            vaddq_f32(
-                                vaddq_f32(vdupq_n_f32(bias[o]), vmulq_f32(rf, vdupq_n_f32(wr[o]))),
-                                vmulq_f32(gf, vdupq_n_f32(wg[o])),
-                            ),
-                            vmulq_f32(bf, vdupq_n_f32(wb[o])),
-                        );
-                        let av = vabsq_f32(v);
-                        *mx = vmaxq_f32(*mx, av);
-                        *sm = vaddq_f32(*sm, av);
+            match mean_out {
+                Some(mean) => {
+                    for (o, (mx, mn)) in max_out.iter_mut().zip(mean.iter_mut()).enumerate() {
+                        let bv = vdupq_n_f32(bias[o]);
+                        let wrv = vdupq_n_f32(wr[o]);
+                        let wgv = vdupq_n_f32(wg[o]);
+                        let wbv = vdupq_n_f32(wb[o]);
+                        let mut max_v = vdupq_n_f32(0.0);
+                        let mut sum_v = vdupq_n_f32(0.0);
+                        for &(rf, gf, bf) in pixels {
+                            let v = vaddq_f32(
+                                vaddq_f32(vaddq_f32(bv, vmulq_f32(rf, wrv)), vmulq_f32(gf, wgv)),
+                                vmulq_f32(bf, wbv),
+                            );
+                            let av = vabsq_f32(v);
+                            max_v = vmaxq_f32(max_v, av);
+                            sum_v = vaddq_f32(sum_v, av);
+                        }
+                        *mx = vmaxvq_f32(max_v);
+                        *mn = vaddvq_f32(sum_v) * (1.0 / 16.0);
                     }
                 }
                 None => {
-                    for (o, mx) in max_acc.iter_mut().enumerate() {
-                        let v = vaddq_f32(
-                            vaddq_f32(
-                                vaddq_f32(vdupq_n_f32(bias[o]), vmulq_f32(rf, vdupq_n_f32(wr[o]))),
-                                vmulq_f32(gf, vdupq_n_f32(wg[o])),
-                            ),
-                            vmulq_f32(bf, vdupq_n_f32(wb[o])),
-                        );
-                        let av = vabsq_f32(v);
-                        *mx = vmaxq_f32(*mx, av);
+                    for (o, mx) in max_out.iter_mut().enumerate() {
+                        let bv = vdupq_n_f32(bias[o]);
+                        let wrv = vdupq_n_f32(wr[o]);
+                        let wgv = vdupq_n_f32(wg[o]);
+                        let wbv = vdupq_n_f32(wb[o]);
+                        let mut max_v = vdupq_n_f32(0.0);
+                        for &(rf, gf, bf) in pixels {
+                            let v = vaddq_f32(
+                                vaddq_f32(vaddq_f32(bv, vmulq_f32(rf, wrv)), vmulq_f32(gf, wgv)),
+                                vmulq_f32(bf, wbv),
+                            );
+                            let av = vabsq_f32(v);
+                            max_v = vmaxq_f32(max_v, av);
+                        }
+                        *mx = vmaxvq_f32(max_v);
                     }
                 }
             }
@@ -559,66 +570,38 @@ mod neon {
             ([mx0, mx1, mx2], [mn0, mn1, mn2], [qm0, qm1, qm2])
         };
 
-        let zero = unsafe { vdupq_n_f32(0.0) };
         let inv255 = unsafe { vdupq_n_f32(INV_255) };
-        let mut avx8_max_v = [zero; 8];
-        let mut avx8_sum_v = [zero; 8];
-        let mut struct_max_v = [zero; 8];
         let quarters = unsafe {
             [
                 (
-                    vmovl_u16(vget_low_u16(r_lo_u)),
-                    vmovl_u16(vget_low_u16(g_lo_u)),
-                    vmovl_u16(vget_low_u16(b_lo_u)),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r_lo_u))), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g_lo_u))), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b_lo_u))), inv255),
                 ),
                 (
-                    vmovl_high_u16(r_lo_u),
-                    vmovl_high_u16(g_lo_u),
-                    vmovl_high_u16(b_lo_u),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(r_lo_u)), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(g_lo_u)), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(b_lo_u)), inv255),
                 ),
                 (
-                    vmovl_u16(vget_low_u16(r_hi_u)),
-                    vmovl_u16(vget_low_u16(g_hi_u)),
-                    vmovl_u16(vget_low_u16(b_hi_u)),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r_hi_u))), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g_hi_u))), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b_hi_u))), inv255),
                 ),
                 (
-                    vmovl_high_u16(r_hi_u),
-                    vmovl_high_u16(g_hi_u),
-                    vmovl_high_u16(b_hi_u),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(r_hi_u)), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(g_hi_u)), inv255),
+                    vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(b_hi_u)), inv255),
                 ),
             ]
         };
-        for (ru, gu, bu) in quarters {
-            unsafe {
-                let rf = vmulq_f32(vcvtq_f32_u32(ru), inv255);
-                let gf = vmulq_f32(vcvtq_f32_u32(gu), inv255);
-                let bf = vmulq_f32(vcvtq_f32_u32(bu), inv255);
-                eval_stem_4(
-                    avx8_stem,
-                    rf,
-                    gf,
-                    bf,
-                    &mut avx8_max_v,
-                    Some(&mut avx8_sum_v),
-                );
-                eval_stem_4(struct_stem, rf, gf, bf, &mut struct_max_v, None);
-            }
-        }
 
         let mut avx8_max = [0.0f32; 8];
         let mut avx8_mean = [0.0f32; 8];
         let mut struct_max = [0.0f32; 8];
-        for (o, ((mx, mn), smx)) in avx8_max
-            .iter_mut()
-            .zip(&mut avx8_mean)
-            .zip(&mut struct_max)
-            .enumerate()
-        {
-            unsafe {
-                *mx = vmaxvq_f32(avx8_max_v[o]);
-                *mn = vaddvq_f32(avx8_sum_v[o]) * (1.0 / 16.0);
-                *smx = vmaxvq_f32(struct_max_v[o]);
-            }
+        unsafe {
+            eval_stem_16(avx8_stem, &quarters, &mut avx8_max, Some(&mut avx8_mean));
+            eval_stem_16(struct_stem, &quarters, &mut struct_max, None);
         }
 
         StemBlock {
