@@ -18,6 +18,7 @@ use crate::weights;
 
 mod backbones;
 mod gray;
+mod simd;
 
 use backbones::{
     Avx8, Head, Scratch, Stem, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,

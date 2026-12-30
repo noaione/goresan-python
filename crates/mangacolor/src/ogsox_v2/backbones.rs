@@ -9,6 +9,8 @@ use crate::math::{dense_transposed, dot, layer_norm, relu_in_place, tanh_in_plac
 use crate::ogsox::LAYER_NORM_EPSILON;
 use crate::weights::{Reader, transpose};
 
+use super::simd;
+
 /// Tiles are 64x64 blocks of 4x4 pixels.
 pub(super) const TILE_BLOCKS: usize = 64;
 pub(super) const TILE_CELLS: usize = TILE_BLOCKS * TILE_BLOCKS;
@@ -94,11 +96,14 @@ impl Dense {
 
     /// Apply to every pixel, then ReLU.
     fn conv_relu(&self, input: &[f32], out: &mut [f32]) {
-        let pixels = input.chunks_exact(self.inputs);
-        for (x, y) in pixels.zip(out.chunks_exact_mut(self.outputs)) {
-            self.apply(x, y);
-            relu_in_place(y);
-        }
+        simd::conv_relu(
+            input,
+            &self.weight,
+            self.outputs,
+            self.inputs,
+            &self.bias,
+            out,
+        );
     }
 }
 
@@ -148,39 +153,16 @@ impl ResBlock {
     }
 
     fn apply(&self, input: &[f32], side: usize, scratch: &mut [f32], out: &mut [f32]) {
-        let channels = self.scale.len();
-        self.depthwise_reflect(input, side, scratch);
-        self.pointwise.conv_relu(scratch, out);
-        for (skip, out) in input
-            .chunks_exact(channels)
-            .zip(out.chunks_exact_mut(channels))
-        {
-            for ((out, skip), scale) in out.iter_mut().zip(skip).zip(&self.scale) {
-                *out = skip + scale * *out;
-            }
-        }
-    }
-
-    /// 3x3 depthwise convolution with reflected edges, for `side >= 2`.
-    fn depthwise_reflect(&self, input: &[f32], side: usize, out: &mut [f32]) {
-        let channels = self.scale.len();
-        let around = |at: usize| {
-            let before = if at == 0 { 1 } else { at - 1 };
-            let after = if at + 1 == side { side - 2 } else { at + 1 };
-            [before, at, after]
-        };
-        for (index, out) in out.chunks_exact_mut(channels).enumerate() {
-            out.copy_from_slice(&self.depthwise_bias);
-            let mut kernel = self.depthwise.chunks_exact(channels);
-            for y in around(index / side) {
-                for (x, weights) in around(index % side).into_iter().zip(&mut kernel) {
-                    let pixel = &input[(y * side + x) * channels..][..channels];
-                    for ((out, value), weight) in out.iter_mut().zip(pixel).zip(weights) {
-                        *out += value * weight;
-                    }
-                }
-            }
-        }
+        simd::depthwise_reflect(input, side, &self.depthwise, &self.depthwise_bias, scratch);
+        simd::conv_relu_residual(
+            scratch,
+            &self.pointwise.weight,
+            self.pointwise.inputs,
+            &self.pointwise.bias,
+            input,
+            &self.scale,
+            out,
+        );
     }
 }
 
