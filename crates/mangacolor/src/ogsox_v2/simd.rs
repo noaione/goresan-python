@@ -5,7 +5,113 @@
 
 use crate::math::{dense_transposed, relu_in_place};
 
+use super::backbones::{Stem, StemBlock};
 use super::gray::is_low_chroma_scalar;
+
+/// Reduce one 4x4 block of interleaved RGB/RGBA pixels.
+pub(super) fn stem_block(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    avx8_stem: &Stem,
+    struct_stem: &Stem,
+) -> StemBlock {
+    #[cfg(target_arch = "aarch64")]
+    if channels == 3 || channels == 4 {
+        // SAFETY: `Page::padded` guarantees `(x..x+4, y..y+4)` is in bounds
+        // for `width` and `channels`, and NEON is part of aarch64.
+        return unsafe { neon::stem_block(pixels, width, channels, x, y, avx8_stem, struct_stem) };
+    }
+    stem_block_scalar(pixels, width, channels, x, y, avx8_stem, struct_stem)
+}
+
+fn stem_block_scalar(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    avx8_stem: &Stem,
+    struct_stem: &Stem,
+) -> StemBlock {
+    let mut block_pixels = [[0u8; 3]; 16];
+    for (dy, row) in block_pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let start = ((y + dy) * width + x) * channels;
+        for (out, pixel) in row
+            .iter_mut()
+            .zip(pixels[start..][..4 * channels].chunks_exact(channels))
+        {
+            *out = [pixel[0], pixel[1], pixel[2]];
+        }
+    }
+    let unit = |pixel: [u8; 3]| pixel.map(|value| f32::from(value) * (1.0 / 255.0));
+    let absolute =
+        |stem: &Stem, pixel: [u8; 3]| -> [f32; 8] { stem.eval(unit(pixel)).map(f32::abs) };
+    let differences = |pixel: [u8; 3]| {
+        let [r, g, b] = unit(pixel);
+        [r - g, g - b, r - b]
+    };
+
+    let first = block_pixels[0];
+    if block_pixels.iter().all(|&pixel| pixel == first) {
+        // Margins and flat fills need each stem once, not sixteen times.
+        let d = differences(first);
+        let avx8 = absolute(avx8_stem, first);
+        return StemBlock {
+            mean_rgb: unit(first),
+            max_d: d,
+            min_d: d,
+            green_range: 0.0,
+            quarter_mid: d.map(|d| (2.0 * d).abs()),
+            avx8_max: avx8,
+            avx8_mean: avx8,
+            struct_max: absolute(struct_stem, first),
+            solid: Some(first),
+        };
+    }
+
+    let mut sums = [0u32; 3];
+    let mut green = (u8::MAX, u8::MIN);
+    let mut quarters = [[(f32::NEG_INFINITY, f32::INFINITY); 3]; 4];
+    let mut block = StemBlock {
+        max_d: [f32::NEG_INFINITY; 3],
+        min_d: [f32::INFINITY; 3],
+        ..StemBlock::default()
+    };
+    for (index, &pixel) in block_pixels.iter().enumerate() {
+        let quarter = &mut quarters[index / 8 * 2 + index % 4 / 2];
+        for ((sum, value), ((max, min), d)) in sums
+            .iter_mut()
+            .zip(pixel)
+            .zip(quarter.iter_mut().zip(differences(pixel)))
+        {
+            *sum += u32::from(value);
+            *max = max.max(d);
+            *min = min.min(d);
+        }
+        green = (green.0.min(pixel[1]), green.1.max(pixel[1]));
+        let avx8 = absolute(avx8_stem, pixel);
+        let struct_v2 = absolute(struct_stem, pixel);
+        for i in 0..8 {
+            block.avx8_max[i] = block.avx8_max[i].max(avx8[i]);
+            block.avx8_mean[i] += avx8[i];
+            block.struct_max[i] = block.struct_max[i].max(struct_v2[i]);
+        }
+    }
+    for quarter in quarters {
+        for (i, (max, min)) in quarter.into_iter().enumerate() {
+            block.max_d[i] = block.max_d[i].max(max);
+            block.min_d[i] = block.min_d[i].min(min);
+            block.quarter_mid[i] = block.quarter_mid[i].max((max + min).abs());
+        }
+    }
+    block.mean_rgb = sums.map(|sum| sum as f32 * (1.0 / (16.0 * 255.0)));
+    block.green_range = f32::from(green.1 - green.0) * (1.0 / 255.0);
+    block.avx8_mean = block.avx8_mean.map(|sum| sum * (1.0 / 16.0));
+    block
+}
 
 /// Whether at most `max_stray` pixels have red or blue further than
 /// `max_delta` from green.
@@ -279,7 +385,258 @@ fn depthwise_reflect_scalar(
 mod neon {
     use std::arch::aarch64::*;
 
+    use super::super::backbones::{Stem, StemBlock};
     use super::is_low_chroma_scalar;
+
+    /// Reduce a 2x2-quarter-grouped difference channel to `(max, min, quarter_mid)`.
+    #[inline(always)]
+    unsafe fn diff_stats(lo: int16x8_t, hi: int16x8_t, scale: f32) -> (f32, f32, f32) {
+        unsafe {
+            let max_v = vmaxq_s16(lo, hi);
+            let min_v = vminq_s16(lo, hi);
+            let max_d = f32::from(vmaxvq_s16(max_v)) * scale;
+            let min_d = f32::from(vminvq_s16(min_v)) * scale;
+            // Each quarter occupies four contiguous lanes in `lo` or `hi`.
+            let qmax = vpmaxq_s16(lo, hi);
+            let qmax = vpmaxq_s16(qmax, qmax);
+            let qmin = vpminq_s16(lo, hi);
+            let qmin = vpminq_s16(qmin, qmin);
+            let mid = vabs_s16(vadd_s16(vget_low_s16(qmax), vget_low_s16(qmin)));
+            let quarter_mid = f32::from(vmaxv_s16(mid)) * scale;
+            (max_d, min_d, quarter_mid)
+        }
+    }
+
+    /// Evaluate a 3->8 stem over four pixels in parallel and accumulate max
+    /// (and optionally sum) of absolute outputs.
+    #[inline(always)]
+    unsafe fn eval_stem_4(
+        stem: &Stem,
+        rf: float32x4_t,
+        gf: float32x4_t,
+        bf: float32x4_t,
+        max_acc: &mut [float32x4_t; 8],
+        sum_acc: Option<&mut [float32x4_t; 8]>,
+    ) {
+        let ([wr, wg, wb], bias) = stem.weights();
+        unsafe {
+            match sum_acc {
+                Some(sum) => {
+                    for (o, (mx, sm)) in max_acc.iter_mut().zip(sum.iter_mut()).enumerate() {
+                        let v = vaddq_f32(
+                            vaddq_f32(
+                                vaddq_f32(vdupq_n_f32(bias[o]), vmulq_f32(rf, vdupq_n_f32(wr[o]))),
+                                vmulq_f32(gf, vdupq_n_f32(wg[o])),
+                            ),
+                            vmulq_f32(bf, vdupq_n_f32(wb[o])),
+                        );
+                        let av = vabsq_f32(v);
+                        *mx = vmaxq_f32(*mx, av);
+                        *sm = vaddq_f32(*sm, av);
+                    }
+                }
+                None => {
+                    for (o, mx) in max_acc.iter_mut().enumerate() {
+                        let v = vaddq_f32(
+                            vaddq_f32(
+                                vaddq_f32(vdupq_n_f32(bias[o]), vmulq_f32(rf, vdupq_n_f32(wr[o]))),
+                                vmulq_f32(gf, vdupq_n_f32(wg[o])),
+                            ),
+                            vmulq_f32(bf, vdupq_n_f32(wb[o])),
+                        );
+                        let av = vabsq_f32(v);
+                        *mx = vmaxq_f32(*mx, av);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reduce one 4x4 block of interleaved RGB or RGBA pixels.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `(x..x+4, y..y+4)` is inside `pixels` with row width
+    /// `width` and `channels` equal to 3 or 4.
+    pub(super) unsafe fn stem_block(
+        pixels: &[u8],
+        width: usize,
+        channels: usize,
+        x: usize,
+        y: usize,
+        avx8_stem: &Stem,
+        struct_stem: &Stem,
+    ) -> StemBlock {
+        const INV_255: f32 = 1.0 / 255.0;
+        const INV_4080: f32 = 1.0 / (16.0 * 255.0);
+
+        // Load in 2x2-quarter order so each quarter is four contiguous lanes:
+        // [q0 (0,0)(0,1)(1,0)(1,1), q1 (0,2)(0,3)(1,2)(1,3), q2 ..., q3 ...].
+        let mut r = [0u8; 16];
+        let mut g = [0u8; 16];
+        let mut b = [0u8; 16];
+        let row_bytes = width * channels;
+        let base = unsafe { pixels.as_ptr().add(y * row_bytes + x * channels) };
+        let dst = [(0usize, 4usize), (2, 6), (8, 12), (10, 14)];
+        for (dy, (q_left, q_right)) in dst.into_iter().enumerate() {
+            let row = unsafe { base.add(dy * row_bytes) };
+            for dx in 0..2 {
+                let p = unsafe { row.add(dx * channels) };
+                r[q_left + dx] = unsafe { *p };
+                g[q_left + dx] = unsafe { *p.add(1) };
+                b[q_left + dx] = unsafe { *p.add(2) };
+            }
+            for dx in 0..2 {
+                let p = unsafe { row.add((dx + 2) * channels) };
+                r[q_right + dx] = unsafe { *p };
+                g[q_right + dx] = unsafe { *p.add(1) };
+                b[q_right + dx] = unsafe { *p.add(2) };
+            }
+        }
+
+        let (rv, gv, bv) = unsafe {
+            (
+                vld1q_u8(r.as_ptr()),
+                vld1q_u8(g.as_ptr()),
+                vld1q_u8(b.as_ptr()),
+            )
+        };
+        let is_solid = unsafe {
+            vminvq_u8(rv) == vmaxvq_u8(rv)
+                && vminvq_u8(gv) == vmaxvq_u8(gv)
+                && vminvq_u8(bv) == vmaxvq_u8(bv)
+        };
+        if is_solid {
+            let first = [r[0], g[0], b[0]];
+            let unit = first.map(|value| f32::from(value) * INV_255);
+            let d = [unit[0] - unit[1], unit[1] - unit[2], unit[0] - unit[2]];
+            let avx8 = avx8_stem.eval(unit).map(f32::abs);
+            let struct_max = struct_stem.eval(unit).map(f32::abs);
+            return StemBlock {
+                mean_rgb: unit,
+                max_d: d,
+                min_d: d,
+                green_range: 0.0,
+                quarter_mid: d.map(|v| (2.0 * v).abs()),
+                avx8_max: avx8,
+                avx8_mean: avx8,
+                struct_max,
+                solid: Some(first),
+            };
+        }
+
+        let (sum_r, sum_g, sum_b, g_range) = unsafe {
+            (
+                u32::from(vaddlvq_u8(rv)),
+                u32::from(vaddlvq_u8(gv)),
+                u32::from(vaddlvq_u8(bv)),
+                vmaxvq_u8(gv) - vminvq_u8(gv),
+            )
+        };
+
+        let (r_lo_u, r_hi_u, g_lo_u, g_hi_u, b_lo_u, b_hi_u) = unsafe {
+            (
+                vmovl_u8(vget_low_u8(rv)),
+                vmovl_high_u8(rv),
+                vmovl_u8(vget_low_u8(gv)),
+                vmovl_high_u8(gv),
+                vmovl_u8(vget_low_u8(bv)),
+                vmovl_high_u8(bv),
+            )
+        };
+
+        let (max_d, min_d, quarter_mid) = unsafe {
+            let r_lo = vreinterpretq_s16_u16(r_lo_u);
+            let r_hi = vreinterpretq_s16_u16(r_hi_u);
+            let g_lo = vreinterpretq_s16_u16(g_lo_u);
+            let g_hi = vreinterpretq_s16_u16(g_hi_u);
+            let b_lo = vreinterpretq_s16_u16(b_lo_u);
+            let b_hi = vreinterpretq_s16_u16(b_hi_u);
+
+            let (mx0, mn0, qm0) = diff_stats(vsubq_s16(r_lo, g_lo), vsubq_s16(r_hi, g_hi), INV_255);
+            let (mx1, mn1, qm1) = diff_stats(vsubq_s16(g_lo, b_lo), vsubq_s16(g_hi, b_hi), INV_255);
+            let (mx2, mn2, qm2) = diff_stats(vsubq_s16(r_lo, b_lo), vsubq_s16(r_hi, b_hi), INV_255);
+            ([mx0, mx1, mx2], [mn0, mn1, mn2], [qm0, qm1, qm2])
+        };
+
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let inv255 = unsafe { vdupq_n_f32(INV_255) };
+        let mut avx8_max_v = [zero; 8];
+        let mut avx8_sum_v = [zero; 8];
+        let mut struct_max_v = [zero; 8];
+        let quarters = unsafe {
+            [
+                (
+                    vmovl_u16(vget_low_u16(r_lo_u)),
+                    vmovl_u16(vget_low_u16(g_lo_u)),
+                    vmovl_u16(vget_low_u16(b_lo_u)),
+                ),
+                (
+                    vmovl_high_u16(r_lo_u),
+                    vmovl_high_u16(g_lo_u),
+                    vmovl_high_u16(b_lo_u),
+                ),
+                (
+                    vmovl_u16(vget_low_u16(r_hi_u)),
+                    vmovl_u16(vget_low_u16(g_hi_u)),
+                    vmovl_u16(vget_low_u16(b_hi_u)),
+                ),
+                (
+                    vmovl_high_u16(r_hi_u),
+                    vmovl_high_u16(g_hi_u),
+                    vmovl_high_u16(b_hi_u),
+                ),
+            ]
+        };
+        for (ru, gu, bu) in quarters {
+            unsafe {
+                let rf = vmulq_f32(vcvtq_f32_u32(ru), inv255);
+                let gf = vmulq_f32(vcvtq_f32_u32(gu), inv255);
+                let bf = vmulq_f32(vcvtq_f32_u32(bu), inv255);
+                eval_stem_4(
+                    avx8_stem,
+                    rf,
+                    gf,
+                    bf,
+                    &mut avx8_max_v,
+                    Some(&mut avx8_sum_v),
+                );
+                eval_stem_4(struct_stem, rf, gf, bf, &mut struct_max_v, None);
+            }
+        }
+
+        let mut avx8_max = [0.0f32; 8];
+        let mut avx8_mean = [0.0f32; 8];
+        let mut struct_max = [0.0f32; 8];
+        for (o, ((mx, mn), smx)) in avx8_max
+            .iter_mut()
+            .zip(&mut avx8_mean)
+            .zip(&mut struct_max)
+            .enumerate()
+        {
+            unsafe {
+                *mx = vmaxvq_f32(avx8_max_v[o]);
+                *mn = vaddvq_f32(avx8_sum_v[o]) * (1.0 / 16.0);
+                *smx = vmaxvq_f32(struct_max_v[o]);
+            }
+        }
+
+        StemBlock {
+            mean_rgb: [
+                sum_r as f32 * INV_4080,
+                sum_g as f32 * INV_4080,
+                sum_b as f32 * INV_4080,
+            ],
+            max_d,
+            min_d,
+            green_range: f32::from(g_range) * INV_255,
+            quarter_mid,
+            avx8_max,
+            avx8_mean,
+            struct_max,
+            solid: None,
+        }
+    }
 
     /// Check 16 pixels per iteration; only count lanes when a violation occurs.
     ///
@@ -734,6 +1091,78 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stem_block_matches_scalar() {
+        let mut rng = Stream(0xfeed_face_1234_5678);
+        let mut bytes = Vec::new();
+        for _ in 0..32 {
+            bytes.extend_from_slice(&rng.next().to_le_bytes());
+        }
+        let stem_a = Stem::read(&mut crate::weights::Reader::new("a", &bytes)).expect("a");
+        let mut bytes = Vec::new();
+        for _ in 0..32 {
+            bytes.extend_from_slice(&rng.next().to_le_bytes());
+        }
+        let stem_b = Stem::read(&mut crate::weights::Reader::new("b", &bytes)).expect("b");
+
+        let assert_close = |a: [f32; 8], b: [f32; 8], label: &str| {
+            for i in 0..8 {
+                assert!(
+                    (a[i] - b[i]).abs() <= 1e-5,
+                    "{label}[{i}]: got {} want {}",
+                    a[i],
+                    b[i]
+                );
+            }
+        };
+        let assert_close3 = |a: [f32; 3], b: [f32; 3], label: &str| {
+            for i in 0..3 {
+                assert!(
+                    (a[i] - b[i]).abs() <= 1e-6,
+                    "{label}[{i}]: got {} want {}",
+                    a[i],
+                    b[i]
+                );
+            }
+        };
+
+        for channels in [3usize, 4] {
+            // Solid block.
+            let mut solid = vec![0u8; 8 * 8 * channels];
+            for p in solid.chunks_exact_mut(channels) {
+                p[..3].copy_from_slice(&[120, 45, 210]);
+                if channels == 4 {
+                    p[3] = 77;
+                }
+            }
+            let want = stem_block_scalar(&solid, 8, channels, 2, 1, &stem_a, &stem_b);
+            let got = stem_block(&solid, 8, channels, 2, 1, &stem_a, &stem_b);
+            assert_eq!(got, want);
+
+            // Pseudo-random non-solid block.
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let frame: Vec<u8> = (0..8 * 8 * channels)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect();
+            let want = stem_block_scalar(&frame, 8, channels, 3, 2, &stem_a, &stem_b);
+            let got = stem_block(&frame, 8, channels, 3, 2, &stem_a, &stem_b);
+            assert_eq!(got.solid, want.solid);
+            assert_close3(got.mean_rgb, want.mean_rgb, "mean_rgb");
+            assert_close3(got.max_d, want.max_d, "max_d");
+            assert_close3(got.min_d, want.min_d, "min_d");
+            assert_close3(got.quarter_mid, want.quarter_mid, "quarter_mid");
+            assert!((got.green_range - want.green_range).abs() <= 1e-6);
+            assert_close(got.avx8_max, want.avx8_max, "avx8_max");
+            assert_close(got.avx8_mean, want.avx8_mean, "avx8_mean");
+            assert_close(got.struct_max, want.struct_max, "struct_max");
         }
     }
 }

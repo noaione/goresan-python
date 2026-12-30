@@ -49,7 +49,7 @@ pub(super) struct Stem {
 }
 
 impl Stem {
-    fn read(reader: &mut Reader) -> Result<Self> {
+    pub(super) fn read(reader: &mut Reader) -> Result<Self> {
         let weight = reader.floats(24)?;
         let bias = reader.floats(8)?;
         Ok(Self {
@@ -62,6 +62,11 @@ impl Stem {
     pub(super) fn eval(&self, [r, g, b]: [f32; 3]) -> [f32; 8] {
         let [wr, wg, wb] = &self.weight;
         std::array::from_fn(|o| self.bias[o] + r * wr[o] + g * wg[o] + b * wb[o])
+    }
+
+    #[inline]
+    pub(super) fn weights(&self) -> (&[[f32; 8]; 3], &[f32; 8]) {
+        (&self.weight, &self.bias)
     }
 }
 

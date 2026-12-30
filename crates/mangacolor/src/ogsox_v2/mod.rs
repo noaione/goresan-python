@@ -20,9 +20,7 @@ mod backbones;
 mod gray;
 mod simd;
 
-use backbones::{
-    Avx8, Head, Scratch, Stem, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,
-};
+use backbones::{Avx8, Head, Scratch, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo};
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
 
@@ -213,13 +211,6 @@ impl<'a> Page<'a> {
             channels,
         })
     }
-
-    /// The RGB samples of one row of a block.
-    fn row(&self, x: usize, y: usize, width: usize) -> impl Iterator<Item = [u8; 3]> {
-        self.pixels[(y * self.width + x) * self.channels..][..width * self.channels]
-            .chunks_exact(self.channels)
-            .map(|pixel| [pixel[0], pixel[1], pixel[2]])
-    }
 }
 
 fn tile_starts(length: usize) -> Vec<usize> {
@@ -305,77 +296,15 @@ fn tile_vector(model: &OgsoxV2Model, tile: &Tile, scratch: &mut Scratch) -> [f32
 
 /// Reduce the 4x4 pixels at `(x, y)`.
 fn stem_block(model: &OgsoxV2Model, page: &Page, x: usize, y: usize) -> StemBlock {
-    let mut pixels = [[0u8; 3]; BLOCK * BLOCK];
-    for (dy, row) in pixels.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-        for (out, pixel) in row.iter_mut().zip(page.row(x, y + dy, BLOCK)) {
-            *out = pixel;
-        }
-    }
-    let unit = |pixel: [u8; 3]| pixel.map(|value| f32::from(value) * (1.0 / 255.0));
-    let absolute =
-        |stem: &Stem, pixel: [u8; 3]| -> [f32; 8] { stem.eval(unit(pixel)).map(f32::abs) };
-    let differences = |pixel: [u8; 3]| {
-        let [r, g, b] = unit(pixel);
-        [r - g, g - b, r - b]
-    };
-
-    let first = pixels[0];
-    if pixels.iter().all(|&pixel| pixel == first) {
-        // Margins and flat fills need each stem once, not sixteen times.
-        let d = differences(first);
-        let avx8 = absolute(&model.avx8.stem, first);
-        return StemBlock {
-            mean_rgb: unit(first),
-            max_d: d,
-            min_d: d,
-            green_range: 0.0,
-            quarter_mid: d.map(|d| (2.0 * d).abs()),
-            avx8_max: avx8,
-            avx8_mean: avx8,
-            struct_max: absolute(&model.struct_v2.stem, first),
-            solid: Some(first),
-        };
-    }
-
-    let mut sums = [0u32; 3];
-    let mut green = (u8::MAX, u8::MIN);
-    let mut quarters = [[(f32::NEG_INFINITY, f32::INFINITY); 3]; 4];
-    let mut block = StemBlock {
-        max_d: [f32::NEG_INFINITY; 3],
-        min_d: [f32::INFINITY; 3],
-        ..StemBlock::default()
-    };
-    for (index, &pixel) in pixels.iter().enumerate() {
-        let quarter = &mut quarters[index / 8 * 2 + index % 4 / 2];
-        for ((sum, value), ((max, min), d)) in sums
-            .iter_mut()
-            .zip(pixel)
-            .zip(quarter.iter_mut().zip(differences(pixel)))
-        {
-            *sum += u32::from(value);
-            *max = max.max(d);
-            *min = min.min(d);
-        }
-        green = (green.0.min(pixel[1]), green.1.max(pixel[1]));
-        let avx8 = absolute(&model.avx8.stem, pixel);
-        let struct_v2 = absolute(&model.struct_v2.stem, pixel);
-        for i in 0..8 {
-            block.avx8_max[i] = block.avx8_max[i].max(avx8[i]);
-            block.avx8_mean[i] += avx8[i];
-            block.struct_max[i] = block.struct_max[i].max(struct_v2[i]);
-        }
-    }
-    for quarter in quarters {
-        for (i, (max, min)) in quarter.into_iter().enumerate() {
-            block.max_d[i] = block.max_d[i].max(max);
-            block.min_d[i] = block.min_d[i].min(min);
-            block.quarter_mid[i] = block.quarter_mid[i].max((max + min).abs());
-        }
-    }
-    block.mean_rgb = sums.map(|sum| sum as f32 * (1.0 / (16.0 * 255.0)));
-    block.green_range = f32::from(green.1 - green.0) * (1.0 / 255.0);
-    block.avx8_mean = block.avx8_mean.map(|sum| sum * (1.0 / 16.0));
-    block
+    simd::stem_block(
+        &page.pixels,
+        page.width,
+        page.channels,
+        x,
+        y,
+        &model.avx8.stem,
+        &model.struct_v2.stem,
+    )
 }
 
 #[cfg(test)]
