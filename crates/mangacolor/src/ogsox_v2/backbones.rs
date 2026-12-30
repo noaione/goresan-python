@@ -64,6 +64,7 @@ impl Stem {
         std::array::from_fn(|o| self.bias[o] + r * wr[o] + g * wg[o] + b * wb[o])
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     pub(super) fn weights(&self) -> (&[[f32; 8]; 3], &[f32; 8]) {
         (&self.weight, &self.bias)
