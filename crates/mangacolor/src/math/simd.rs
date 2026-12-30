@@ -52,15 +52,17 @@ mod neon {
 
     /// How many output neurons one vector of accumulators covers.
     const LANES: usize = 4;
+    /// How many groups of outputs one pass over the columns carries.
+    const GROUPS: usize = 4;
 
-    /// One group of [`LANES`] outputs, accumulated together.
+    /// `GROUPS` groups of [`LANES`] outputs, accumulated side by side.
     ///
     /// # Safety
     ///
-    /// `row + LANES <= rows`, the slices hold what their lengths say, and `w` is
-    /// `(cols, rows)`.
+    /// `row + LANES * GROUPS <= rows`, the slices hold what their lengths say,
+    /// and `w` is `(cols, rows)`.
     #[inline]
-    unsafe fn group(
+    unsafe fn groups<const N: usize>(
         x: &[f32],
         w: &[f32],
         rows: usize,
@@ -70,20 +72,20 @@ mod neon {
         row: usize,
     ) {
         unsafe {
-            let mut accumulator = vdupq_n_f32(0.0);
+            let mut accumulators = [vdupq_n_f32(0.0); N];
             for column in 0..cols {
-                // The four outputs this group covers are adjacent in the
-                // transposed layout, so they are one contiguous load.
-                let weights = vld1q_f32(w.as_ptr().add(column * rows + row));
+                // Adjacent outputs are contiguous in the transposed layout.
+                let weights = w.as_ptr().add(column * rows + row);
                 let value = vld1q_dup_f32(x.as_ptr().add(column));
-                accumulator = vaddq_f32(accumulator, vmulq_f32(weights, value));
+                for (group, accumulator) in accumulators.iter_mut().enumerate() {
+                    let loaded = vld1q_f32(weights.add(group * LANES));
+                    *accumulator = vaddq_f32(*accumulator, vmulq_f32(loaded, value));
+                }
             }
-            let mut sums = [0.0f32; LANES];
-            vst1q_f32(sums.as_mut_ptr(), accumulator);
-            for (offset, (&sum, &bias_value)) in
-                sums.iter().zip(&bias[row..row + LANES]).enumerate()
-            {
-                *out.get_unchecked_mut(row + offset) = sum + bias_value;
+            for (group, accumulator) in accumulators.into_iter().enumerate() {
+                let start = row + group * LANES;
+                let sums = vaddq_f32(accumulator, vld1q_f32(bias.as_ptr().add(start)));
+                vst1q_f32(out.as_mut_ptr().add(start), sums);
             }
         }
     }
@@ -105,8 +107,12 @@ mod neon {
     ) {
         unsafe {
             let mut row = 0usize;
+            while row + LANES * GROUPS <= rows {
+                groups::<GROUPS>(x, w, rows, cols, bias, out, row);
+                row += LANES * GROUPS;
+            }
             while row + LANES <= rows {
-                group(x, w, rows, cols, bias, out, row);
+                groups::<1>(x, w, rows, cols, bias, out, row);
                 row += LANES;
             }
             // Fewer outputs left than one vector covers: the scalar loop's own
