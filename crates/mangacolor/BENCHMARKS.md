@@ -28,13 +28,31 @@ tiling):
   `std` feature on a flat tile and can flip a page on a one-step colour
   change; on such pages it agrees with ONNX Runtime on the GPU instead.
 
-OGSOX v2 has no Python reference here.  Its fold scores are checked against
+OGSOX v2 fold scores are checked against
 ONNX Runtime results recorded by post-processor, within 1e-4, and the gray
 checks run against the same pack:
 
 ```sh
 GORESAN_TEST_MODELS=/path/to/models cargo test -p mangacolor -- --ignored
 ```
+
+`tools/ogsox_v2_onnx.py` rebuilds the three backbones and the head as ONNX
+graphs from `ogsox_v2.npz` and runs them beside the port.  Use it after
+changing a kernel:
+
+```sh
+uv run --python 3.13 --script crates/mangacolor/tools/ogsox_v2_onnx.py \
+  --weights /path/to/ogsox_v2.npz --model /path/to/models/ogsox-v2.mclrpack \
+  [page.png ...]
+```
+
+It prints the largest difference per page for each backbone, for the head on
+the port's own features and for the fold scores end to end, and fails above
+`--tolerance` (default 1e-3).  Without pages it generates some.  `--output`
+saves the graphs.  They are reconstructions: the weights are the originals but
+the node layout is not.  Their fold scores agree with the recorded results of
+the original graphs within 1e-6.  Real 2000x1404 pages differ from the port by
+up to 2.5e-4 in a feature and 4e-6 in a fold score.
 
 ## Benchmarks
 

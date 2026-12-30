@@ -13,7 +13,7 @@ use crate::weights::{Reader, transpose};
 pub(super) const TILE_BLOCKS: usize = 64;
 pub(super) const TILE_CELLS: usize = TILE_BLOCKS * TILE_BLOCKS;
 /// `struct_v2`, `turbo` and `avx8` embeddings, each followed by its logit.
-pub(super) const VECTOR: usize = 33 + 65 + 33;
+pub const VECTOR: usize = 33 + 65 + 33;
 /// How many calibrated folds vote on a page.
 pub const FOLDS: usize = 5;
 

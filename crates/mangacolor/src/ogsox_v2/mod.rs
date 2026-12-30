@@ -19,10 +19,10 @@ use crate::weights;
 mod backbones;
 mod gray;
 
-pub use backbones::FOLDS;
 use backbones::{
-    Avx8, Head, Scratch, Stem, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo, VECTOR,
+    Avx8, Head, Scratch, Stem, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,
 };
+pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
 
 /// Tile edge in pixels.  Smaller pages are padded to it with their edge.
@@ -151,9 +151,24 @@ pub fn score(
     height: usize,
     channels: usize,
 ) -> Result<[f32; FOLDS]> {
+    let features = tile_features(model, pixels, width, height, channels)?;
+    Ok(model.head.eval(&features))
+}
+
+/// What the head reads: one row per tile, in row-major tile order, holding the
+/// `struct_v2`, `turbo` and `avx8` embeddings, each followed by its logit.
+///
+/// `tools/ogsox_v2_onnx.py` compares these with ONNX Runtime.
+pub fn tile_features(
+    model: &OgsoxV2Model,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> Result<Vec<[f32; VECTOR]>> {
     interleaved_len(pixels, width, height, channels)?;
     let page = Page::padded(pixels, width, height, channels)?;
-    Ok(model.head.eval(&tile_vectors(model, &page)))
+    Ok(tile_vectors(model, &page))
 }
 
 /// Interleaved pixels at least one tile in size.
