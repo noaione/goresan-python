@@ -12,6 +12,7 @@ description = "CPU manga colour-page detection: OGSOV (colourfulness histogram +
 
 [dependencies]
 lzma-rust2.workspace = true
+mangafilters.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

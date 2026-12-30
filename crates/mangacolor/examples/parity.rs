@@ -25,5 +25,9 @@ fn main() {
             "ogsox is_color={} score={:.12} confidence={:.12} fast_gray={}",
             p.is_color, p.score, p.confidence, p.fast_gray
         ),
+        Prediction::OgsoxV2(p) => println!(
+            "ogsox-v2 is_color={} score={:.12} confidence={:.12} fast_gray={} tinted_gray={}",
+            p.is_color, p.score, p.confidence, p.fast_gray, p.tinted_gray
+        ),
     }
 }

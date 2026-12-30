@@ -2,13 +2,15 @@
 //!
 //! Ported from the `vs-mangacolor` VapourSynth plugin (MIT, noaione), keeping
 //! its CPU algorithm core and SIMD kernels and dropping the VapourSynth host,
-//! YUV conversion and GPU paths.  The two generations answer the same
+//! YUV conversion and GPU paths.  The generations answer the same
 //! question — *is this a colour page?* — with different models:
 //!
 //! * [`ogsov`] — a colourfulness histogram, 32 statistics and five MLPs whose
 //!   sigmoid probabilities are averaged;
 //! * [`ogsox`] — 512² tiling, nine per-tile features and five attention heads
-//!   whose signed scalars are summed.
+//!   whose signed scalars are summed;
+//! * [`ogsox_v2`] — 256² tiling, three convolutional backbones and a five-fold
+//!   page head, bracketed by a chroma noise floor and a paper-tint check.
 //!
 //! The core is host-free: frames reach it as an [`rgb::RgbView`] (three plane
 //! rows, explicit strides) or through the interleaved-RGB/RGBA helpers below,
@@ -20,13 +22,15 @@
 //!
 //! # Score and confidence
 //!
-//! The two models report different raw scores and derive confidence from them
+//! The models report different raw scores and derive confidence from them
 //! differently, exactly as their references do:
 //!
 //! * OGSOV's score is the mean of five sigmoid probabilities in `[0, 1]`;
-//! * OGSOX's score is the signed sum of five head scalars in `[-5, 5]`.
+//! * OGSOX's score is the signed sum of five head scalars in `[-5, 5]`;
+//! * OGSOX v2's score is the mean of five fold scores in `[-1, 1]`, with its
+//!   threshold near `-0.8`.
 //!
-//! Both report `confidence` as an unrounded percentage (`0..=100`), so a
+//! All report `confidence` as an unrounded percentage (`0..=100`), so a
 //! caller that only wants an integer must truncate deliberately.
 
 use std::cell::RefCell;
@@ -37,11 +41,13 @@ pub mod math;
 mod models;
 pub mod ogsov;
 pub mod ogsox;
+pub mod ogsox_v2;
 pub mod rgb;
 pub mod weights;
 
 pub use error::{Error, Result};
 pub use models::Model;
+pub use ogsox_v2::OgsoxV2Model;
 pub use rgb::{PlanarScratch, PlaneView, RgbView};
 pub use weights::{OgsovModel, OgsoxModel};
 
@@ -50,6 +56,7 @@ pub use weights::{OgsovModel, OgsoxModel};
 pub enum Prediction {
     Ogsov(ogsov::OgsovPrediction),
     Ogsox(ogsox::OgsoxPrediction),
+    OgsoxV2(ogsox_v2::OgsoxV2Prediction),
 }
 
 impl Model {
@@ -67,6 +74,9 @@ impl Model {
             }
             Self::Ogsox(model) => {
                 detect_ogsox(model, pixels, width, height, channels).map(Prediction::Ogsox)
+            }
+            Self::OgsoxV2(model) => {
+                ogsox_v2::detect(model, pixels, width, height, channels).map(Prediction::OgsoxV2)
             }
         }
     }

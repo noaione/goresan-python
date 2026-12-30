@@ -42,6 +42,32 @@ def test_color_buffers(
         assert all(0.0 <= probability <= 1.0 for probability in prediction.probabilities)
 
 
+@pytest.mark.parametrize("channels", [3, 4])
+def test_ogsox_v2_gray_checks(ogsox_v2: color.Model, channels: int) -> None:
+    assert (ogsox_v2.family, ogsox_v2.revision) == ("OGSOX", 2)
+
+    def detect(ink: tuple[int, int, int], paper: tuple[int, int, int]) -> color.OgsoxV2Prediction:
+        page = np.full((64, 80, channels), 99, dtype=np.uint8)
+        page[:32, :, :3] = ink
+        page[32:, :, :3] = paper
+        prediction = ogsox_v2.detect(page)
+        assert isinstance(prediction, color.OgsoxV2Prediction)
+        assert (prediction.score, *prediction.fold_scores) == (0.0,) * 6
+        return prediction
+
+    noise = detect((20, 20, 20), (183, 180, 178))
+    assert noise.fast_gray and not noise.is_color and not noise.tinted_gray
+    assert noise.confidence == pytest.approx(100.0)
+
+    paper = detect((28, 24, 20), (242, 236, 224))
+    assert paper.tinted_gray and not paper.is_color and not paper.fast_gray
+    # The verdict it overruled.
+    assert 0.0 < paper.confidence < 100.0
+
+    red = detect((20, 20, 20), (230, 20, 20))
+    assert red.is_color and not red.fast_gray and not red.tinted_gray
+
+
 @pytest.mark.parametrize(
     ("data", "message"),
     [
@@ -49,6 +75,10 @@ def test_color_buffers(
         (
             struct.pack("<4sI4sII", b"MCLR", 1, b"OGSX", 4, 256),
             "OGSOX is unusable: .*unsupported model layout version 4",
+        ),
+        (
+            struct.pack("<4sI4sII", b"MCLR", 1, b"OGX2", 1, 256) + bytes(104_989 * 4 + 4),
+            "OGSOX v2 is unusable: .*model file is too large",
         ),
     ],
 )

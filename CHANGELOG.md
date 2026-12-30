@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Classify pages with OGSOX v2 by loading an `ogsox-v2.mclrpack` file, packed
+  with `repack.py --model ogsox-v2`. `Model.detect` returns an
+  `OgsoxV2Prediction` with `fold_scores`. JPEG chroma noise is answered as gray
+  without running the model, and gray art on evenly tinted paper is reported as
+  `tinted_gray` instead of color. It runs on the CPU only.
+
 ### Changed
 
 - Spread detection takes post-processor's calibration and rejects more false

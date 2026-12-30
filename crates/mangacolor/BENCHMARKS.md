@@ -2,8 +2,8 @@
 
 The CPU port of the two `vs-mangacolor` models.
 
-Pack both models using the steps in [MODELS.md](MODELS.md) before benchmarking.
-Both packs unpack to the same bytes as upstream `assets/{ogsov,ogsox}.bin`.
+Pack the models using the steps in [MODELS.md](MODELS.md) before benchmarking.
+The OGSOV and OGSOX v1 packs unpack to the same bytes as upstream `assets/{ogsov,ogsox}.bin`.
 
 ## Parity with the references
 
@@ -28,6 +28,14 @@ tiling):
   `std` feature on a flat tile and can flip a page on a one-step colour
   change; on such pages it agrees with ONNX Runtime on the GPU instead.
 
+OGSOX v2 has no Python reference here.  Its fold scores are checked against
+ONNX Runtime results recorded by post-processor, within 1e-4, and the gray
+checks run against the same pack:
+
+```sh
+GORESAN_TEST_MODELS=/path/to/models cargo test -p mangacolor -- --ignored
+```
+
 ## Benchmarks
 
 ```sh
@@ -35,9 +43,10 @@ MANGACOLOR_BENCH_MODELS=/path/to/models MANGACOLOR_BENCH_SIZES=1024,2048 \
   cargo bench -p mangacolor --bench detect
 ```
 
-Both models run on generated RGB canvases. The benchmark measures the one-pass
+All three packs run on generated RGB canvases. The benchmark measures the one-pass
 de-interleave into reusable planes (NEON structure loads on aarch64) plus the
-model's own kernels.  That is the cost yosh pays per decoded page.
+model's own kernels.  OGSOX v2 reads the interleaved pixels directly and its
+convolutions have no SIMD kernels of their own yet.  That is the cost yosh pays per decoded page.
 
 ### Port vs the superseded `ogsov` crate
 

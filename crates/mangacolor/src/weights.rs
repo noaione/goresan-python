@@ -1,8 +1,8 @@
 //! Decoders for the generated model assets.
 //!
-//! Two little-endian formats live here.  Both start with a magic, a version
+//! Three little-endian formats live here.  All start with a magic, a version
 //! and the lookup table's `min_spread`, then the float32 parameters, then the
-//! run-length encoded lookup:
+//! run-length encoded lookup of the two models that have one:
 //!
 //! * `OGSV` version 1 — five OGSOV MLPs, layer order 0, 3, 6.
 //!   `5 x (w1 512x32, b1 512, w2 512x512, b2 512, w3 1x512, b3 1)`.
@@ -10,6 +10,8 @@
 //!   runs.  `wa1` is `(16, 64)` input-major because the reference graph uses
 //!   `MatMul` there; every other weight is output-major because the graph uses
 //!   `Gemm(transB=1)`.
+//! * `OGX2` version 1 — the OGSOX v2 backbones and page head, in the order
+//!   [`crate::ogsox_v2`] reads them.
 //!
 //! Everything is validated before it is used: magic, version, exact sizes,
 //! finite parameters, a run sum of exactly `256³`, and no trailing bytes.
@@ -18,6 +20,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::lookup::LookupTable;
+use crate::ogsox_v2::OgsoxV2Model;
 
 /// How many OGSOV classifiers the reference averages.
 pub const OGSOV_CLASSIFIERS: usize = 5;
@@ -45,10 +48,17 @@ pub const OGSOX_LOGITS: usize = 2;
 pub const OGSOV_MAGIC: &[u8; 4] = b"OGSV";
 /// Magic bytes of the OGSOX asset.
 pub const OGSOX_MAGIC: &[u8; 4] = b"OGSX";
+/// Magic bytes of the OGSOX v2 asset.
+pub const OGSOX_V2_MAGIC: &[u8; 4] = b"OGX2";
 /// The only accepted OGSOV version.
 pub const OGSOV_VERSION: u32 = 1;
 /// The only accepted OGSOX version.
 pub const OGSOX_VERSION: u32 = 2;
+/// The only accepted OGSOX v2 version.
+pub const OGSOX_V2_VERSION: u32 = 1;
+
+/// Floats the OGSOX v2 asset holds.
+pub const OGSOX_V2_FLOATS: usize = 104_989;
 
 /// Bytes one OGSOV classifier occupies in the asset.
 pub const OGSOV_CLASSIFIER_BYTES: usize = 4
@@ -140,7 +150,7 @@ pub struct OgsovModel {
 /// one output neuron per lane, which is a contiguous run only in the transposed
 /// layout.  The copy holds the same `f32`s, and [`crate::math::dense_transposed`]
 /// adds them in the same per-output order, so nothing about a score moves.
-fn transpose(weight: &[f32], rows: usize, cols: usize) -> Box<[f32]> {
+pub(crate) fn transpose(weight: &[f32], rows: usize, cols: usize) -> Box<[f32]> {
     debug_assert_eq!(weight.len(), rows * cols);
     let mut transposed = vec![0.0f32; weight.len()].into_boxed_slice();
     for row in 0..rows {
@@ -241,14 +251,14 @@ pub struct OgsoxModel {
 }
 
 /// Bounds-checked little-endian reader with asset-aware error messages.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     asset: &'static str,
     data: &'a [u8],
     offset: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(asset: &'static str, data: &'a [u8]) -> Self {
+    pub(crate) fn new(asset: &'static str, data: &'a [u8]) -> Self {
         Reader {
             asset,
             data,
@@ -291,7 +301,7 @@ impl<'a> Reader<'a> {
     ///
     /// The bytes are decoded explicitly instead of being reinterpreted, so no
     /// alignment assumption is made about the asset.
-    fn floats(&mut self, count: usize) -> Result<Box<[f32]>> {
+    pub(crate) fn floats(&mut self, count: usize) -> Result<Box<[f32]>> {
         let bytes = self.take(count * 4)?;
         let mut values = Vec::with_capacity(count);
         for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
@@ -448,6 +458,19 @@ pub fn load_ogsox(asset: &'static str, bytes: &[u8]) -> Result<OgsoxModel> {
     })
 }
 
+/// Decode the `OGX2` asset.
+pub fn load_ogsox_v2(asset: &'static str, bytes: &[u8]) -> Result<OgsoxV2Model> {
+    let (mut reader, _) = header(bytes, asset, OGSOX_V2_MAGIC, OGSOX_V2_VERSION)?;
+    let model = OgsoxV2Model::read(&mut reader)?;
+    if reader.remaining() != 0 {
+        return Err(Error::asset(
+            asset,
+            format!("{} trailing bytes after the parameters", reader.remaining()),
+        ));
+    }
+    Ok(model)
+}
+
 /// Point both models at one decoded table once their bytes are proven equal.
 ///
 /// The two generated assets carry the same lookup; sharing it is a memory
@@ -523,5 +546,20 @@ mod tests {
         bytes.push(0);
         let error = load_ogsox("t.bin", &bytes).expect_err("must reject");
         assert!(matches!(error, Error::Asset { .. }), "{error}");
+    }
+
+    #[test]
+    fn ogsox_v2_must_hold_exactly_its_parameters() {
+        let mut bytes = Vec::from(*OGSOX_V2_MAGIC);
+        bytes.extend_from_slice(&OGSOX_V2_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&256u32.to_le_bytes());
+        bytes.resize(12 + 4 * OGSOX_V2_FLOATS, 0);
+        load_ogsox_v2("t.bin", &bytes).expect("complete");
+        load_ogsox_v2("t.bin", &bytes[..bytes.len() - 1]).expect_err("truncated");
+        bytes.push(0);
+        load_ogsox_v2("t.bin", &bytes).expect_err("trailing");
+        bytes.pop();
+        bytes[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        load_ogsox_v2("t.bin", &bytes).expect_err("not finite");
     }
 }

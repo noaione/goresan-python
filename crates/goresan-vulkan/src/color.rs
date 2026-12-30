@@ -123,6 +123,7 @@ impl Device {
             Model::Ogsox(model) => self
                 .detect_ogsox(model, plane, channels)
                 .map(Prediction::Ogsox),
+            Model::OgsoxV2(_) => Err(Error::CpuOnlyModel),
         }
     }
 

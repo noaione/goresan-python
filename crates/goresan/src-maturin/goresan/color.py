@@ -6,6 +6,7 @@ from ._goresan import (
     Model,
     OgsovPrediction,
     OgsoxPrediction,
+    OgsoxV2Prediction,
     load_model,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "Model",
     "OgsovPrediction",
     "OgsoxPrediction",
+    "OgsoxV2Prediction",
     "load_model",
 ]

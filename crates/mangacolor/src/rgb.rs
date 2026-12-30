@@ -190,32 +190,7 @@ impl PlanarScratch {
         height: usize,
         channels: usize,
     ) -> Result<()> {
-        if channels != 3 && channels != 4 {
-            return Err(Error::input(format!(
-                "interleaved pixels must have 3 or 4 channels, got {channels}"
-            )));
-        }
-        if width == 0 || height == 0 {
-            return Err(Error::input(format!(
-                "frame dimensions must be positive, got {width}x{height}"
-            )));
-        }
-        let count = width
-            .checked_mul(height)
-            .ok_or_else(|| Error::DimensionOverflow {
-                detail: format!("{width}x{height} pixels overflows usize"),
-            })?;
-        let needed = count
-            .checked_mul(channels)
-            .ok_or_else(|| Error::DimensionOverflow {
-                detail: format!("{count} pixels x {channels} channels overflows usize"),
-            })?;
-        if pixels.len() != needed {
-            return Err(Error::input(format!(
-                "a {width}x{height} frame of {channels} channels needs {needed} bytes, but {} were provided",
-                pixels.len()
-            )));
-        }
+        let count = interleaved_len(pixels, width, height, channels)?;
 
         self.width = width;
         self.height = height;
@@ -269,6 +244,43 @@ impl PlanarScratch {
     pub fn resident_bytes(&self) -> usize {
         self.red.capacity() + self.green.capacity() + self.blue.capacity()
     }
+}
+
+/// The pixel count of an interleaved RGB or RGBA frame, once its size is
+/// proven to match its dimensions.
+pub(crate) fn interleaved_len(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> Result<usize> {
+    if channels != 3 && channels != 4 {
+        return Err(Error::input(format!(
+            "interleaved pixels must have 3 or 4 channels, got {channels}"
+        )));
+    }
+    if width == 0 || height == 0 {
+        return Err(Error::input(format!(
+            "frame dimensions must be positive, got {width}x{height}"
+        )));
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::DimensionOverflow {
+            detail: format!("{width}x{height} pixels overflows usize"),
+        })?;
+    let needed = count
+        .checked_mul(channels)
+        .ok_or_else(|| Error::DimensionOverflow {
+            detail: format!("{count} pixels x {channels} channels overflows usize"),
+        })?;
+    if pixels.len() != needed {
+        return Err(Error::input(format!(
+            "a {width}x{height} frame of {channels} channels needs {needed} bytes, but {} were provided",
+            pixels.len()
+        )));
+    }
+    Ok(count)
 }
 
 /// Split interleaved pixels into the three planes, reporting whether every

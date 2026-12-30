@@ -28,6 +28,8 @@ pub enum Error {
     WrongDevice,
     #[error("Vulkan color detection requires packed uint8 RGB or RGBA")]
     ColorFormat,
+    #[error("OGSOX v2 runs on the CPU only; pass decoded pixels instead of a Vulkan frame")]
+    CpuOnlyModel,
     #[error(transparent)]
     ColorModel(#[from] mangacolor::Error),
     #[error("the Vulkan color resources are unavailable after a previous failure")]

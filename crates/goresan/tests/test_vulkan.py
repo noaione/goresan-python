@@ -233,3 +233,9 @@ def test_color_vulkan_formats(device: gpu.Device, color_models: dict[str, color.
     tiny_color = device.upload(np.array([[[0, 1, 2]]], dtype=np.uint8))
     with pytest.raises(ValueError, match="needs more than 17 pixels"):
         ogsov.detect(tiny_color)
+
+
+def test_ogsox_v2_needs_decoded_pixels(device: gpu.Device, ogsox_v2: color.Model) -> None:
+    resident = device.upload(np.zeros((8, 8, 3), dtype=np.uint8))
+    with pytest.raises(ValueError, match="CPU only"):
+        ogsox_v2.detect(resident)

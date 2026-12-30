@@ -11,6 +11,15 @@ from goresan import color
 
 
 @pytest.fixture(scope="session")
+def ogsox_v2(tmp_path_factory: pytest.TempPathFactory) -> color.Model:
+    # Zero weights score every page 0, which is color unless a gray check steps in.
+    header = struct.pack("<4sI4sII", b"MCLR", 1, b"OGX2", 2, 256)
+    path = tmp_path_factory.mktemp("ogsox-v2") / "renamed.mclrpack"
+    path.write_bytes(header + lzma.compress(bytes(104_989 * 4), check=lzma.CHECK_CRC32))
+    return color.load_model(path)
+
+
+@pytest.fixture(scope="session")
 def color_models(tmp_path_factory: pytest.TempPathFactory) -> dict[str, color.Model]:
     directory = os.environ.get("GORESAN_TEST_MODELS")
     if directory is None:

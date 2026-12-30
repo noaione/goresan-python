@@ -159,15 +159,20 @@ where
 
 fn bench_synthetic(c: &mut Criterion) {
     let directory = std::env::var_os("MANGACOLOR_BENCH_MODELS")
-        .expect("set MANGACOLOR_BENCH_MODELS to the directory containing both packed models");
+        .expect("set MANGACOLOR_BENCH_MODELS to the directory containing the packed models");
     let directory = Path::new(&directory);
-    for family in ["ogsov", "ogsox"] {
-        let path = directory.join(format!("{family}-v1.mclrpack"));
+    for (name, file) in [
+        ("ogsov", "ogsov-v1.mclrpack"),
+        ("ogsox", "ogsox-v1.mclrpack"),
+        ("ogsox-v2", "ogsox-v2.mclrpack"),
+    ] {
+        let path = directory.join(file);
         let model = mangacolor::Model::from_file(path).unwrap_or_else(|error| panic!("{error}"));
-        bench_model(c, family, |rgb, width, height| {
+        bench_model(c, name, |rgb, width, height| {
             match model.detect(rgb, width, height, 3).expect("classify") {
                 mangacolor::Prediction::Ogsov(prediction) => f64::from(prediction.score),
                 mangacolor::Prediction::Ogsox(prediction) => f64::from(prediction.score),
+                mangacolor::Prediction::OgsoxV2(prediction) => f64::from(prediction.score),
             }
         });
     }

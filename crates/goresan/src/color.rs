@@ -45,6 +45,42 @@ struct OgsoxPrediction {
     fast_gray: bool,
 }
 
+#[pyclass(module = "goresan.color", frozen)]
+struct OgsoxV2Prediction(mangacolor::ogsox_v2::OgsoxV2Prediction);
+
+#[pymethods]
+impl OgsoxV2Prediction {
+    #[getter]
+    fn score(&self) -> f32 {
+        self.0.score
+    }
+
+    #[getter]
+    fn is_color(&self) -> bool {
+        self.0.is_color
+    }
+
+    #[getter]
+    fn confidence(&self) -> f64 {
+        self.0.confidence
+    }
+
+    #[getter]
+    fn fast_gray(&self) -> bool {
+        self.0.fast_gray
+    }
+
+    #[getter]
+    fn tinted_gray(&self) -> bool {
+        self.0.tinted_gray
+    }
+
+    #[getter]
+    fn fold_scores<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.0.fold_scores)
+    }
+}
+
 /// A loaded color classifier.
 #[pyclass(module = "goresan.color", frozen)]
 struct Model(mangacolor::Model);
@@ -91,6 +127,9 @@ fn prediction_to_py(
         mangacolor::Prediction::Ogsox(prediction) => {
             Bound::new(py, OgsoxPrediction::from(prediction)).map(Bound::into_any)
         }
+        mangacolor::Prediction::OgsoxV2(prediction) => {
+            Bound::new(py, OgsoxV2Prediction(prediction)).map(Bound::into_any)
+        }
     }
 }
 
@@ -128,6 +167,7 @@ impl From<mangacolor::ogsox::OgsoxPrediction> for OgsoxPrediction {
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OgsovPrediction>()?;
     module.add_class::<OgsoxPrediction>()?;
+    module.add_class::<OgsoxV2Prediction>()?;
     module.add_class::<Model>()?;
     module.add_function(wrap_pyfunction!(load_model, module)?)
 }

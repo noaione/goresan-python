@@ -8,9 +8,9 @@ use lzma_rust2::XzReader;
 use crate::lookup::MASK_ELEMENTS;
 use crate::weights::{
     self, OGSOV_CLASSIFIER_BYTES, OGSOV_CLASSIFIERS, OGSOV_MAGIC, OGSOV_VERSION, OGSOX_HEAD_FLOATS,
-    OGSOX_HEADS, OGSOX_MAGIC, OGSOX_VERSION,
+    OGSOX_HEADS, OGSOX_MAGIC, OGSOX_V2_FLOATS, OGSOX_V2_MAGIC, OGSOX_V2_VERSION, OGSOX_VERSION,
 };
-use crate::{Error, OgsovModel, OgsoxModel, Result};
+use crate::{Error, OgsovModel, OgsoxModel, OgsoxV2Model, Result};
 
 const CONTAINER_MAGIC: &[u8; 4] = b"MCLR";
 const CONTAINER_VERSION: u32 = 1;
@@ -29,6 +29,7 @@ const XZ_MEMORY_LIMIT_KIB: u32 = 16 * 1024;
 pub enum Model {
     Ogsov(OgsovModel),
     Ogsox(OgsoxModel),
+    OgsoxV2(Box<OgsoxV2Model>),
 }
 
 impl Model {
@@ -73,14 +74,34 @@ impl Model {
         }
         match model.get(..4) {
             Some(magic) if magic == OGSOV_MAGIC => {
-                let data = unpack("OGSOV", model, OGSOV_VERSION, OGSOV_PARAMETER_BYTES)?;
+                let data = unpack(
+                    "OGSOV",
+                    model,
+                    OGSOV_VERSION,
+                    OGSOV_PARAMETER_BYTES,
+                    MAX_LOOKUP_BYTES,
+                )?;
                 weights::load_ogsov("OGSOV", &data).map(Self::Ogsov)
             }
             Some(magic) if magic == OGSOX_MAGIC => {
-                let data = unpack("OGSOX", model, OGSOX_VERSION, OGSOX_PARAMETER_BYTES)?;
+                let data = unpack(
+                    "OGSOX",
+                    model,
+                    OGSOX_VERSION,
+                    OGSOX_PARAMETER_BYTES,
+                    MAX_LOOKUP_BYTES,
+                )?;
                 weights::load_ogsox("OGSOX", &data).map(Self::Ogsox)
             }
-            _ => Err(Error::asset("Color model", "expected OGSV or OGSX magic")),
+            Some(magic) if magic == OGSOX_V2_MAGIC => {
+                let data = unpack("OGSOX v2", model, OGSOX_V2_VERSION, OGSOX_V2_FLOATS * 4, 0)?;
+                weights::load_ogsox_v2("OGSOX v2", &data)
+                    .map(|model| Self::OgsoxV2(Box::new(model)))
+            }
+            _ => Err(Error::asset(
+                "Color model",
+                "expected OGSV, OGSX or OGX2 magic",
+            )),
         }
     }
 
@@ -88,7 +109,7 @@ impl Model {
     pub fn family(&self) -> &'static str {
         match self {
             Self::Ogsov(_) => "OGSOV",
-            Self::Ogsox(_) => "OGSOX",
+            Self::Ogsox(_) | Self::OgsoxV2(_) => "OGSOX",
         }
     }
 
@@ -96,6 +117,7 @@ impl Model {
     pub fn revision(&self) -> u32 {
         match self {
             Self::Ogsov(_) | Self::Ogsox(_) => 1,
+            Self::OgsoxV2(_) => 2,
         }
     }
 }
@@ -105,9 +127,10 @@ fn unpack<'a>(
     bytes: &'a [u8],
     raw_version: u32,
     parameter_bytes: usize,
+    max_lookup_bytes: usize,
 ) -> Result<Cow<'a, [u8]>> {
     let error = |detail: &str| Error::asset(family, detail);
-    let max_body_bytes = parameter_bytes + MAX_LOOKUP_BYTES;
+    let max_body_bytes = parameter_bytes + max_lookup_bytes;
     if bytes.len() > MODEL_HEADER_BYTES + max_body_bytes {
         return Err(error("model file is too large"));
     }

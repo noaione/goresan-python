@@ -265,6 +265,7 @@ fn to_py_err(error: goresan_vulkan::Error) -> PyErr {
         goresan_vulkan::Error::ColorModel(error) => crate::color::to_py_err(error),
         goresan_vulkan::Error::InvalidPlane
         | goresan_vulkan::Error::ColorFormat
+        | goresan_vulkan::Error::CpuOnlyModel
         | goresan_vulkan::Error::WrongDevice
         | goresan_vulkan::Error::SampleFormat
         | goresan_vulkan::Error::DeblurSampleRange

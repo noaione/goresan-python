@@ -91,7 +91,7 @@ for match in matches:
 
 ## Color detection
 
-Load an OGSOV or OGSOX `.mclrpack` file explicitly with `color.load_model()`
+Load an OGSOV, OGSOX or OGSOX v2 `.mclrpack` file explicitly with `color.load_model()`
 and pass decoded `uint8` RGB `(H, W, 3)` or RGBA `(H, W, 4)` buffers (alpha is
 ignored):
 
@@ -106,6 +106,13 @@ print(prediction.is_color, prediction.score, prediction.confidence)
 - `OgsovPrediction` also exposes per-classifier `probabilities` alongside
   `score`, `is_color`, `confidence`, and `fast_gray`.
 - `OgsoxPrediction` exposes `score`, `is_color`, `confidence`, and `fast_gray`.
+- `ogsox-v2.mclrpack` returns an `OgsoxV2Prediction`, which adds `fold_scores`
+  and `tinted_gray`. Its `score` is in `[-1, 1]` and color starts near `-0.8`,
+  so read `is_color` instead of the sign. Two pixel checks surround the model:
+  - `fast_gray` also covers pages whose channels differ by JPEG noise only.
+  - `tinted_gray` marks gray art on evenly tinted paper that the model saw as
+    color. `is_color` is then false, and `score` and `confidence` still
+    describe the overruled verdict.
 - Model packs are kept separate from wheels. See the
   [model packing pattern](https://github.com/noaione/goresan-python/blob/master/crates/mangacolor/MODELS.md)
   for source files, repacking, and the binary layout.
@@ -258,7 +265,8 @@ output = device.download(reduced)
   (`peaks.resolve_book` runs on the host).
 - **Color detection**: Upload an 8-bit RGB or RGBA buffer (RGBA preserves alpha,
   which the classifiers ignore) and pass the `GpuFrame` to `model.detect()`.
-  Vulkan collects tile statistics and the CPU classifiers score them.
+  Vulkan collects tile statistics and the CPU classifiers score them. OGSOX v2
+  runs on the CPU only and raises `ValueError` for a `GpuFrame`.
 
 ## License
 
