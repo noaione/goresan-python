@@ -16,9 +16,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
-import onnx
+import onnx  # pyrefly: ignore[missing-import]
 from google.protobuf.message import DecodeError
-from onnx import numpy_helper
+from onnx import numpy_helper  # pyrefly: ignore[missing-import]
 
 LOOKUP_SHAPE = (256, 256, 256)
 CONTAINER_MAGIC = b"MCLR"

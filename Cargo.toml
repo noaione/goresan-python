@@ -39,7 +39,7 @@ lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", 
 
 # Benching/golden slop
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.158", features = ["float_roundtrip"] }
 
 [profile.release]
 opt-level = 3
