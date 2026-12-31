@@ -226,6 +226,7 @@ impl BlockRow<'_> {
 pub(super) type Tile<'a> = [BlockRow<'a>; TILE_BLOCKS];
 
 /// Statistics over a tile's blocks, from exact integer sums.
+#[derive(Clone, Copy)]
 pub(super) struct Moments {
     mean_rgb: [f32; 3],
     var_rgb: [f32; 3],

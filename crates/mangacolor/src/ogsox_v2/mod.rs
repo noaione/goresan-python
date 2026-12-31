@@ -484,24 +484,28 @@ fn try_hi_res_budget(
         turbo_solids.clear();
 
         let mut turbo_vectors = Vec::with_capacity(selected.len());
+        let mut turbo_moments = Vec::with_capacity(selected.len());
         for &idx in &selected {
             let (iy, ix) = (idx / nx, idx % nx);
             let (tx, ty) = (xs[ix], ys[iy]);
-            let vector = match tile_solid[idx] {
+            let (vector, moments) = match tile_solid[idx] {
                 Some(color) => *turbo_solids.entry(color).or_insert_with(|| {
                     let mut out = [0.0f32; VECTOR];
                     let view = solid_tile(model, tile, color);
-                    let _ = tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
-                    out
+                    let (_, moments) =
+                        tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    (out, moments)
                 }),
                 None => {
                     let mut out = [0.0f32; VECTOR];
                     let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, true, tile);
-                    let _ = tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
-                    out
+                    let (_, moments) =
+                        tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    (out, moments)
                 }
             };
             turbo_vectors.push(vector);
+            turbo_moments.push(moments);
         }
 
         let wide_color_coverage = colorful_tiles * 4 >= n_patches;
@@ -529,9 +533,10 @@ fn try_hi_res_budget(
                         *cached
                     } else {
                         let view = solid_tile(model, tile, color);
-                        let vector = tile_vector_with(
+                        let vector = tile_vector_with_moments(
                             model,
                             &view,
+                            Some(&turbo_moments[pos]),
                             &mut None,
                             Mode::Fast,
                             Some(&turbo_vectors[pos]),
@@ -543,9 +548,10 @@ fn try_hi_res_budget(
                 }
                 None => {
                     let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, false, tile);
-                    tile_vector_with(
+                    tile_vector_with_moments(
                         model,
                         &view,
+                        Some(&turbo_moments[pos]),
                         &mut None,
                         Mode::Fast,
                         Some(&turbo_vectors[pos]),
@@ -674,9 +680,11 @@ pub fn detect(
         folds = budget_folds;
     } else {
         let mut reuse_turbo = None;
+        let mut turbo_moments: Option<Vec<Moments>> = None;
         if model.cascade_enabled {
-            let (turbo_vectors, max_chroma) =
+            let (turbo_vectors, max_chroma, moments) =
                 tile_turbo_vectors_config(model, &page, STRIDE_FAST, Mode::Fast);
+            turbo_moments = Some(moments);
             let turbo_head = model.head.eval_turbo_partial(&turbo_vectors);
             if turbo_head_is_fast_color(turbo_head) && !check_tinted(&mut tinted_cache) {
                 return Ok(OgsoxV2Prediction::from_folds([FAST_COLOR_SCORE; FOLDS]));
@@ -686,12 +694,14 @@ pub fn detect(
             }
             reuse_turbo = Some(turbo_vectors);
         }
-        let features = tile_vectors_config_reuse(
+        let features = tile_vectors_config_reuse_full(
             model,
             &page,
             STRIDE_FAST,
             Mode::Fast,
             reuse_turbo.as_deref(),
+            None,
+            turbo_moments.as_deref(),
         );
         folds = model.head.eval(&features);
         fast_features = Some(features);
@@ -736,6 +746,7 @@ pub fn detect(
                 Mode::Fast,
                 None,
                 Some(&reuse),
+                None,
             );
             let fast_folds = model.head.eval(&features);
             if quantized && fp32_band.contains(&average_folds(&fast_folds)) {
@@ -846,7 +857,7 @@ struct Session {
     shared: Vec<Option<SharedRows>>,
     scratch: Scratch,
     solids: HashMap<[u8; 3], [f32; VECTOR]>,
-    turbo_solids: HashMap<[u8; 3], [f32; VECTOR]>,
+    turbo_solids: HashMap<[u8; 3], ([f32; VECTOR], Moments)>,
 }
 
 impl Session {
@@ -883,7 +894,7 @@ fn tile_vectors_config_reuse(
     mode: Mode,
     reuse_turbo: Option<&[[f32; VECTOR]]>,
 ) -> Vec<[f32; VECTOR]> {
-    tile_vectors_config_reuse_full(model, page, stride, mode, reuse_turbo, None)
+    tile_vectors_config_reuse_full(model, page, stride, mode, reuse_turbo, None, None)
 }
 
 fn tile_vectors_config_reuse_full(
@@ -893,11 +904,21 @@ fn tile_vectors_config_reuse_full(
     mode: Mode,
     reuse_turbo: Option<&[[f32; VECTOR]]>,
     reuse_full: Option<&HashMap<(usize, usize), [f32; VECTOR]>>,
+    reuse_moments: Option<&[Moments]>,
 ) -> Vec<[f32; VECTOR]> {
     SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(Session::new);
-        tile_vectors_with(model, page, stride, mode, reuse_turbo, reuse_full, session)
+        tile_vectors_with(
+            model,
+            page,
+            stride,
+            mode,
+            reuse_turbo,
+            reuse_full,
+            reuse_moments,
+            session,
+        )
     })
 }
 
@@ -978,6 +999,7 @@ fn visit_tiles<R>(
     results
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tile_vectors_with(
     model: &OgsoxV2Model,
     page: &Page,
@@ -985,6 +1007,7 @@ fn tile_vectors_with(
     mode: Mode,
     reuse_turbo: Option<&[[f32; VECTOR]]>,
     reuse_full: Option<&HashMap<(usize, usize), [f32; VECTOR]>>,
+    reuse_moments: Option<&[Moments]>,
     session: &mut Session,
 ) -> Vec<[f32; VECTOR]> {
     let Session {
@@ -1015,15 +1038,18 @@ fn tile_vectors_with(
                 return *cached;
             }
             let reuse = reuse_turbo.map(|vectors| &vectors[index]);
+            let moments = reuse_moments.map(|moments| &moments[index]);
             index += 1;
             match solid {
                 Some(color) => {
                     *slot = None;
                     *solids.entry(color).or_insert_with(|| {
-                        tile_vector_with(model, view, &mut None, mode, reuse, scratch)
+                        tile_vector_with_moments(
+                            model, view, moments, &mut None, mode, reuse, scratch,
+                        )
                     })
                 }
-                None => tile_vector_with(model, view, slot, mode, reuse, scratch),
+                None => tile_vector_with_moments(model, view, moments, slot, mode, reuse, scratch),
             }
         },
     )
@@ -1052,12 +1078,12 @@ fn tile_turbo_vector(
     mode: Mode,
     scratch: &mut Scratch,
     out: &mut [f32; VECTOR],
-) -> u16 {
+) -> (u16, Moments) {
     let moments = Moments::new(tile);
     model
         .turbo
         .eval(tile, &moments, mode, scratch, &mut out[33..98]);
-    tile_chroma(tile)
+    (tile_chroma(tile), moments)
 }
 
 fn tile_turbo_vectors_config(
@@ -1065,7 +1091,7 @@ fn tile_turbo_vectors_config(
     page: &Page,
     stride: usize,
     mode: Mode,
-) -> (Vec<[f32; VECTOR]>, u16) {
+) -> (Vec<[f32; VECTOR]>, u16, Vec<Moments>) {
     SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(Session::new);
@@ -1080,6 +1106,7 @@ fn tile_turbo_vectors_config(
         } = session;
         turbo_solids.clear();
         let mut max_chroma = 0u16;
+        let mut all_moments = Vec::new();
         let vectors = visit_tiles(
             model,
             page,
@@ -1091,27 +1118,30 @@ fn tile_turbo_vectors_config(
             mode,
             true,
             |_pos, view, solid, slot| {
-                let (vector, chroma) = match solid {
+                let (vector, chroma, moments) = match solid {
                     Some(color) => {
                         *slot = None;
-                        let vector = *turbo_solids.entry(color).or_insert_with(|| {
+                        let (vector, moments) = *turbo_solids.entry(color).or_insert_with(|| {
                             let mut out = [0.0f32; VECTOR];
-                            let _ = tile_turbo_vector(model, view, mode, scratch, &mut out);
-                            out
+                            let (_, moments) =
+                                tile_turbo_vector(model, view, mode, scratch, &mut out);
+                            (out, moments)
                         });
-                        (vector, chroma_of_color(color))
+                        (vector, chroma_of_color(color), moments)
                     }
                     None => {
                         let mut out = [0.0f32; VECTOR];
-                        let chroma = tile_turbo_vector(model, view, mode, scratch, &mut out);
-                        (out, chroma)
+                        let (chroma, moments) =
+                            tile_turbo_vector(model, view, mode, scratch, &mut out);
+                        (out, chroma, moments)
                     }
                 };
                 max_chroma = max_chroma.max(chroma);
+                all_moments.push(moments);
                 vector
             },
         );
-        (vectors, max_chroma)
+        (vectors, max_chroma, all_moments)
     })
 }
 
@@ -1158,8 +1188,20 @@ fn tile_vector_with(
     reuse_turbo: Option<&[f32; VECTOR]>,
     scratch: &mut Scratch,
 ) -> [f32; VECTOR] {
+    tile_vector_with_moments(model, tile, None, shared, mode, reuse_turbo, scratch)
+}
+
+fn tile_vector_with_moments(
+    model: &OgsoxV2Model,
+    tile: &Tile<'_>,
+    moments: Option<&Moments>,
+    shared: &mut Option<SharedRows>,
+    mode: Mode,
+    reuse_turbo: Option<&[f32; VECTOR]>,
+    scratch: &mut Scratch,
+) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
-    let moments = Moments::new(tile);
+    let moments = moments.copied().unwrap_or_else(|| Moments::new(tile));
     // `struct_v2` last: its buffers push the tile out of the L2 cache.
     model
         .avx8
