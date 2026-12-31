@@ -91,7 +91,8 @@ pub struct OgsoxV2Prediction {
     /// True when the model saw colour but the page is gray art under a uniform
     /// tint.  `score` and `confidence` still describe the overruled verdict.
     pub tinted_gray: bool,
-    /// The score of each calibrated fold.
+    /// The score of each calibrated fold.  Clear early-exit pages report the
+    /// same ±0.9999 score in every fold.
     pub fold_scores: [f32; FOLDS],
 }
 

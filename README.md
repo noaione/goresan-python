@@ -113,6 +113,8 @@ print(prediction.is_color, prediction.score, prediction.confidence)
   - `tinted_gray` marks gray art on evenly tinted paper that the model saw as
     color. `is_color` is then false, and `score` and `confidence` still
     describe the overruled verdict.
+  - Clear pages may exit from a cheap early check and report a `score` near
+    ±1 with confidence 100; borderline pages re-run the full exact model.
 - Model packs are kept separate from wheels. See the
   [model packing pattern](https://github.com/noaione/goresan-python/blob/master/crates/mangacolor/MODELS.md)
   for source files, repacking, and the binary layout.
