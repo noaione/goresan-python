@@ -112,25 +112,40 @@ at one tile per batch.  That is its fastest setting here; 32 tiles per batch tak
 12.1 s.  It times the networks alone, without the tinted gray check, which is why
 `school_gray_webp` is gray here although both agree on its score.
 
-The same pages at `ed0a3a6` on an Apple M4: one thread, NEON with fused
+The same pages at `8125091` on an Apple M4: one thread, NEON with fused
 multiply-add, release profile.
 
 | page | tiles | before | median | min | IQR | µs/tile | ORT 1T | speed-up | max diff |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| school_gray_webp | 315 | 148.3 ms | 96.4 ms | 96.0 ms | 0.7 ms | 306.1 | 1150.3 ms | 11.9x | 2.09e-6 |
-| school_color_webp | 315 | 191.9 ms | 135.5 ms | 134.4 ms | 1.2 ms | 430.1 | 907.5 ms | 6.7x | 5.96e-8 |
-| monalisa_unaligned_jpg | 108 | 62.1 ms | 43.4 ms | 43.1 ms | 0.2 ms | 401.7 | 301.5 ms | 7.0x | 5.07e-6 |
-| dorohedoro_borderline_jpg | 108 | 66.8 ms | 47.2 ms | 46.8 ms | 0.4 ms | 436.9 | 308.6 ms | 6.5x | 4.60e-6 |
-| tensura_color_jpg | 88 | 18.7 ms | 14.2 ms | 14.0 ms | 0.3 ms | 160.9 | 252.8 ms | 17.9x | 5.96e-8 |
-| **total** | 934 | 487.9 ms | **336.6 ms** | 334.3 ms | | 360.4 | 2920.7 ms | 8.7x | 5.07e-6 |
+| school_gray_webp | 315 | 150.7 ms | 55.4 ms | 54.6 ms | 4.2 ms | 175.9 | 1150.3 ms | 20.8x | 2.09e-6 |
+| school_color_webp | 315 | 192.9 ms | 134.2 ms | 132.3 ms | 5.7 ms | 426.2 | 907.5 ms | 6.8x | 5.96e-8 |
+| monalisa_unaligned_jpg | 108 | 63.3 ms | 44.4 ms | 42.6 ms | 3.0 ms | 411.1 | 301.5 ms | 6.8x | 5.07e-6 |
+| dorohedoro_borderline_jpg | 108 | 69.1 ms | 47.9 ms | 46.4 ms | 1.8 ms | 443.8 | 308.6 ms | 6.4x | 4.60e-6 |
+| tensura_color_jpg | 88 | 18.7 ms | 13.8 ms | 13.7 ms | 0.2 ms | 157.0 | 252.8 ms | 18.3x | 5.96e-8 |
+| **total** | 934 | 494.6 ms | **295.8 ms** | 289.5 ms | | 316.7 | 2920.7 ms | 9.9x | 5.07e-6 |
 
-Here `before` is `f2bc6e7`, and both ran in alternating rounds, 24 samples per
+Here `before` is `f2bc6e7`, and both ran in alternating rounds, 16 samples per
 page.  `ORT 1T` is ONNX Runtime 1.32.0 through ChromaClassifier's own Python
 code at one tile per batch, the median of three runs, so it includes cutting the
 tiles and the page head.
 
-A block that repeats the colour to its left is not computed again, so flat pages
-gain the most.  Pages of pure noise have no such blocks.
+post-processor has its own engine for the same weights.  At `2b7fca8`, on the
+same machine, against `ogsox_v2::score` because it has no gray checks:
+
+| page | post-processor | this port | speed-up |
+| --- | ---: | ---: | ---: |
+| school_gray_webp | 117.2 ms | 51.2 ms | 2.29x |
+| school_color_webp | 194.5 ms | 136.9 ms | 1.42x |
+| monalisa_unaligned_jpg | 69.8 ms | 45.0 ms | 1.55x |
+| dorohedoro_borderline_jpg | 67.6 ms | 46.1 ms | 1.47x |
+| tensura_color_jpg | 25.3 ms | 14.2 ms | 1.79x |
+| **total** | 474.5 ms | **293.4 ms** | 1.62x |
+
+Fold scores differ by at most 7.3e-6.  Its engine was built alone, with this
+workspace's release profile.
+
+A block that equals the one to its left is not computed again, so flat and smooth
+pages gain the most.  Pages of pure noise have no such blocks.
 
 ## Tests
 
