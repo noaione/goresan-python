@@ -31,8 +31,12 @@ pub use gray::{is_low_chroma, is_tinted_gray};
 
 /// Tile edge in pixels.  Smaller pages are padded to it with their edge.
 pub const TILE: usize = 256;
-/// Distance between tiles.  The last one is moved back to fit the page.
+/// Distance between exact overlapping tiles.  The last one is moved back to
+/// fit the page.
 pub const STRIDE: usize = 208;
+/// Non-overlapping primary stride.  Pages near a decision boundary re-run
+/// with overlapping [`STRIDE`] tiles.
+const STRIDE_FAST: usize = 256;
 /// A page scoring at least this is a colour page.
 pub const THRESHOLD: f32 = -0.804_276;
 /// Channel differences up to this are taken for JPEG noise.
@@ -123,6 +127,23 @@ impl OgsoxV2Prediction {
     }
 }
 
+/// Fold scores near the decision threshold or the tint rescue cutoff are
+/// recomputed with overlapping tiles and exact float32 kernels.
+const SEAM_RECHECK_MIN: f32 = -0.95;
+const SEAM_RECHECK_MAX: f32 = -0.75;
+const TINT_RECHECK_MIN: f32 = 0.65;
+const TINT_RECHECK_MAX: f32 = 0.85;
+
+fn score_page(model: &OgsoxV2Model, page: &Page, stride: usize, mode: Mode) -> [f32; FOLDS] {
+    let features = tile_vectors_config(model, page, stride, mode);
+    model.head.eval(&features)
+}
+
+fn in_recheck_band(score: f32) -> bool {
+    (SEAM_RECHECK_MIN..=SEAM_RECHECK_MAX).contains(&score)
+        || (TINT_RECHECK_MIN..=TINT_RECHECK_MAX).contains(&score)
+}
+
 /// Classify interleaved RGB or RGBA pixels, ignoring alpha.
 pub fn detect(
     model: &OgsoxV2Model,
@@ -135,8 +156,17 @@ pub fn detect(
     if is_low_chroma(pixels, channels, NOISE_FLOOR, NOISE_STRAYS) {
         return Ok(OgsoxV2Prediction::fast_gray());
     }
-    let mut prediction =
-        OgsoxV2Prediction::from_folds(score(model, pixels, width, height, channels)?);
+    let page = Page::padded(pixels, width, height, channels)?;
+    let mut folds = score_page(model, &page, STRIDE_FAST, Mode::Fast);
+    let score = folds.iter().sum::<f32>() / FOLDS as f32;
+    if in_recheck_band(score) {
+        let needs_overlap = page.width > TILE + STRIDE || page.height > TILE + STRIDE;
+        let quantized = cfg!(target_arch = "aarch64");
+        if needs_overlap || quantized {
+            folds = score_page(model, &page, STRIDE, Mode::Fp32);
+        }
+    }
+    let mut prediction = OgsoxV2Prediction::from_folds(folds);
     if prediction.is_color
         && prediction.score < TINT_RESCUE_MAX_SCORE
         && is_tinted_gray(pixels, width, height, channels)
@@ -155,8 +185,9 @@ pub fn score(
     height: usize,
     channels: usize,
 ) -> Result<[f32; FOLDS]> {
-    let features = tile_features(model, pixels, width, height, channels)?;
-    Ok(model.head.eval(&features))
+    interleaved_len(pixels, width, height, channels)?;
+    let page = Page::padded(pixels, width, height, channels)?;
+    Ok(score_page(model, &page, STRIDE, Mode::Fp32))
 }
 
 /// What the head reads: one row per tile, in row-major tile order, holding the
@@ -172,7 +203,7 @@ pub fn tile_features(
 ) -> Result<Vec<[f32; VECTOR]>> {
     interleaved_len(pixels, width, height, channels)?;
     let page = Page::padded(pixels, width, height, channels)?;
-    Ok(tile_vectors(model, &page))
+    Ok(tile_vectors_config(model, &page, STRIDE, Mode::Fp32))
 }
 
 /// Interleaved pixels at least one tile in size.
@@ -218,9 +249,9 @@ impl<'a> Page<'a> {
     }
 }
 
-fn tile_starts(length: usize) -> Vec<usize> {
+fn tile_starts(length: usize, stride: usize) -> Vec<usize> {
     let last = length - TILE;
-    let mut starts: Vec<_> = (0..last).step_by(STRIDE).collect();
+    let mut starts: Vec<_> = (0..last).step_by(stride).collect();
     starts.push(last);
     starts
 }
@@ -252,25 +283,30 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-fn tile_vectors(model: &OgsoxV2Model, page: &Page) -> Vec<[f32; VECTOR]> {
-    tile_vectors_mode(model, page, Mode::Fp32)
-}
-
-fn tile_vectors_mode(model: &OgsoxV2Model, page: &Page, mode: Mode) -> Vec<[f32; VECTOR]> {
+fn tile_vectors_config(
+    model: &OgsoxV2Model,
+    page: &Page,
+    stride: usize,
+    mode: Mode,
+) -> Vec<[f32; VECTOR]> {
     SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(Session::new);
-        tile_vectors_with(model, page, mode, session)
+        tile_vectors_with(model, page, stride, mode, session)
     })
 }
 
 fn tile_vectors_with(
     model: &OgsoxV2Model,
     page: &Page,
+    stride: usize,
     mode: Mode,
     session: &mut Session,
 ) -> Vec<[f32; VECTOR]> {
-    let (rows, columns) = (tile_starts(page.height), tile_starts(page.width));
+    let (rows, columns) = (
+        tile_starts(page.height, stride),
+        tile_starts(page.width, stride),
+    );
     let Session {
         tile,
         above,
@@ -292,7 +328,7 @@ fn tile_vectors_with(
         let top = shared_blocks(&rows, row);
         let bottom = shared_blocks(&rows, row + 1);
         std::mem::swap(above, below);
-        if row > 0 && y - rows[row - 1] != STRIDE {
+        if top != STRIDE / BLOCK {
             shared.fill(None);
         }
         below.resize(columns.len() * bottom * TILE_BLOCKS);
@@ -470,10 +506,12 @@ mod tests {
 
     #[test]
     fn tiles_cover_the_page_once_each() {
-        assert_eq!(tile_starts(256), [0]);
-        assert_eq!(tile_starts(257), [0, 1]);
-        assert_eq!(tile_starts(464), [0, 208]);
-        assert_eq!(tile_starts(700), [0, 208, 416, 444]);
+        assert_eq!(tile_starts(256, STRIDE), [0]);
+        assert_eq!(tile_starts(257, STRIDE), [0, 1]);
+        assert_eq!(tile_starts(464, STRIDE), [0, 208]);
+        assert_eq!(tile_starts(700, STRIDE), [0, 208, 416, 444]);
+        assert_eq!(tile_starts(464, STRIDE_FAST), [0, 208]);
+        assert_eq!(tile_starts(700, STRIDE_FAST), [0, 256, 444]);
     }
 
     #[test]
@@ -489,18 +527,24 @@ mod tests {
             let mut scratch = Scratch::new();
             let mut tile = Blocks::default();
             tile.resize(TILE_CELLS);
-            let mut expected = Vec::new();
-            for y in tile_starts(height) {
-                for x in tile_starts(width) {
-                    for dy in 0..TILE_BLOCKS {
-                        let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
-                        stem_row(&model, &page, (x, y + dy * BLOCK), &mut tile, slots);
+            for stride in [STRIDE, STRIDE_FAST] {
+                let mut expected = Vec::new();
+                for y in tile_starts(height, stride) {
+                    for x in tile_starts(width, stride) {
+                        for dy in 0..TILE_BLOCKS {
+                            let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
+                            stem_row(&model, &page, (x, y + dy * BLOCK), &mut tile, slots);
+                        }
+                        let tile = std::array::from_fn(|y| tile.row(y * TILE_BLOCKS));
+                        expected.push(tile_vector(&model, &tile, &mut None, &mut scratch));
                     }
-                    let tile = std::array::from_fn(|y| tile.row(y * TILE_BLOCKS));
-                    expected.push(tile_vector(&model, &tile, &mut None, &mut scratch));
                 }
+                assert_eq!(
+                    tile_vectors_config(&model, &page, stride, Mode::Fp32),
+                    expected,
+                    "{width}x{height} stride {stride}"
+                );
             }
-            assert_eq!(tile_vectors(&model, &page), expected, "{width}x{height}");
         }
     }
 
