@@ -150,19 +150,21 @@ interleaved rounds.  This is `ogsox_v2::detect` against post-processor's
 
 | page | `e68e162` | AVX2 | AVX-512 VNNI | post-processor |
 | --- | ---: | ---: | ---: | ---: |
-| school_gray_webp | 132.9 ms | 69.7 ms | 67.6 ms | 79.3 ms |
-| school_color_webp | 69.7 ms | 28.9 ms | 26.2 ms | 29.9 ms |
-| monalisa_unaligned_jpg | 63.0 ms | 40.2 ms | 37.5 ms | 36.1 ms |
-| dorohedoro_borderline_jpg | 66.2 ms | 41.6 ms | 38.8 ms | 39.1 ms |
-| tensura_color_jpg | 12.6 ms | 6.8 ms | 6.4 ms | 8.5 ms |
-| **total** | 344.3 ms | **187.3 ms** | **176.4 ms** | 192.9 ms |
+| school_gray_webp | 131.3 ms | 67.1 ms | 65.3 ms | 76.8 ms |
+| school_color_webp | 70.5 ms | 30.5 ms | 28.7 ms | 30.1 ms |
+| monalisa_unaligned_jpg | 63.1 ms | 39.0 ms | 36.5 ms | 35.8 ms |
+| dorohedoro_borderline_jpg | 66.0 ms | 41.5 ms | 37.9 ms | 37.7 ms |
+| tensura_color_jpg | 12.4 ms | 6.7 ms | 6.4 ms | 8.6 ms |
+| **total** | 343.4 ms | **184.6 ms** | **174.9 ms** | 189.0 ms |
 
 This CPU has no AVX-VNNI, so post-processor runs its residual blocks in
 float32.  The AVX2 column is this port with VNNI detection turned off; both
 columns give the same scores bit for bit.  Running all three backbones on 256 px
-tiles takes 266.6 ms in float32, 255.4 ms quantized with AVX2 and 236.6 ms with
+tiles takes 260.1 ms in float32, 250.1 ms quantized with AVX2 and 232.7 ms with
 VNNI.  Over these and 160 more pages, quantizing moves the mean fold score by at
-most 0.018, and no `detect` verdict differs from `e68e162`.
+most 0.010, and no `detect` verdict differs from `e68e162`.  The last residual
+block of `turbo` stays in float32 on x86-64: quantizing it too saves 2% of the
+time but moves scores by up to 0.018.
 
 A block that equals the one to its left is not computed again, so flat and smooth
 pages gain the most.  Pages of pure noise have no such blocks.
