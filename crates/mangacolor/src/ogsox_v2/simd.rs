@@ -835,6 +835,17 @@ pub(super) fn blocks_match_tint(
     channels: usize,
     tint: &[[i32; 16]; 2],
 ) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if channels == 3 || channels == 4 {
+        // Bins too rare to be limited by `TINT_MAX` can hold any cast.
+        let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
+        if narrow.iter().flatten().all(Option::is_some) {
+            let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
+            let pixels = &pixels[..width * height * channels];
+            // SAFETY: the slice covers the frame and NEON is part of aarch64.
+            return unsafe { neon::blocks_match_tint(pixels, width, channels, &narrow) };
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
         // Bins too rare to be limited by `TINT_MAX` can hold any cast.
@@ -927,6 +938,7 @@ mod neon {
     use std::arch::aarch64::*;
 
     use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
+    use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
     use super::{Columns, is_low_chroma_scalar};
 
     /// Multiply-accumulate matching scalar order by default, or fused when
@@ -1204,6 +1216,78 @@ mod neon {
                 let a_abs_mean = a_sum.map(|sum| vmulq_n_f32(sum, 1.0 / 16.0));
                 out.set(col, &finish(a_max, a_abs_mean, a_mean, s_max));
             }
+        }
+    }
+
+    /// Whether every pixel and every whole 16x16 block of a frame of whole rows
+    /// stays close to `tint`.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `channels` is 3 or 4.
+    pub(super) unsafe fn blocks_match_tint(
+        pixels: &[u8],
+        width: usize,
+        channels: usize,
+        tint: &[[i8; 16]; 2],
+    ) -> bool {
+        // SAFETY: every load is of sixteen pixels of a chunk that long.
+        unsafe {
+            let tint = tint.each_ref().map(|tint| vld1q_s8(tint.as_ptr()));
+            // `mangafilters::luma`, shifted down to its bin.
+            let bin = |r: uint16x8_t, g: uint16x8_t, b: uint16x8_t| {
+                let low = vmull_n_u16(vget_low_u16(g), 46_871);
+                let low = vmlal_n_u16(low, vget_low_u16(r), 13_933);
+                let low = vmlal_n_u16(low, vget_low_u16(b), 4_732);
+                let high = vmull_high_n_u16(g, 46_871);
+                let high = vmlal_high_n_u16(high, r, 13_933);
+                let high = vmlal_high_n_u16(high, b, 4_732);
+                let luma = vrshrn_high_n_u32::<16>(vrshrn_n_u32::<16>(low), high);
+                vshrn_n_u16::<4>(luma)
+            };
+            let mut sums = vec![[vdupq_n_s32(0); 2]; width / 16];
+            for rows in pixels.chunks_exact(width * channels * 16) {
+                sums.fill([vdupq_n_s32(0); 2]);
+                let mut furthest = vdupq_n_s16(0);
+                for row in rows.chunks_exact(width * channels) {
+                    for (sums, block) in sums.iter_mut().zip(row.chunks_exact(16 * channels)) {
+                        let [r, g, b] = if channels == 3 {
+                            let uint8x16x3_t(r, g, b) = vld3q_u8(block.as_ptr());
+                            [r, g, b]
+                        } else {
+                            let uint8x16x4_t(r, g, b, _) = vld4q_u8(block.as_ptr());
+                            [r, g, b]
+                        };
+                        let low = [r, g, b].map(|v| vmovl_u8(vget_low_u8(v)));
+                        let high = [r, g, b].map(|v| vmovl_high_u8(v));
+                        let bins = vcombine_u8(
+                            bin(low[0], low[1], low[2]),
+                            bin(high[0], high[1], high[2]),
+                        );
+                        for ((sum, tint), side) in sums.iter_mut().zip(tint).zip([0, 2]) {
+                            let expected = vqtbl1q_s8(tint, bins);
+                            let cast = |v: [uint16x8_t; 3]| {
+                                vreinterpretq_s16_u16(vsubq_u16(v[side], v[1]))
+                            };
+                            let offsets = [
+                                vsubw_s8(cast(low), vget_low_s8(expected)),
+                                vsubw_high_s8(cast(high), expected),
+                            ];
+                            for offset in offsets {
+                                furthest = vmaxq_s16(furthest, vabsq_s16(offset));
+                                *sum = vpadalq_s16(*sum, offset);
+                            }
+                        }
+                    }
+                }
+                let far = |sum: &int32x4_t| vaddvq_s32(*sum).abs() > TINT_BLOCK_LIMIT;
+                if i32::from(vmaxvq_s16(furthest)) > TINT_PIXEL_MAX
+                    || sums.as_flattened().iter().any(far)
+                {
+                    return false;
+                }
+            }
+            true
         }
     }
 
