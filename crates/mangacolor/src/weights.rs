@@ -461,15 +461,29 @@ pub fn load_ogsox(asset: &'static str, bytes: &[u8]) -> Result<OgsoxModel> {
 /// Decode the `OGX2` asset.
 pub fn load_ogsox_v2(asset: &'static str, bytes: &[u8]) -> Result<OgsoxV2Model> {
     let (mut reader, _) = header(bytes, asset, OGSOX_V2_MAGIC, OGSOX_V2_VERSION)?;
-    let model = OgsoxV2Model::read(&mut reader)?;
+    let mut model = OgsoxV2Model::read(&mut reader)?;
     if reader.remaining() != 0 {
         return Err(Error::asset(
             asset,
             format!("{} trailing bytes after the parameters", reader.remaining()),
         ));
     }
+    model.set_cascade_enabled(parameter_hash(&bytes[12..]) == RELEASED_OGSOX_V2_HASH);
     Ok(model)
 }
+
+/// FNV-1a over the canonical little-endian parameter bytes.
+fn parameter_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The released OGSOX v2 pack; only its weights have calibrated cascade gates.
+const RELEASED_OGSOX_V2_HASH: u64 = 0xd75f_3faf_7d20_2b4c;
 
 /// Point both models at one decoded table once their bytes are proven equal.
 ///

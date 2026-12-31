@@ -20,11 +20,12 @@ use crate::weights;
 
 mod backbones;
 mod gray;
+mod scan;
 mod simd;
 
 use backbones::{
-    Avx8, Blocks, Head, Mode, Moments, Scratch, SharedRows, StructV2, TILE_BLOCKS, TILE_CELLS,
-    Tile, Turbo,
+    Avx8, Blocks, Head, Mode, Moments, Scratch, SharedRows, StemBlock, StructV2, TILE_BLOCKS,
+    TILE_CELLS, Tile, Turbo,
 };
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
@@ -55,6 +56,8 @@ pub struct OgsoxV2Model {
     turbo: Turbo,
     struct_v2: StructV2,
     head: Head,
+    /// The released weights pass the calibrated turbo-only early-exit gates.
+    cascade_enabled: bool,
 }
 
 impl OgsoxV2Model {
@@ -64,7 +67,12 @@ impl OgsoxV2Model {
             turbo: Turbo::read(reader)?,
             struct_v2: StructV2::read(reader)?,
             head: Head::read(reader)?,
+            cascade_enabled: false,
         })
+    }
+
+    pub(crate) fn set_cascade_enabled(&mut self, enabled: bool) {
+        self.cascade_enabled = enabled;
     }
 }
 
@@ -134,14 +142,400 @@ const SEAM_RECHECK_MAX: f32 = -0.75;
 const TINT_RECHECK_MIN: f32 = 0.65;
 const TINT_RECHECK_MAX: f32 = 0.85;
 
-fn score_page(model: &OgsoxV2Model, page: &Page, stride: usize, mode: Mode) -> [f32; FOLDS] {
-    let features = tile_vectors_config(model, page, stride, mode);
+fn score_page(
+    model: &OgsoxV2Model,
+    page: &Page,
+    stride: usize,
+    mode: Mode,
+    reuse_turbo: Option<&[[f32; VECTOR]]>,
+) -> [f32; FOLDS] {
+    let features = tile_vectors_config_reuse(model, page, stride, mode, reuse_turbo);
     model.head.eval(&features)
 }
 
 fn in_recheck_band(score: f32) -> bool {
     (SEAM_RECHECK_MIN..=SEAM_RECHECK_MAX).contains(&score)
         || (TINT_RECHECK_MIN..=TINT_RECHECK_MAX).contains(&score)
+}
+
+/// Native-resolution tile budget for pages with many non-solid tiles.
+const HI_RES_NON_SOLID_BUDGET: usize = 80;
+const HI_RES_TOP_CHROMA_K: usize = 20;
+const HI_RES_RANK_CHROMA_MIN: u8 = 8;
+const HI_RES_COLOR_CHROMA_MIN: u8 = 16;
+const HI_RES_SAFE_GRAY_MAX: f32 = -0.95;
+const HI_RES_SAFE_COLOR_MIN: f32 = 0.25;
+const HI_RES_TINT_CHECK_MIN: f32 = 0.45;
+
+/// Calibrated turbo-only early-exit thresholds for the released weights.
+const FAST_COLOR_MIN_LOGIT: f32 = 0.60;
+const FAST_GRAY_AVG_LOGIT: f32 = -1.10;
+const FAST_GRAY_MAX_LOGIT: f32 = -0.85;
+const FAST_GRAY_MAX_CHROMA: u16 = 36;
+const FAST_COLOR_SCORE: f32 = 0.9999;
+const FAST_GRAY_SCORE: f32 = -0.9999;
+
+fn turbo_head_is_fast_color(head: backbones::TurboHeadScore) -> bool {
+    head.avg_logit.is_finite()
+        && head.min_logit.is_finite()
+        && head.min_logit >= FAST_COLOR_MIN_LOGIT
+}
+
+fn turbo_head_is_fast_gray(head: backbones::TurboHeadScore) -> bool {
+    head.avg_logit.is_finite()
+        && head.max_logit.is_finite()
+        && head.avg_logit <= FAST_GRAY_AVG_LOGIT
+        && head.max_logit <= FAST_GRAY_MAX_LOGIT
+}
+
+struct RankedTile {
+    chroma: u8,
+    idx: usize,
+}
+
+struct BudgetSelection {
+    selected: Vec<usize>,
+    in_subset: Vec<bool>,
+    unselected_max_chroma: u8,
+}
+
+fn select_budget_tiles(
+    n_patches: usize,
+    non_solid_indices: &[usize],
+    solid_indices: &[usize],
+    tile_chroma: &[u8],
+    mut ranked_chroma: Vec<RankedTile>,
+    mut colorful_solid: Vec<RankedTile>,
+) -> BudgetSelection {
+    let n_non_solid = non_solid_indices.len();
+    let n_solid = solid_indices.len();
+    ranked_chroma.sort_unstable_by(|a, b| b.chroma.cmp(&a.chroma).then_with(|| a.idx.cmp(&b.idx)));
+    let n_solid_pick = if n_solid > 0 {
+        let target = ((HI_RES_NON_SOLID_BUDGET as u64) * (n_solid as u64)
+            + (n_non_solid as u64) / 2)
+            / (n_non_solid as u64);
+        let target = if !colorful_solid.is_empty() {
+            target.max(1)
+        } else {
+            target
+        };
+        target.min(n_solid as u64) as usize
+    } else {
+        0
+    };
+
+    let mut in_subset = vec![false; n_patches];
+    let mut selected = Vec::with_capacity(HI_RES_NON_SOLID_BUDGET + n_solid_pick);
+    for item in ranked_chroma.iter().take(HI_RES_TOP_CHROMA_K) {
+        in_subset[item.idx] = true;
+        selected.push(item.idx);
+    }
+    let rem_non_solid = HI_RES_NON_SOLID_BUDGET.saturating_sub(selected.len());
+    if rem_non_solid > 0 && n_non_solid > 0 {
+        for k in 0..rem_non_solid {
+            let start = ((k as u64 * n_non_solid as u64) / rem_non_solid as u64) as usize;
+            let mut pos = start;
+            while in_subset[non_solid_indices[pos]] {
+                pos = (pos + 1) % n_non_solid;
+                if pos == start {
+                    break;
+                }
+            }
+            let idx = non_solid_indices[pos];
+            if !in_subset[idx] {
+                in_subset[idx] = true;
+                selected.push(idx);
+            }
+        }
+    }
+    if n_solid_pick > 0 {
+        let mut solid_added = 0usize;
+        if !colorful_solid.is_empty() {
+            colorful_solid
+                .sort_unstable_by(|a, b| b.chroma.cmp(&a.chroma).then_with(|| a.idx.cmp(&b.idx)));
+            for item in colorful_solid
+                .iter()
+                .take(n_solid_pick.min(HI_RES_TOP_CHROMA_K))
+            {
+                in_subset[item.idx] = true;
+                selected.push(item.idx);
+                solid_added += 1;
+            }
+        }
+        let rem_solid = n_solid_pick.saturating_sub(solid_added);
+        if rem_solid > 0 && n_solid > 0 {
+            for k in 0..rem_solid {
+                let start = ((k as u64 * n_solid as u64) / rem_solid as u64) as usize;
+                let mut pos = start;
+                while in_subset[solid_indices[pos]] {
+                    pos = (pos + 1) % n_solid;
+                    if pos == start {
+                        break;
+                    }
+                }
+                let idx = solid_indices[pos];
+                if !in_subset[idx] {
+                    in_subset[idx] = true;
+                    selected.push(idx);
+                }
+            }
+        }
+    }
+    selected.sort_unstable();
+    let unselected_max_chroma = (0..n_patches)
+        .filter(|&i| !in_subset[i])
+        .map(|i| tile_chroma[i])
+        .max()
+        .unwrap_or(0);
+    BudgetSelection {
+        selected,
+        in_subset,
+        unselected_max_chroma,
+    }
+}
+
+fn fill_direct_tile<'a>(
+    model: &OgsoxV2Model,
+    page: &Page,
+    x: usize,
+    y: usize,
+    tile: &'a mut Blocks,
+) -> Tile<'a> {
+    tile.resize(TILE_CELLS);
+    for dy in 0..TILE_BLOCKS {
+        let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
+        stem_row(model, page, (x, y + dy * BLOCK), tile, slots);
+    }
+    std::array::from_fn(|dy| tile.row(dy * TILE_BLOCKS))
+}
+
+fn solid_tile<'a>(model: &OgsoxV2Model, blocks: &'a mut Blocks, color: [u8; 3]) -> Tile<'a> {
+    blocks.resize(TILE_BLOCKS);
+    let block = StemBlock::solid(&model.avx8.stem, &model.struct_v2.stem, color);
+    let mut row = blocks.row_mut(0..TILE_BLOCKS);
+    for i in 0..TILE_BLOCKS {
+        row.set(i, &block);
+    }
+    let row = blocks.row(0);
+    [row; TILE_BLOCKS]
+}
+
+/// Budget the high-resolution page to `HI_RES_NON_SOLID_BUDGET` non-solid tiles
+/// plus a proportional share of solid tiles.  Returns `None` when the page is
+/// not large enough or a borderline result needs the normal full pass.
+fn try_hi_res_budget(
+    model: &OgsoxV2Model,
+    page: &Page,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> Option<[f32; FOLDS]> {
+    if !model.cascade_enabled {
+        return None;
+    }
+    let ys = tile_starts(page.height, STRIDE_FAST);
+    let xs = tile_starts(page.width, STRIDE_FAST);
+    let nx = xs.len();
+    let n_patches = ys.len() * nx;
+    if n_patches <= HI_RES_NON_SOLID_BUDGET {
+        return None;
+    }
+
+    let mut tile_solid = vec![None; n_patches];
+    let mut non_solid_indices = Vec::new();
+    let mut solid_indices = Vec::new();
+    for (iy, &ty) in ys.iter().enumerate() {
+        for (ix, &tx) in xs.iter().enumerate() {
+            let idx = iy * nx + ix;
+            match scan::is_tile_solid_rgb(&page.pixels, page.width, page.channels, tx, ty) {
+                Some(color) => {
+                    tile_solid[idx] = Some(color);
+                    solid_indices.push(idx);
+                }
+                None => non_solid_indices.push(idx),
+            }
+        }
+    }
+    if non_solid_indices.len() <= HI_RES_NON_SOLID_BUDGET {
+        return None;
+    }
+
+    let mut tile_chroma = vec![0u8; n_patches];
+    let mut page_max_chroma = 0u16;
+    let mut colorful_tiles = 0usize;
+    let mut ranked_chroma = Vec::new();
+    let mut colorful_solid = Vec::new();
+    for &idx in &solid_indices {
+        let color = tile_solid[idx].expect("solid index has a colour");
+        let c = chroma_of_color(color) as u8;
+        tile_chroma[idx] = c;
+        page_max_chroma = page_max_chroma.max(u16::from(c));
+        if c > HI_RES_COLOR_CHROMA_MIN {
+            colorful_tiles += 1;
+        }
+        if c > HI_RES_RANK_CHROMA_MIN {
+            colorful_solid.push(RankedTile { chroma: c, idx });
+        }
+    }
+    for &idx in &non_solid_indices {
+        let (iy, ix) = (idx / nx, idx % nx);
+        let c = scan::tile_max_chroma_rgb(&page.pixels, page.width, page.channels, xs[ix], ys[iy]);
+        tile_chroma[idx] = c;
+        page_max_chroma = page_max_chroma.max(u16::from(c));
+        if c > HI_RES_COLOR_CHROMA_MIN {
+            colorful_tiles += 1;
+        }
+        if c > HI_RES_RANK_CHROMA_MIN {
+            ranked_chroma.push(RankedTile { chroma: c, idx });
+        }
+    }
+
+    let BudgetSelection {
+        selected,
+        in_subset,
+        unselected_max_chroma,
+    } = select_budget_tiles(
+        n_patches,
+        &non_solid_indices,
+        &solid_indices,
+        &tile_chroma,
+        ranked_chroma,
+        colorful_solid,
+    );
+    let unselected_chroma_safe = unselected_max_chroma <= HI_RES_RANK_CHROMA_MIN;
+
+    SESSION.with(|session| {
+        let mut borrowed = session.borrow_mut();
+        let session = borrowed.get_or_insert_with(Session::new);
+        let Session {
+            tile,
+            above: _,
+            below: _,
+            shared: _,
+            scratch,
+            solids,
+            turbo_solids,
+        } = session;
+        solids.clear();
+        turbo_solids.clear();
+
+        let mut turbo_vectors = Vec::with_capacity(selected.len());
+        for &idx in &selected {
+            let (iy, ix) = (idx / nx, idx % nx);
+            let (tx, ty) = (xs[ix], ys[iy]);
+            let vector = match tile_solid[idx] {
+                Some(color) => *turbo_solids.entry(color).or_insert_with(|| {
+                    let mut out = [0.0f32; VECTOR];
+                    let view = solid_tile(model, tile, color);
+                    tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    out
+                }),
+                None => {
+                    let mut out = [0.0f32; VECTOR];
+                    let view = fill_direct_tile(model, page, tx, ty, tile);
+                    tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    out
+                }
+            };
+            turbo_vectors.push(vector);
+        }
+
+        let wide_color_coverage = colorful_tiles * 4 >= n_patches;
+        let turbo_head = model.head.eval_turbo_partial(&turbo_vectors);
+        if turbo_head_is_fast_color(turbo_head)
+            && wide_color_coverage
+            && !is_tinted_gray(pixels, width, height, channels)
+        {
+            return Some([FAST_COLOR_SCORE; FOLDS]);
+        }
+        if turbo_head_is_fast_gray(turbo_head)
+            && page_max_chroma <= FAST_GRAY_MAX_CHROMA
+            && unselected_chroma_safe
+        {
+            return Some([FAST_GRAY_SCORE; FOLDS]);
+        }
+
+        let mut vectors = vec![[0.0f32; VECTOR]; selected.len()];
+        for (pos, &idx) in selected.iter().enumerate() {
+            let (iy, ix) = (idx / nx, idx % nx);
+            let (tx, ty) = (xs[ix], ys[iy]);
+            let vector = match tile_solid[idx] {
+                Some(color) => {
+                    if let Some(cached) = solids.get(&color) {
+                        *cached
+                    } else {
+                        let view = solid_tile(model, tile, color);
+                        let vector = tile_vector_with(
+                            model,
+                            &view,
+                            &mut None,
+                            Mode::Fast,
+                            Some(&turbo_vectors[pos]),
+                            scratch,
+                        );
+                        solids.insert(color, vector);
+                        vector
+                    }
+                }
+                None => {
+                    let view = fill_direct_tile(model, page, tx, ty, tile);
+                    tile_vector_with(
+                        model,
+                        &view,
+                        &mut None,
+                        Mode::Fast,
+                        Some(&turbo_vectors[pos]),
+                        scratch,
+                    )
+                }
+            };
+            vectors[pos] = vector;
+        }
+        let folds = model.head.eval(&vectors);
+        let bscore = folds.iter().sum::<f32>() / FOLDS as f32;
+        let sparse_color_hit = bscore >= HI_RES_SAFE_GRAY_MAX && !wide_color_coverage;
+        let unsafe_gray_exit = bscore < HI_RES_SAFE_GRAY_MAX && !unselected_chroma_safe;
+        let near_raw_or_qa =
+            !bscore.is_finite() || (HI_RES_SAFE_GRAY_MAX..=HI_RES_SAFE_COLOR_MIN).contains(&bscore);
+        let near_tint_cutoff =
+            bscore >= HI_RES_TINT_CHECK_MIN && is_tinted_gray(pixels, width, height, channels);
+        if !sparse_color_hit && !unsafe_gray_exit && !near_raw_or_qa && !near_tint_cutoff {
+            return Some(folds);
+        }
+
+        // Zero-waste escalation: keep the selected tiles' vectors and evaluate
+        // only the tiles the budget skipped.
+        let mut full = vec![[0.0f32; VECTOR]; n_patches];
+        for (pos, &idx) in selected.iter().enumerate() {
+            full[idx] = vectors[pos];
+        }
+        for (idx, slot) in full.iter_mut().enumerate() {
+            if in_subset[idx] {
+                continue;
+            }
+            let (iy, ix) = (idx / nx, idx % nx);
+            let (tx, ty) = (xs[ix], ys[iy]);
+            *slot = match tile_solid[idx] {
+                Some(color) => {
+                    if let Some(cached) = solids.get(&color) {
+                        *cached
+                    } else {
+                        let view = solid_tile(model, tile, color);
+                        let vector =
+                            tile_vector_with(model, &view, &mut None, Mode::Fast, None, scratch);
+                        solids.insert(color, vector);
+                        vector
+                    }
+                }
+                None => {
+                    let view = fill_direct_tile(model, page, tx, ty, tile);
+                    tile_vector_with(model, &view, &mut None, Mode::Fast, None, scratch)
+                }
+            };
+        }
+        Some(model.head.eval(&full))
+    })
 }
 
 /// Classify interleaved RGB or RGBA pixels, ignoring alpha.
@@ -157,13 +551,39 @@ pub fn detect(
         return Ok(OgsoxV2Prediction::fast_gray());
     }
     let page = Page::padded(pixels, width, height, channels)?;
-    let mut folds = score_page(model, &page, STRIDE_FAST, Mode::Fast);
+    let mut folds =
+        if let Some(folds) = try_hi_res_budget(model, &page, pixels, width, height, channels) {
+            folds
+        } else {
+            let mut reuse_turbo = None;
+            if model.cascade_enabled {
+                let (turbo_vectors, max_chroma) =
+                    tile_turbo_vectors_config(model, &page, STRIDE_FAST, Mode::Fast);
+                let turbo_head = model.head.eval_turbo_partial(&turbo_vectors);
+                if turbo_head_is_fast_color(turbo_head)
+                    && !is_tinted_gray(pixels, width, height, channels)
+                {
+                    return Ok(OgsoxV2Prediction::from_folds([FAST_COLOR_SCORE; FOLDS]));
+                }
+                if turbo_head_is_fast_gray(turbo_head) && max_chroma <= FAST_GRAY_MAX_CHROMA {
+                    return Ok(OgsoxV2Prediction::from_folds([FAST_GRAY_SCORE; FOLDS]));
+                }
+                reuse_turbo = Some(turbo_vectors);
+            }
+            score_page(
+                model,
+                &page,
+                STRIDE_FAST,
+                Mode::Fast,
+                reuse_turbo.as_deref(),
+            )
+        };
     let score = folds.iter().sum::<f32>() / FOLDS as f32;
     if in_recheck_band(score) {
         let needs_overlap = page.width > TILE + STRIDE || page.height > TILE + STRIDE;
         let quantized = cfg!(target_arch = "aarch64");
         if needs_overlap || quantized {
-            folds = score_page(model, &page, STRIDE, Mode::Fp32);
+            folds = score_page(model, &page, STRIDE, Mode::Fp32, None);
         }
     }
     let mut prediction = OgsoxV2Prediction::from_folds(folds);
@@ -187,7 +607,7 @@ pub fn score(
 ) -> Result<[f32; FOLDS]> {
     interleaved_len(pixels, width, height, channels)?;
     let page = Page::padded(pixels, width, height, channels)?;
-    Ok(score_page(model, &page, STRIDE, Mode::Fp32))
+    Ok(score_page(model, &page, STRIDE, Mode::Fp32, None))
 }
 
 /// What the head reads: one row per tile, in row-major tile order, holding the
@@ -264,6 +684,7 @@ struct Session {
     shared: Vec<Option<SharedRows>>,
     scratch: Scratch,
     solids: HashMap<[u8; 3], [f32; VECTOR]>,
+    turbo_solids: HashMap<[u8; 3], [f32; VECTOR]>,
 }
 
 impl Session {
@@ -275,6 +696,7 @@ impl Session {
             shared: Vec::new(),
             scratch: Scratch::new(),
             solids: HashMap::new(),
+            turbo_solids: HashMap::new(),
         }
     }
 }
@@ -289,42 +711,46 @@ fn tile_vectors_config(
     stride: usize,
     mode: Mode,
 ) -> Vec<[f32; VECTOR]> {
-    SESSION.with(|session| {
-        let mut session = session.borrow_mut();
-        let session = session.get_or_insert_with(Session::new);
-        tile_vectors_with(model, page, stride, mode, session)
-    })
+    tile_vectors_config_reuse(model, page, stride, mode, None)
 }
 
-fn tile_vectors_with(
+fn tile_vectors_config_reuse(
     model: &OgsoxV2Model,
     page: &Page,
     stride: usize,
     mode: Mode,
-    session: &mut Session,
+    reuse_turbo: Option<&[[f32; VECTOR]]>,
 ) -> Vec<[f32; VECTOR]> {
+    SESSION.with(|session| {
+        let mut session = session.borrow_mut();
+        let session = session.get_or_insert_with(Session::new);
+        tile_vectors_with(model, page, stride, mode, reuse_turbo, session)
+    })
+}
+
+/// Lay out every tile's stem blocks once and hand each tile to `visit`.
+/// Neighbouring tiles share their overlapping blocks and are kept in a small
+/// rolling band, not for the whole page.
+#[allow(clippy::too_many_arguments)]
+fn visit_tiles<R>(
+    model: &OgsoxV2Model,
+    page: &Page,
+    stride: usize,
+    tile: &mut Blocks,
+    above: &mut Blocks,
+    below: &mut Blocks,
+    shared: &mut Vec<Option<SharedRows>>,
+    mut visit: impl FnMut(&Tile<'_>, Option<[u8; 3]>, &mut Option<SharedRows>) -> R,
+) -> Vec<R> {
     let (rows, columns) = (
         tile_starts(page.height, stride),
         tile_starts(page.width, stride),
     );
-    let Session {
-        tile,
-        above,
-        below,
-        shared,
-        scratch,
-        solids,
-    } = session;
     shared.clear();
     shared.resize(columns.len(), None);
-    solids.clear();
     tile.resize(TILE_CELLS);
-
-    let mut vectors = Vec::with_capacity(rows.len() * columns.len());
+    let mut results = Vec::with_capacity(rows.len() * columns.len());
     for (row, &y) in rows.iter().enumerate() {
-        // Tiles reuse the blocks they share with their neighbours.  Only one
-        // tile and the rows shared with the next one are kept, not a page-wide
-        // band, so the backbones read their input from the L2 cache.
         let top = shared_blocks(&rows, row);
         let bottom = shared_blocks(&rows, row + 1);
         std::mem::swap(above, below);
@@ -334,9 +760,6 @@ fn tile_vectors_with(
         below.resize(columns.len() * bottom * TILE_BLOCKS);
         for (column, &x) in columns.iter().enumerate() {
             let left = shared_blocks(&columns, column);
-            // Rows shared with the tile above are read where that tile left
-            // them, and rows shared with the one below are written where it
-            // will look for them.
             let kept = TILE_BLOCKS - bottom;
             let (upper, lower) = (band(column, top).start, band(column, bottom).start);
             for block_y in 0..TILE_BLOCKS {
@@ -355,14 +778,12 @@ fn tile_vectors_with(
                 };
                 let end = at + TILE_BLOCKS;
                 if left > 0 {
-                    // The tile to the left ends with the blocks this one starts
-                    // with.
                     out.copy_within(end - before - left..end - before, at);
                 }
                 let from = (x + left * BLOCK, y + block_y * BLOCK);
                 stem_row(model, page, from, out, at + left..end);
             }
-            let tile: Tile<'_> = std::array::from_fn(|block_y| {
+            let view: Tile<'_> = std::array::from_fn(|block_y| {
                 if block_y >= kept {
                     below.row(lower + (block_y - kept) * TILE_BLOCKS)
                 } else if block_y < top {
@@ -371,21 +792,138 @@ fn tile_vectors_with(
                     tile.row(block_y * TILE_BLOCKS)
                 }
             });
-            let shared = &mut shared[column];
-            let vector = match solid_color(&tile) {
-                Some(color) => {
-                    // An answer from the map leaves nothing to share.
-                    *shared = None;
-                    *solids
-                        .entry(color)
-                        .or_insert_with(|| tile_vector_mode(model, &tile, &mut None, mode, scratch))
-                }
-                None => tile_vector_mode(model, &tile, shared, mode, scratch),
-            };
-            vectors.push(vector);
+            let solid = solid_color(&view);
+            results.push(visit(&view, solid, &mut shared[column]));
         }
     }
-    vectors
+    results
+}
+
+fn tile_vectors_with(
+    model: &OgsoxV2Model,
+    page: &Page,
+    stride: usize,
+    mode: Mode,
+    reuse_turbo: Option<&[[f32; VECTOR]]>,
+    session: &mut Session,
+) -> Vec<[f32; VECTOR]> {
+    let Session {
+        tile,
+        above,
+        below,
+        shared,
+        scratch,
+        solids,
+        ..
+    } = session;
+    solids.clear();
+    let mut index = 0usize;
+    visit_tiles(
+        model,
+        page,
+        stride,
+        tile,
+        above,
+        below,
+        shared,
+        |view, solid, slot| {
+            let reuse = reuse_turbo.map(|vectors| &vectors[index]);
+            index += 1;
+            match solid {
+                Some(color) => {
+                    *slot = None;
+                    *solids.entry(color).or_insert_with(|| {
+                        tile_vector_with(model, view, &mut None, mode, reuse, scratch)
+                    })
+                }
+                None => tile_vector_with(model, view, slot, mode, reuse, scratch),
+            }
+        },
+    )
+}
+
+fn chroma_of_color([r, g, b]: [u8; 3]) -> u16 {
+    u16::from(r.max(g).max(b) - r.min(g).min(b))
+}
+
+fn tile_chroma(tile: &Tile<'_>) -> u16 {
+    let mut chroma = 0u16;
+    for row in tile {
+        for facts in row.facts {
+            for (max_d, min_d) in facts.small[1].iter().zip(facts.small[2]) {
+                let value = max_d.unsigned_abs().max(min_d.unsigned_abs());
+                chroma = chroma.max(value);
+            }
+        }
+    }
+    chroma
+}
+
+fn tile_turbo_vector(
+    model: &OgsoxV2Model,
+    tile: &Tile<'_>,
+    mode: Mode,
+    scratch: &mut Scratch,
+    out: &mut [f32; VECTOR],
+) -> u16 {
+    let moments = Moments::new(tile);
+    model
+        .turbo
+        .eval(tile, &moments, mode, scratch, &mut out[33..98]);
+    tile_chroma(tile)
+}
+
+fn tile_turbo_vectors_config(
+    model: &OgsoxV2Model,
+    page: &Page,
+    stride: usize,
+    mode: Mode,
+) -> (Vec<[f32; VECTOR]>, u16) {
+    SESSION.with(|session| {
+        let mut session = session.borrow_mut();
+        let session = session.get_or_insert_with(Session::new);
+        let Session {
+            tile,
+            above,
+            below,
+            shared,
+            scratch,
+            turbo_solids,
+            ..
+        } = session;
+        turbo_solids.clear();
+        let mut max_chroma = 0u16;
+        let vectors = visit_tiles(
+            model,
+            page,
+            stride,
+            tile,
+            above,
+            below,
+            shared,
+            |view, solid, slot| {
+                let (vector, chroma) = match solid {
+                    Some(color) => {
+                        *slot = None;
+                        let vector = *turbo_solids.entry(color).or_insert_with(|| {
+                            let mut out = [0.0f32; VECTOR];
+                            tile_turbo_vector(model, view, mode, scratch, &mut out);
+                            out
+                        });
+                        (vector, chroma_of_color(color))
+                    }
+                    None => {
+                        let mut out = [0.0f32; VECTOR];
+                        let chroma = tile_turbo_vector(model, view, mode, scratch, &mut out);
+                        (out, chroma)
+                    }
+                };
+                max_chroma = max_chroma.max(chroma);
+                vector
+            },
+        );
+        (vectors, max_chroma)
+    })
 }
 
 /// How many blocks the tile at `starts[index]` shares with the one before it.
@@ -420,14 +958,15 @@ fn tile_vector(
     shared: &mut Option<SharedRows>,
     scratch: &mut Scratch,
 ) -> [f32; VECTOR] {
-    tile_vector_mode(model, tile, shared, Mode::Fp32, scratch)
+    tile_vector_with(model, tile, shared, Mode::Fp32, None, scratch)
 }
 
-fn tile_vector_mode(
+fn tile_vector_with(
     model: &OgsoxV2Model,
     tile: &Tile<'_>,
     shared: &mut Option<SharedRows>,
     mode: Mode,
+    reuse_turbo: Option<&[f32; VECTOR]>,
     scratch: &mut Scratch,
 ) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
@@ -436,9 +975,13 @@ fn tile_vector_mode(
     model
         .avx8
         .eval(tile, &moments, mode, shared, scratch, &mut vector[98..]);
-    model
-        .turbo
-        .eval(tile, &moments, mode, scratch, &mut vector[33..98]);
+    if let Some(turbo) = reuse_turbo {
+        vector[33..98].copy_from_slice(&turbo[33..98]);
+    } else {
+        model
+            .turbo
+            .eval(tile, &moments, mode, scratch, &mut vector[33..98]);
+    }
     model
         .struct_v2
         .eval(tile, &moments, mode, scratch, &mut vector[..33]);

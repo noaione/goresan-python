@@ -1453,6 +1453,16 @@ pub(super) struct Head {
     offset: Box<[f32]>,
 }
 
+/// Head statistics using only the `turbo` part of each tile vector.  The
+/// other two backbones are replaced by their fold means, which makes this a
+/// cheap early-exit test rather than a full page score.
+#[derive(Clone, Copy)]
+pub(super) struct TurboHeadScore {
+    pub avg_logit: f32,
+    pub min_logit: f32,
+    pub max_logit: f32,
+}
+
 impl Head {
     pub(super) fn read(reader: &mut Reader) -> Result<Self> {
         let folds = (0..FOLDS)
@@ -1470,6 +1480,82 @@ impl Head {
             gain: reader.floats(FOLDS)?,
             offset: reader.floats(FOLDS)?,
         })
+    }
+
+    pub(super) fn eval_turbo_partial(&self, tiles: &[[f32; VECTOR]]) -> TurboHeadScore {
+        const START: usize = 33;
+        const LEN: usize = 65;
+        let inv_n = 1.0 / tiles.len() as f32;
+        let mut p_mean = [0.0f32; LEN];
+        let mut p_max = [f32::NEG_INFINITY; LEN];
+        let mut p_min = [f32::INFINITY; LEN];
+        for tile in tiles {
+            for d in 0..LEN {
+                let v = tile[START + d];
+                p_mean[d] += v;
+                p_max[d] = p_max[d].max(v);
+                p_min[d] = p_min[d].min(v);
+            }
+        }
+        for mean in &mut p_mean {
+            *mean *= inv_n;
+        }
+        let all_constant = tiles.len() == 1 || p_max == p_min;
+        let mut sum_logit = 0.0f32;
+        let mut max_logit = f32::NEG_INFINITY;
+        let mut min_logit = f32::INFINITY;
+        for (index, fold) in self.folds.iter().enumerate() {
+            let mut raw = fold.bias;
+            if all_constant {
+                for (ld, &mean) in p_mean.iter().enumerate() {
+                    let d = START + ld;
+                    let z = (mean - fold.mean[d]) * fold.scale[d];
+                    raw += z * fold.weight[2 * VECTOR + d];
+                }
+            } else {
+                let mut exp_sum = [0.0f32; LEN];
+                for tile in tiles {
+                    for (ld, sum) in exp_sum.iter_mut().enumerate() {
+                        let d = START + ld;
+                        let scale = fold.scale[d];
+                        let extreme = if scale >= 0.0 { p_max[ld] } else { p_min[ld] };
+                        *sum += (2.0 * scale * (tile[d] - extreme)).exp();
+                    }
+                }
+                for (ld, &mean) in p_mean.iter().enumerate() {
+                    let d = START + ld;
+                    let scale = fold.scale[d];
+                    let z = (mean - fold.mean[d]) * scale;
+                    if p_max[ld] == p_min[ld] {
+                        raw += z * fold.weight[2 * VECTOR + d];
+                    } else {
+                        let extreme = if scale >= 0.0 { p_max[ld] } else { p_min[ld] };
+                        let max_delta = (extreme - mean) * scale;
+                        let exp_mean = (exp_sum[ld] * inv_n).max(1e-12);
+                        let lse = max_delta + exp_mean.ln() / 2.0;
+                        raw += lse * fold.weight[d]
+                            + max_delta * fold.weight[VECTOR + d]
+                            + z * fold.weight[2 * VECTOR + d];
+                    }
+                }
+            }
+            let logit = (self.gain[index] * raw + self.offset[index]) / 3.0;
+            if !logit.is_finite() {
+                return TurboHeadScore {
+                    avg_logit: f32::NAN,
+                    min_logit: f32::NAN,
+                    max_logit: f32::NAN,
+                };
+            }
+            sum_logit += logit;
+            min_logit = min_logit.min(logit);
+            max_logit = max_logit.max(logit);
+        }
+        TurboHeadScore {
+            avg_logit: sum_logit / FOLDS as f32,
+            min_logit,
+            max_logit,
+        }
     }
 
     pub(super) fn eval(&self, tiles: &[[f32; VECTOR]]) -> [f32; FOLDS] {
