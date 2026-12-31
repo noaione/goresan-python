@@ -20,8 +20,11 @@ pub(super) use quant::{
 
 use crate::math::{dense_transposed, relu_in_place};
 
-use super::backbones::{BlockRowMut, Facts, Stem, StemBlock};
+use super::backbones::{BlockRowMut, Facts, Stem, StemBlock, VECTOR};
 use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
+
+/// Empty skip/scale slices for the non-residual call shape.
+const NO_RESIDUAL: [&[f32]; 2] = [&[], &[]];
 
 /// Reduce a row of 4x4 blocks of interleaved RGB/RGBA pixels, dispatching
 /// feature detection once per row instead of once per block.
@@ -373,7 +376,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -385,7 +388,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -397,7 +400,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -409,7 +412,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -436,7 +439,7 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            [&[]; 2],
+                            NO_RESIDUAL,
                             repeats,
                             out,
                         );
@@ -447,7 +450,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -461,7 +464,7 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            [&[]; 2],
+                            NO_RESIDUAL,
                             repeats,
                             out,
                         );
@@ -472,7 +475,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -486,7 +489,7 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            [&[]; 2],
+                            NO_RESIDUAL,
                             repeats,
                             out,
                         );
@@ -497,7 +500,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -511,7 +514,7 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            [&[]; 2],
+                            NO_RESIDUAL,
                             repeats,
                             out,
                         );
@@ -522,7 +525,7 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        [&[]; 2],
+                        NO_RESIDUAL,
                         repeats,
                         out,
                     );
@@ -733,50 +736,167 @@ pub(super) fn conv_relu_residual(
     conv_relu_residual_scalar(input, weight, bias, skip, scale, repeats, out);
 }
 
-/// Per-channel maximum and mean over `data` when an AVX2 kernel covers `max.len()`.
-#[cfg(target_arch = "x86_64")]
+/// Per-feature mean, maximum and minimum over head patch vectors.
+pub(super) fn head_patch_stats(
+    patches: &[[f32; VECTOR]],
+    out_mean: &mut [f32; VECTOR],
+    out_max: &mut [f32; VECTOR],
+    out_min: &mut [f32; VECTOR],
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64; patches is non-empty.
+        unsafe { neon::head_patch_stats(patches, out_mean, out_max, out_min) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let first = &patches[0];
+        out_mean.copy_from_slice(first);
+        out_max.copy_from_slice(first);
+        out_min.copy_from_slice(first);
+        for p in &patches[1..] {
+            for d in 0..VECTOR {
+                let v = p[d];
+                out_mean[d] += v;
+                out_max[d] = out_max[d].max(v);
+                out_min[d] = out_min[d].min(v);
+            }
+        }
+        let inv = 1.0 / patches.len() as f32;
+        for v in out_mean.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
+/// Per-feature LSE exponential accumulation over head patch vectors.
+pub(super) fn head_lse_exp_sum(
+    patches: &[[f32; VECTOR]],
+    alpha: &[f32; VECTOR],
+    x_ext: &[f32; VECTOR],
+    out: &mut [f32; VECTOR],
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64.
+        unsafe { neon::head_lse_exp_sum(patches, alpha, x_ext, out) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        out.fill(0.0);
+        for p in patches {
+            for d in 0..VECTOR {
+                let arg = (alpha[d] * (p[d] - x_ext[d])).min(0.0);
+                out[d] += arg.exp();
+            }
+        }
+    }
+}
+
+/// Per-channel maximum and mean over `data` when a SIMD kernel covers
+/// `max.len()`.
 pub(super) fn max_mean(data: &[f32], max: &mut [f32], mean: &mut [f32]) -> bool {
     let channels = max.len();
     if mean.len() != channels || !data.len().is_multiple_of(channels) || data.is_empty() {
         return false;
     }
-    if !is_x86_feature_detected!("avx2") {
-        return false;
+    #[cfg(target_arch = "x86_64")]
+    if matches!(channels, 16 | 24 | 32 | 48) && is_x86_feature_detected!("avx2") {
+        // SAFETY: slice lengths were verified above and AVX2 was detected.
+        return unsafe {
+            match channels {
+                16 => avx2::max_mean::<2>(data, max, mean),
+                24 => avx2::max_mean::<3>(data, max, mean),
+                32 => avx2::max_mean::<4>(data, max, mean),
+                48 => avx2::max_mean::<6>(data, max, mean),
+                _ => unreachable!(),
+            }
+        };
     }
-    // SAFETY: slice lengths were verified above and AVX2 was detected.
-    unsafe {
-        match channels {
-            16 => avx2::max_mean::<2>(data, max, mean),
-            24 => avx2::max_mean::<3>(data, max, mean),
-            32 => avx2::max_mean::<4>(data, max, mean),
-            48 => avx2::max_mean::<6>(data, max, mean),
-            _ => return false,
-        }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(channels, 16 | 24 | 32 | 48) {
+        // SAFETY: NEON is part of aarch64 and slice lengths were checked above.
+        return unsafe {
+            match channels {
+                16 => neon::max_mean::<4>(data, max, mean),
+                24 => neon::max_mean::<6>(data, max, mean),
+                32 => neon::max_mean::<8>(data, max, mean),
+                48 => neon::max_mean::<12>(data, max, mean),
+                _ => unreachable!(),
+            }
+        };
     }
-    true
+    false
 }
 
-/// Per-channel population standard deviation over `data` when an AVX2 kernel covers `mean.len()`.
-#[cfg(target_arch = "x86_64")]
+/// Per-channel population standard deviation over `data` when a SIMD kernel
+/// covers `mean.len()`.
 pub(super) fn deviation(data: &[f32], mean: &[f32], out: &mut [f32]) -> bool {
     let channels = mean.len();
     if out.len() != channels || !data.len().is_multiple_of(channels) || data.is_empty() {
         return false;
     }
-    if !is_x86_feature_detected!("avx2") {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(channels, 16 | 24 | 32 | 48) && is_x86_feature_detected!("avx2") {
+        // SAFETY: slice lengths were verified above and AVX2 was detected.
+        return unsafe {
+            match channels {
+                16 => avx2::deviation::<2>(data, mean, out),
+                24 => avx2::deviation::<3>(data, mean, out),
+                32 => avx2::deviation::<4>(data, mean, out),
+                48 => avx2::deviation::<6>(data, mean, out),
+                _ => unreachable!(),
+            }
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(channels, 16 | 24 | 32 | 48) {
+        // SAFETY: NEON is part of aarch64 and slice lengths were checked above.
+        return unsafe {
+            match channels {
+                16 => neon::deviation::<4>(data, mean, out),
+                24 => neon::deviation::<6>(data, mean, out),
+                32 => neon::deviation::<8>(data, mean, out),
+                48 => neon::deviation::<12>(data, mean, out),
+                _ => unreachable!(),
+            }
+        };
+    }
+    false
+}
+
+/// Per-channel mean of the `k` largest values.
+pub(super) fn top_mean(data: &[f32], channels: usize, k: usize, out: &mut [f32]) -> bool {
+    if !matches!(channels, 16 | 24 | 32 | 48) || !matches!(k, 4 | 8) {
         return false;
     }
-    // SAFETY: slice lengths were verified above and AVX2 was detected.
-    unsafe {
-        match channels {
-            16 => avx2::deviation::<2>(data, mean, out),
-            24 => avx2::deviation::<3>(data, mean, out),
-            32 => avx2::deviation::<4>(data, mean, out),
-            48 => avx2::deviation::<6>(data, mean, out),
-            _ => return false,
-        }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64 and lengths were checked above.
+        return unsafe {
+            match k {
+                4 => neon::top_mean::<4>(data, channels, out),
+                8 => neon::top_mean::<8>(data, channels, out),
+                _ => unreachable!(),
+            }
+        };
     }
-    true
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Add every `size` pixels of `row` to one pixel of `out`.
+pub(super) fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64; the kernel validates the shapes.
+        unsafe { neon::pool_row(row, size, channels, out) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (row, size, channels, out);
+        false
+    }
 }
 
 /// One row of a 3x3 depthwise convolution from three caller-supplied rows
@@ -888,6 +1008,57 @@ pub(super) fn depthwise_reflect_3rows(
     }
 
     depthwise_reflect_3rows_scalar(rows, side, weight, bias, repeats, out);
+}
+
+/// One row of a depthwise 3x3 convolution without its bias, already folded
+/// into the following pointwise bias.
+pub(super) fn depthwise_reflect_3rows_no_bias(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let channels = weight.len() / 9;
+    let row_len = side * channels;
+    assert!(side >= 2);
+    assert_eq!(weight.len(), 9 * channels);
+    assert!(rows.iter().all(|row| row.len() == row_len));
+    assert_eq!(out.len(), row_len);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths and `side >= 2` were checked above, and NEON
+        // is part of the aarch64 baseline.
+        unsafe {
+            match channels {
+                16 => {
+                    return neon::depthwise_reflect_3rows_no_bias::<4>(
+                        rows, side, weight, repeats, out,
+                    );
+                }
+                24 => {
+                    return neon::depthwise_reflect_3rows_no_bias::<6>(
+                        rows, side, weight, repeats, out,
+                    );
+                }
+                32 => {
+                    return neon::depthwise_reflect_3rows_no_bias::<8>(
+                        rows, side, weight, repeats, out,
+                    );
+                }
+                48 => {
+                    return neon::depthwise_reflect_3rows_no_bias::<12>(
+                        rows, side, weight, repeats, out,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let zeros = [0.0f32; 48];
+    assert!(channels <= zeros.len());
+    depthwise_reflect_3rows(rows, side, weight, &zeros[..channels], repeats, out);
 }
 
 /// Update per-channel `max` and running `sum` over one row in ascending order.

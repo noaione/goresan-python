@@ -672,3 +672,65 @@ fn q13_stem_matches_float_stem() {
         }
     }
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn top_mean_and_pool_row_match_scalar_bit_for_bit() {
+    use super::super::backbones::top_mean_scalar;
+    let mut rng = Stream(0x2468_1357_ace0_9bdf);
+    for channels in [16usize, 24, 32, 48] {
+        for pixels in [1usize, 3, 16, 64] {
+            let data = rng.vec(pixels * channels);
+            for k in [4usize, 8] {
+                let mut got = vec![0.0f32; channels];
+                assert!(top_mean(&data, channels, k, &mut got));
+                let want: Vec<f32> = match (channels, k) {
+                    (16, 4) => top_mean_scalar::<16, 4>(&data).to_vec(),
+                    (16, 8) => top_mean_scalar::<16, 8>(&data).to_vec(),
+                    (24, 4) => top_mean_scalar::<24, 4>(&data).to_vec(),
+                    (24, 8) => top_mean_scalar::<24, 8>(&data).to_vec(),
+                    (32, 4) => top_mean_scalar::<32, 4>(&data).to_vec(),
+                    (32, 8) => top_mean_scalar::<32, 8>(&data).to_vec(),
+                    (48, 4) => top_mean_scalar::<48, 4>(&data).to_vec(),
+                    (48, 8) => top_mean_scalar::<48, 8>(&data).to_vec(),
+                    _ => unreachable!(),
+                };
+                for i in 0..channels {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "top_mean c={channels} px={pixels} k={k} i={i}"
+                    );
+                }
+            }
+            for size in [2usize, 4] {
+                let out_pixels = pixels / size;
+                if out_pixels == 0 {
+                    continue;
+                }
+                let row = rng.vec(out_pixels * size * channels);
+                let init = rng.vec(out_pixels * channels);
+                let mut want = init.clone();
+                for (out_px, chunk) in want
+                    .chunks_exact_mut(channels)
+                    .zip(row.chunks_exact(size * channels))
+                {
+                    for px in chunk.chunks_exact(channels) {
+                        for (o, &v) in out_px.iter_mut().zip(px) {
+                            *o += v;
+                        }
+                    }
+                }
+                let mut got = init;
+                assert!(pool_row(&row, size, channels, &mut got));
+                for i in 0..got.len() {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "pool_row c={channels} size={size} px={pixels} i={i}"
+                    );
+                }
+            }
+        }
+    }
+}

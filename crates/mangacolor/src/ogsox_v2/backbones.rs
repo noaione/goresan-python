@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use crate::error::Result;
-use crate::math::{dense_transposed, dot, layer_norm, relu_in_place, tanh_in_place};
+use crate::math::{dense_transposed, layer_norm, relu_in_place, tanh_in_place};
 use crate::ogsox::LAYER_NORM_EPSILON;
 use crate::weights::{Reader, transpose};
 
@@ -410,6 +410,7 @@ struct ResBlock {
     depthwise: Box<[f32]>,
     depthwise_bias: Box<[f32]>,
     pointwise: Dense,
+    pointwise_bias_folded: Box<[f32]>,
     pointwise_i8: simd::QuantI8,
 }
 
@@ -425,6 +426,9 @@ fn add_row<const C: usize>(row: &[f32], max: &mut [f32; C], sum: &mut [f32; C]) 
 
 /// Add every `size` pixels of `row` to one pixel of `out`.
 fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32]) {
+    if simd::pool_row(row, size, channels, out) {
+        return;
+    }
     for (out_px, chunk) in out
         .chunks_exact_mut(channels)
         .zip(row.chunks_exact(size * channels))
@@ -517,11 +521,20 @@ impl ResBlock {
         let depthwise_bias = reader.floats(channels)?;
         let pointwise = Dense::read(reader, channels, channels)?;
         let pointwise_i8 = simd::QuantI8::from_weight_io(&pointwise.weight, channels, channels);
+        let mut folded = pointwise.bias.to_vec();
+        for (co, slot) in folded.iter_mut().enumerate() {
+            let mut sum = f64::from(pointwise.bias[co]);
+            for (ci, &bias) in depthwise_bias.iter().enumerate() {
+                sum += f64::from(bias) * f64::from(pointwise.weight[ci * channels + co]);
+            }
+            *slot = sum as f32;
+        }
         Ok(Self {
             scale,
             depthwise,
             depthwise_bias,
             pointwise,
+            pointwise_bias_folded: folded.into_boxed_slice(),
             pointwise_i8,
         })
     }
@@ -536,19 +549,18 @@ impl ResBlock {
         dw_row: &mut [f32],
         out_row: &mut [f32],
     ) {
-        simd::depthwise_reflect_3rows(
-            rows,
-            dw_row.len() / C,
-            &self.depthwise,
-            &self.depthwise_bias,
-            repeats,
-            dw_row,
-        );
         if mode == Mode::Fast {
+            simd::depthwise_reflect_3rows_no_bias(
+                rows,
+                dw_row.len() / C,
+                &self.depthwise,
+                repeats,
+                dw_row,
+            );
             fill_repeats::<C>(dw_row, repeats);
             if simd::conv_relu_residual_i8(
                 dw_row,
-                &self.pointwise.bias,
+                &self.pointwise_bias_folded,
                 rows[1],
                 &self.scale,
                 repeats,
@@ -558,6 +570,23 @@ impl ResBlock {
                 fill_repeats::<C>(out_row, repeats);
                 return;
             }
+            simd::depthwise_reflect_3rows(
+                rows,
+                dw_row.len() / C,
+                &self.depthwise,
+                &self.depthwise_bias,
+                repeats,
+                dw_row,
+            );
+        } else {
+            simd::depthwise_reflect_3rows(
+                rows,
+                dw_row.len() / C,
+                &self.depthwise,
+                &self.depthwise_bias,
+                repeats,
+                dw_row,
+            );
         }
         simd::conv_relu_residual(
             dw_row,
@@ -675,7 +704,6 @@ fn avg_pool(input: &[f32], side: usize, size: usize, channels: usize, out: &mut 
 
 /// Per-channel maximum and mean over all pixels.
 fn max_mean<const C: usize>(data: &[f32]) -> [[f32; C]; 2] {
-    #[cfg(target_arch = "x86_64")]
     if matches!(C, 16 | 24 | 32 | 48) {
         let mut max = [0.0f32; C];
         let mut mean = [0.0f32; C];
@@ -701,7 +729,6 @@ pub(super) fn max_mean_scalar<const C: usize>(data: &[f32]) -> [[f32; C]; 2] {
 
 /// Per-channel population standard deviation.
 fn deviation<const C: usize>(data: &[f32], mean: &[f32; C]) -> [f32; C] {
-    #[cfg(target_arch = "x86_64")]
     if matches!(C, 16 | 24 | 32 | 48) {
         let mut out = [0.0f32; C];
         if simd::deviation(data, mean, &mut out) {
@@ -725,6 +752,14 @@ pub(super) fn deviation_scalar<const C: usize>(data: &[f32], mean: &[f32; C]) ->
 
 /// Per-channel mean of the `K` largest values.
 fn top_mean<const C: usize, const K: usize>(data: &[f32]) -> [f32; C] {
+    let mut out = [0.0f32; C];
+    if simd::top_mean(data, C, K, &mut out) {
+        return out;
+    }
+    top_mean_scalar::<C, K>(data)
+}
+
+pub(super) fn top_mean_scalar<const C: usize, const K: usize>(data: &[f32]) -> [f32; C] {
     let mut top = [[f32::NEG_INFINITY; C]; K];
     for pixel in data.as_chunks::<C>().0 {
         // Sink the pixel through the descending ranks, all channels at once.
@@ -1602,28 +1637,49 @@ impl Head {
     }
 
     pub(super) fn eval(&self, tiles: &[[f32; VECTOR]]) -> [f32; FOLDS] {
+        debug_assert!(!tiles.is_empty());
         let tile_weight = 1.0 / tiles.len() as f32;
-        std::array::from_fn(|index| {
-            let fold = &self.folds[index];
-            let mut soft_max = [0.0f32; VECTOR];
-            let mut max = [0.0f32; VECTOR];
-            let mut mean = [0.0f32; VECTOR];
-            for i in 0..VECTOR {
-                let values = tiles
-                    .iter()
-                    .map(|tile| (tile[i] - fold.mean[i]) * fold.scale[i]);
-                mean[i] = values.clone().sum::<f32>() * tile_weight;
-                let deltas = values.map(|value| value - mean[i]);
-                max[i] = deltas.clone().fold(f32::NEG_INFINITY, f32::max);
-                let exponentials: f32 = deltas.map(|delta| (2.0 * (delta - max[i])).exp()).sum();
-                soft_max[i] = max[i] + (exponentials * tile_weight).max(1e-12).ln() / 2.0;
+        let mut p_mean = [0.0f32; VECTOR];
+        let mut p_max = [f32::NEG_INFINITY; VECTOR];
+        let mut p_min = [f32::INFINITY; VECTOR];
+        simd::head_patch_stats(tiles, &mut p_mean, &mut p_max, &mut p_min);
+        let all_constant = tiles.len() == 1 || p_max == p_min;
+        let mut alpha = [0.0f32; VECTOR];
+        let mut x_ext = [0.0f32; VECTOR];
+        let mut exp_sum = [0.0f32; VECTOR];
+        let mut fold_scores = [0.0f32; FOLDS];
+        for (index, fold) in self.folds.iter().enumerate() {
+            let mut raw = fold.bias;
+            if all_constant {
+                for d in 0..VECTOR {
+                    let z = (p_mean[d] - fold.mean[d]) * fold.scale[d];
+                    raw += z * fold.weight[2 * VECTOR + d];
+                }
+            } else {
+                for d in 0..VECTOR {
+                    let scale = fold.scale[d];
+                    alpha[d] = 2.0 * scale;
+                    x_ext[d] = if scale >= 0.0 { p_max[d] } else { p_min[d] };
+                }
+                simd::head_lse_exp_sum(tiles, &alpha, &x_ext, &mut exp_sum);
+                for d in 0..VECTOR {
+                    let scale = fold.scale[d];
+                    let z_mean = (p_mean[d] - fold.mean[d]) * scale;
+                    if p_max[d] == p_min[d] {
+                        raw += z_mean * fold.weight[2 * VECTOR + d];
+                    } else {
+                        let max_delta = (x_ext[d] - p_mean[d]) * scale;
+                        let exp_mean = (exp_sum[d] * tile_weight).max(1e-12);
+                        let lse = max_delta + exp_mean.ln() / 2.0;
+                        raw += lse * fold.weight[d]
+                            + max_delta * fold.weight[VECTOR + d]
+                            + z_mean * fold.weight[2 * VECTOR + d];
+                    }
+                }
             }
-            let raw = fold.bias
-                + dot(&soft_max, &fold.weight[..VECTOR])
-                + dot(&max, &fold.weight[VECTOR..2 * VECTOR])
-                + dot(&mean, &fold.weight[2 * VECTOR..]);
-            ((self.gain[index] * raw + self.offset[index]) / 3.0).tanh()
-        })
+            fold_scores[index] = ((self.gain[index] * raw + self.offset[index]) / 3.0).tanh();
+        }
+        fold_scores
     }
 }
 
@@ -1687,6 +1743,7 @@ mod tests {
                     bias: floats(C),
                     quant_i16: None,
                 },
+                pointwise_bias_folded: floats(C),
                 pointwise_i8,
             }
         });

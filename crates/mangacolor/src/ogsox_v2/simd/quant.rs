@@ -234,7 +234,7 @@ pub(crate) fn conv_relu_i16(
         return unsafe {
             match (c_in, c_out) {
                 (10, 24) => {
-                    super::neon::conv_relu_i16::<10, 3, 2>(input, bias, repeats, quant, out)
+                    super::neon::conv_relu_i16::<10, 3, 3>(input, bias, repeats, quant, out)
                 }
                 (29, 16) => {
                     super::neon::conv_relu_i16::<29, 2, 4>(input, bias, repeats, quant, out)
@@ -273,7 +273,7 @@ pub(crate) fn conv_relu_i8(
         return unsafe {
             match (c_in, c_out) {
                 (16, 24) => super::neon::conv_relu_i8::<4, 6, 4>(input, bias, repeats, refs, out),
-                (24, 32) => super::neon::conv_relu_i8::<6, 8, 3>(input, bias, repeats, refs, out),
+                (24, 32) => super::neon::conv_relu_i8::<6, 8, 2>(input, bias, repeats, refs, out),
                 (32, 48) => super::neon::conv_relu_i8::<8, 12, 2>(input, bias, repeats, refs, out),
                 _ => return false,
             }

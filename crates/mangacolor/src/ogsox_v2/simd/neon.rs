@@ -807,6 +807,27 @@ pub(super) unsafe fn depthwise_reflect_3rows<const VECS: usize>(
     repeats: u64,
     out: &mut [f32],
 ) {
+    unsafe { depthwise_reflect_3rows_inner::<VECS>(rows, side, weight, Some(bias), repeats, out) }
+}
+
+pub(super) unsafe fn depthwise_reflect_3rows_no_bias<const VECS: usize>(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    unsafe { depthwise_reflect_3rows_inner::<VECS>(rows, side, weight, None, repeats, out) }
+}
+
+unsafe fn depthwise_reflect_3rows_inner<const VECS: usize>(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    repeats: u64,
+    out: &mut [f32],
+) {
     let channels = VECS * 4;
     let right = side - 1;
     for at in (0..channels).step_by(4) {
@@ -815,7 +836,10 @@ pub(super) unsafe fn depthwise_reflect_3rows<const VECS: usize>(
         unsafe {
             let weight: [float32x4_t; 9] =
                 std::array::from_fn(|k| vld1q_f32(weight.as_ptr().add(k * channels + at)));
-            let bias = vld1q_f32(bias.as_ptr().add(at));
+            let bias = match bias {
+                Some(bias) => vld1q_f32(bias.as_ptr().add(at)),
+                None => vdupq_n_f32(0.0),
+            };
             let out = out.as_mut_ptr().add(at);
             let rows = rows.map(|row| row.as_ptr().add(at));
 
@@ -1358,4 +1382,264 @@ pub(super) unsafe fn conv_relu_residual_i8<const CHUNKS4: usize, const PIX: usiz
         }
     }
     true
+}
+
+/// Per-channel maximum and mean over `data`, preserving ascending per-channel
+/// summation order.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn max_mean<const VECS4: usize>(
+    data: &[f32],
+    max: &mut [f32],
+    mean: &mut [f32],
+) -> bool {
+    let channels = VECS4 * 4;
+    if mean.len() < channels || max.len() < channels || !data.len().is_multiple_of(channels) {
+        return false;
+    }
+    let pixels = data.len() / channels;
+    if pixels == 0 {
+        return false;
+    }
+    let mut max_v = [vdupq_n_f32(f32::NEG_INFINITY); VECS4];
+    let mut sum_v = [vdupq_n_f32(0.0); VECS4];
+    for pixel in data.chunks_exact(channels) {
+        for g in 0..VECS4 {
+            let v = unsafe { vld1q_f32(pixel.as_ptr().add(g * 4)) };
+            max_v[g] = vmaxnmq_f32(max_v[g], v);
+            sum_v[g] = vaddq_f32(sum_v[g], v);
+        }
+    }
+    let inv = vdupq_n_f32(1.0 / pixels as f32);
+    for g in 0..VECS4 {
+        unsafe {
+            vst1q_f32(max.as_mut_ptr().add(g * 4), max_v[g]);
+            vst1q_f32(mean.as_mut_ptr().add(g * 4), vmulq_f32(sum_v[g], inv));
+        }
+    }
+    true
+}
+
+/// Per-channel population standard deviation over `data`, preserving
+/// ascending per-channel summation order.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn deviation<const VECS4: usize>(
+    data: &[f32],
+    mean: &[f32],
+    out: &mut [f32],
+) -> bool {
+    let channels = VECS4 * 4;
+    if mean.len() < channels || out.len() < channels || !data.len().is_multiple_of(channels) {
+        return false;
+    }
+    let pixels = data.len() / channels;
+    if pixels == 0 {
+        return false;
+    }
+    let mut mean_v = [vdupq_n_f32(0.0); VECS4];
+    for (g, slot) in mean_v.iter_mut().enumerate() {
+        *slot = unsafe { vld1q_f32(mean.as_ptr().add(g * 4)) };
+    }
+    let mut sum_v = [vdupq_n_f32(0.0); VECS4];
+    for pixel in data.chunks_exact(channels) {
+        for g in 0..VECS4 {
+            let d = vsubq_f32(unsafe { vld1q_f32(pixel.as_ptr().add(g * 4)) }, mean_v[g]);
+            sum_v[g] = vaddq_f32(sum_v[g], vmulq_f32(d, d));
+        }
+    }
+    let inv = vdupq_n_f32(1.0 / pixels as f32);
+    for (g, &sum) in sum_v.iter().enumerate() {
+        let std = vsqrtq_f32(vmulq_f32(sum, inv));
+        unsafe { vst1q_f32(out.as_mut_ptr().add(g * 4), std) };
+    }
+    true
+}
+
+/// Per-channel mean of the `K` largest values, vectorized over channels.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn top_mean<const K: usize>(
+    data: &[f32],
+    channels: usize,
+    out: &mut [f32],
+) -> bool {
+    if channels == 0
+        || !channels.is_multiple_of(4)
+        || out.len() < channels
+        || !data.len().is_multiple_of(channels)
+    {
+        return false;
+    }
+    let pixels = data.len() / channels;
+    if pixels == 0 {
+        return false;
+    }
+    for g in 0..channels / 4 {
+        let mut top = [vdupq_n_f32(f32::NEG_INFINITY); K];
+        for pixel in data.chunks_exact(channels) {
+            let mut value = unsafe { vld1q_f32(pixel.as_ptr().add(g * 4)) };
+            for rank in &mut top {
+                let held = *rank;
+                let greater = vcgtq_f32(value, held);
+                *rank = vbslq_f32(greater, value, held);
+                value = vbslq_f32(greater, held, value);
+            }
+        }
+        let mut sum = vdupq_n_f32(0.0);
+        for rank in top {
+            sum = vaddq_f32(sum, rank);
+        }
+        let value = vmulq_n_f32(sum, 1.0 / K as f32);
+        unsafe { vst1q_f32(out.as_mut_ptr().add(g * 4), value) };
+    }
+    true
+}
+
+/// Add every `size` pixels of `row` to one pixel of `out`, vectorized over
+/// channel groups while keeping ascending pixel order per channel.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32]) -> bool {
+    if !matches!(channels, 16 | 24 | 32 | 48)
+        || size == 0
+        || !row.len().is_multiple_of(size * channels)
+        || !out.len().is_multiple_of(channels)
+        || out.len() / channels != row.len() / (size * channels)
+    {
+        return false;
+    }
+    for (out_px, chunk) in out
+        .chunks_exact_mut(channels)
+        .zip(row.chunks_exact(size * channels))
+    {
+        for g in (0..channels).step_by(4) {
+            let mut acc = unsafe { vld1q_f32(out_px.as_ptr().add(g)) };
+            for pixel in chunk.chunks_exact(channels) {
+                acc = vaddq_f32(acc, unsafe { vld1q_f32(pixel.as_ptr().add(g)) });
+            }
+            unsafe { vst1q_f32(out_px.as_mut_ptr().add(g), acc) };
+        }
+    }
+    true
+}
+
+const EXP_MIN_X: f32 = -87.336_55;
+const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
+const EXP_LN2_HI: f32 = 0.693_145_75;
+const EXP_LN2_LO: f32 = 1.428_606_8e-6;
+const EXP_C6: f32 = 1.388_888_9e-3;
+const EXP_C5: f32 = 8.333_334e-3;
+const EXP_C4: f32 = 4.166_666_8e-2;
+const EXP_C3: f32 = 1.666_666_7e-1;
+const EXP_C2: f32 = 0.5;
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn exp_nonpos_f32x4(x: float32x4_t) -> float32x4_t {
+    let vmin = vdupq_n_f32(EXP_MIN_X);
+    let in_range = vcgeq_f32(x, vmin);
+    let xc = vmaxq_f32(x, vmin);
+    let k = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(EXP_LOG2E)));
+    let r = vfmsq_f32(xc, k, vdupq_n_f32(EXP_LN2_HI));
+    let r = vfmsq_f32(r, k, vdupq_n_f32(EXP_LN2_LO));
+    let one = vdupq_n_f32(1.0);
+    let mut p = vdupq_n_f32(EXP_C6);
+    p = vfmaq_f32(vdupq_n_f32(EXP_C5), p, r);
+    p = vfmaq_f32(vdupq_n_f32(EXP_C4), p, r);
+    p = vfmaq_f32(vdupq_n_f32(EXP_C3), p, r);
+    p = vfmaq_f32(vdupq_n_f32(EXP_C2), p, r);
+    p = vfmaq_f32(one, p, r);
+    p = vfmaq_f32(one, p, r);
+    let ki = vcvtnq_s32_f32(k);
+    let pow2k = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ki, vdupq_n_s32(127))));
+    vbslq_f32(in_range, vmulq_f32(pow2k, p), vdupq_n_f32(0.0))
+}
+
+/// Per-feature mean, max and min over head patch vectors.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn head_patch_stats(
+    patches: &[[f32; super::super::backbones::VECTOR]],
+    out_mean: &mut [f32; super::super::backbones::VECTOR],
+    out_max: &mut [f32; super::super::backbones::VECTOR],
+    out_min: &mut [f32; super::super::backbones::VECTOR],
+) {
+    const VEC_END: usize = 128;
+    let first = &patches[0];
+    out_mean.copy_from_slice(first);
+    out_max.copy_from_slice(first);
+    out_min.copy_from_slice(first);
+    for p in &patches[1..] {
+        let mut d = 0usize;
+        while d < VEC_END {
+            unsafe {
+                let v = vld1q_f32(p.as_ptr().add(d));
+                vst1q_f32(
+                    out_mean.as_mut_ptr().add(d),
+                    vaddq_f32(vld1q_f32(out_mean.as_ptr().add(d)), v),
+                );
+                vst1q_f32(
+                    out_max.as_mut_ptr().add(d),
+                    vmaxnmq_f32(vld1q_f32(out_max.as_ptr().add(d)), v),
+                );
+                vst1q_f32(
+                    out_min.as_mut_ptr().add(d),
+                    vminnmq_f32(vld1q_f32(out_min.as_ptr().add(d)), v),
+                );
+            }
+            d += 4;
+        }
+        for d in VEC_END..super::super::backbones::VECTOR {
+            let v = p[d];
+            out_mean[d] += v;
+            out_max[d] = out_max[d].max(v);
+            out_min[d] = out_min[d].min(v);
+        }
+    }
+    let inv = vdupq_n_f32(1.0 / patches.len() as f32);
+    let mut d = 0usize;
+    while d < VEC_END {
+        unsafe {
+            vst1q_f32(
+                out_mean.as_mut_ptr().add(d),
+                vmulq_f32(vld1q_f32(out_mean.as_ptr().add(d)), inv),
+            );
+        }
+        d += 4;
+    }
+    let inv = 1.0 / patches.len() as f32;
+    for v in &mut out_mean[VEC_END..] {
+        *v *= inv;
+    }
+}
+
+/// Per-feature LSE exponential accumulation over head patch vectors.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn head_lse_exp_sum(
+    patches: &[[f32; super::super::backbones::VECTOR]],
+    alpha: &[f32; super::super::backbones::VECTOR],
+    x_ext: &[f32; super::super::backbones::VECTOR],
+    out: &mut [f32; super::super::backbones::VECTOR],
+) {
+    const VEC_END: usize = 128;
+    out.fill(0.0);
+    let zero = vdupq_n_f32(0.0);
+    for p in patches {
+        let mut d = 0usize;
+        while d < VEC_END {
+            unsafe {
+                let diff = vsubq_f32(
+                    vld1q_f32(p.as_ptr().add(d)),
+                    vld1q_f32(x_ext.as_ptr().add(d)),
+                );
+                let arg = vminnmq_f32(vmulq_f32(vld1q_f32(alpha.as_ptr().add(d)), diff), zero);
+                let ex = exp_nonpos_f32x4(arg);
+                vst1q_f32(
+                    out.as_mut_ptr().add(d),
+                    vaddq_f32(vld1q_f32(out.as_ptr().add(d)), ex),
+                );
+            }
+            d += 4;
+        }
+        for d in VEC_END..super::super::backbones::VECTOR {
+            let arg = (alpha[d] * (p[d] - x_ext[d])).min(0.0);
+            out[d] += arg.exp();
+        }
+    }
 }
