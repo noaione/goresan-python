@@ -27,18 +27,17 @@ pub(super) const INV_4080: f32 = 1.0 / (16.0 * 255.0);
 ///
 /// Packed to exactly 128 bytes (two cache lines): the block sums and
 /// differences are exact small integers converted to `f32` when read.
-/// `d` is the channel differences `(r - g, g - b, r - b)`.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) struct StemBlock {
     pub avx8_max: [f32; 8],
     pub avx8_mean: [f32; 8],
     pub struct_max: [f32; 8],
-    /// Sum of the 16 pixel values per channel, in `0..=4080`.
-    pub sum_rgb: [u16; 3],
-    pub max_d: [i16; 3],
-    pub min_d: [i16; 3],
-    /// Largest `|max(d) + min(d)|` among the four 2x2 quarters, in `0..=510`.
-    pub quarter_mid: [u16; 3],
+    /// In the order the networks read them, so [`Self::scaled`] vectorizes.
+    /// With `d` the channel differences `(r - g, g - b, r - b)`:
+    /// - the sum of the 16 pixel values per channel, in `0..=4080`;
+    /// - the largest and the smallest `d`;
+    /// - the largest `|max(d) + min(d)|` among the four 2x2 quarters.
+    pub small: [[i16; 3]; 4],
     /// The colour of a block whose 16 pixels are identical.
     pub solid: Option<[u8; 3]>,
     pub green_range: u8,
@@ -47,35 +46,69 @@ pub(super) struct StemBlock {
 const _: () = assert!(std::mem::size_of::<StemBlock>() == 128);
 
 impl StemBlock {
+    /// `small` as `(mean_rgb, max_d, min_d, quarter_mid)` over unit pixels.
     #[inline]
-    pub(super) fn mean_rgb(&self) -> [f32; 3] {
-        self.sum_rgb.map(|sum| f32::from(sum) * INV_4080)
-    }
-
-    #[inline]
-    pub(super) fn max_d_f32(&self) -> [f32; 3] {
-        self.max_d.map(|v| f32::from(v) * INV_255)
-    }
-
-    #[inline]
-    pub(super) fn min_d_f32(&self) -> [f32; 3] {
-        self.min_d.map(|v| f32::from(v) * INV_255)
-    }
-
-    #[inline]
-    pub(super) fn quarter_mid_f32(&self) -> [f32; 3] {
-        self.quarter_mid.map(|v| f32::from(v) * INV_255)
-    }
-
-    #[inline]
-    pub(super) fn green_range_f32(&self) -> f32 {
-        f32::from(self.green_range) * INV_255
+    pub(super) fn scaled(&self) -> [f32; 12] {
+        let small = self.small.as_flattened();
+        std::array::from_fn(|i| f32::from(small[i]) * if i < 3 { INV_4080 } else { INV_255 })
     }
 }
 
 /// 64 borrowed row slices of 64 blocks each, so aligned tiles read straight
 /// out of the block ring without copying.
 pub(super) type Tile<'a> = [&'a [StemBlock]; TILE_BLOCKS];
+
+/// Statistics over a tile's blocks, from exact integer sums.
+pub(super) struct Moments {
+    mean_rgb: [f32; 3],
+    var_rgb: [f32; 3],
+    mean_d: [f32; 3],
+    var_d: [f32; 3],
+    /// Mean of `max_d - min_d`.
+    range_d: [f32; 3],
+}
+
+impl Moments {
+    pub(super) fn new(tile: &Tile<'_>) -> Self {
+        let mut sums = [0i64; 6];
+        let mut squares = [0i64; 6];
+        let mut ranges = [0i32; 3];
+        for row in tile {
+            // 64 squares of at most 4080 fit in `i32`.
+            let mut row_sums = [0i32; 6];
+            let mut row_squares = [0i32; 6];
+            for block in *row {
+                let [rgb, max_d, min_d, _] = block.small;
+                let [red, green, blue] = rgb.map(i32::from);
+                let values = [red, green, blue, red - green, green - blue, red - blue];
+                for i in 0..6 {
+                    row_sums[i] += values[i];
+                    row_squares[i] += values[i] * values[i];
+                }
+                for i in 0..3 {
+                    ranges[i] += i32::from(max_d[i]) - i32::from(min_d[i]);
+                }
+            }
+            for i in 0..6 {
+                sums[i] += i64::from(row_sums[i]);
+                squares[i] += i64::from(row_squares[i]);
+            }
+        }
+        const CELLS: i64 = TILE_CELLS as i64;
+        let mean = |i: usize| sums[i] as f32 * (INV_4080 * CELL_WEIGHT);
+        let variance = |i: usize| {
+            let scaled = CELLS * squares[i] - sums[i] * sums[i];
+            (scaled as f64 / (CELLS * CELLS * 4080 * 4080) as f64) as f32
+        };
+        Self {
+            mean_rgb: std::array::from_fn(mean),
+            var_rgb: std::array::from_fn(variance),
+            mean_d: std::array::from_fn(|i| mean(i + 3)),
+            var_d: std::array::from_fn(|i| variance(i + 3)),
+            range_d: ranges.map(|sum| sum as f32 * (INV_255 * CELL_WEIGHT)),
+        }
+    }
+}
 
 /// A 3 to 8 channel 1x1 convolution, kept per input channel.
 #[derive(Debug, Clone)]
@@ -383,18 +416,25 @@ pub(super) fn deviation_scalar<const C: usize>(data: &[f32], mean: &[f32; C]) ->
     sum.map(|sum| (sum / pixels.len() as f32).sqrt())
 }
 
-/// Per-channel mean of the `k` largest values, reusing `values` as scratch.
-fn top_mean<const C: usize>(data: &[f32], k: usize, values: &mut [f32]) -> [f32; C] {
-    let pixels = data.as_chunks::<C>().0;
-    let values = &mut values[..pixels.len()];
-    std::array::from_fn(|c| {
-        for (value, pixel) in values.iter_mut().zip(pixels) {
-            *value = pixel[c];
+/// Per-channel mean of the `K` largest values.
+fn top_mean<const C: usize, const K: usize>(data: &[f32]) -> [f32; C] {
+    let mut top = [[f32::NEG_INFINITY; C]; K];
+    for pixel in data.as_chunks::<C>().0 {
+        // Sink the pixel through the descending ranks, all channels at once.
+        let mut value = *pixel;
+        for rank in &mut top {
+            for (held, value) in rank.iter_mut().zip(&mut value) {
+                let (high, low) = if *value > *held {
+                    (*value, *held)
+                } else {
+                    (*held, *value)
+                };
+                *held = high;
+                *value = low;
+            }
         }
-        let split = values.len() - k;
-        values.select_nth_unstable_by(split, f32::total_cmp);
-        values[split..].iter().sum::<f32>() / k as f32
-    })
+    }
+    std::array::from_fn(|c| top.iter().map(|rank| rank[c]).sum::<f32>() / K as f32)
 }
 
 fn silu_in_place(values: &mut [f32]) {
@@ -405,10 +445,6 @@ fn silu_in_place(values: &mut [f32]) {
 
 fn soft_clamp(value: f32, limit: f32) -> f32 {
     limit * value / (value.abs() + limit)
-}
-
-fn differences([r, g, b]: [f32; 3]) -> [f32; 3] {
-    [r - g, g - b, r - b]
 }
 
 /// The layers that end both `avx8` and `struct_v2`.
@@ -446,6 +482,9 @@ impl Projection {
     }
 }
 
+/// A row of three channel differences per block, with a block either side.
+const D_ROW: usize = (TILE_BLOCKS + 2) * 3;
+
 /// Buffers for one tile, reused over a page.
 pub(super) struct Scratch {
     input: Vec<f32>,
@@ -457,9 +496,9 @@ pub(super) struct Scratch {
     /// Three 3-row rings for streaming `Turbo`'s `stem -> b0 -> b1 -> b2`
     /// pipeline (and `Avx8`'s `b0 -> b1`) through L2 without full-tile writes.
     rings: [Vec<f32>; 3],
-    d: Vec<[f32; 3]>,
-    high_pass: Vec<[f32; 3]>,
-    top: [f32; 256],
+    /// Channel differences of a tile's blocks inside a border of zeros.
+    d: Vec<i32>,
+    high_pass: Vec<i32>,
 }
 
 impl Scratch {
@@ -472,9 +511,8 @@ impl Scratch {
             c: vec![0.0; TILE_CELLS * 24],
             row: vec![0.0; TILE_BLOCKS * 48],
             rings: std::array::from_fn(|_| vec![0.0; 3 * TILE_BLOCKS * 24]),
-            d: vec![[0.0; 3]; TILE_CELLS],
-            high_pass: vec![[0.0; 3]; TILE_CELLS],
-            top: [0.0; 256],
+            d: vec![0; (TILE_BLOCKS + 2) * D_ROW],
+            high_pass: vec![0; TILE_CELLS * 3],
         }
     }
 }
@@ -634,7 +672,13 @@ impl Turbo {
         })
     }
 
-    pub(super) fn eval(&self, tile: &Tile<'_>, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(super) fn eval(
+        &self,
+        tile: &Tile<'_>,
+        moments: &Moments,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+    ) {
         const FULL: usize = TILE_CELLS * 24;
         let Scratch {
             input,
@@ -643,47 +687,19 @@ impl Turbo {
             c,
             row,
             rings,
-            top,
             ..
         } = scratch;
 
-        let mut sum_rgb = [0u32; 3];
-        for row in tile {
-            for block in *row {
-                for i in 0..3 {
-                    sum_rgb[i] += u32::from(block.sum_rgb[i]);
-                }
-            }
-        }
-        let inv_total = INV_4080 * CELL_WEIGHT;
-        let mean_rgb = sum_rgb.map(|sum| sum as f32 * inv_total);
-        let mean_d = differences(mean_rgb);
-
-        let mut var_rgb = [0.0f32; 3];
-        let mut var_d = [0.0f32; 3];
         let input = &mut input[..TILE_CELLS * 10];
         for (block, input) in tile
             .iter()
             .flat_map(|row| row.iter())
             .zip(input.as_chunks_mut::<10>().0)
         {
-            let rgb = block.mean_rgb();
-            let d = differences(rgb);
-            let max_d = block.max_d_f32();
-            let min_d = block.min_d_f32();
-            for i in 0..3 {
-                let centered_rgb = rgb[i] - mean_rgb[i];
-                let centered_d = d[i] - mean_d[i];
-                var_rgb[i] += centered_rgb * centered_rgb;
-                var_d[i] += centered_d * centered_d;
-            }
-            input[0..3].copy_from_slice(&rgb);
-            input[3..6].copy_from_slice(&max_d);
-            input[6..9].copy_from_slice(&min_d);
-            input[9] = block.green_range_f32();
+            input[..9].copy_from_slice(&block.scaled()[..9]);
+            input[9] = f32::from(block.green_range) * INV_255;
         }
-        let std_rgb = var_rgb.map(|sum| (sum * CELL_WEIGHT).sqrt());
-        let std_d = var_d.map(|sum| (sum * CELL_WEIGHT).sqrt());
+        let mean_d = moments.mean_d;
 
         let mut tile_bias = [0.0f32; 24];
         for o in 0..24 {
@@ -774,18 +790,18 @@ impl Turbo {
         spatial[24..48].copy_from_slice(&mean0);
         spatial[48..72].copy_from_slice(&deviation(fine, &mean0));
         spatial[72..96].copy_from_slice(&max1);
-        spatial[96..120].copy_from_slice(&top_mean::<24>(middle, 8, top));
+        spatial[96..120].copy_from_slice(&top_mean::<24, 8>(middle));
         spatial[120..144].copy_from_slice(&mean1);
         spatial[144..168].copy_from_slice(&deviation(middle, &mean1));
         spatial[168..192].copy_from_slice(&max2);
-        spatial[192..216].copy_from_slice(&top_mean::<24>(coarse, 4, top));
+        spatial[192..216].copy_from_slice(&top_mean::<24, 4>(coarse));
         spatial[216..240].copy_from_slice(&mean2);
         spatial[240..264].copy_from_slice(&deviation(coarse, &mean2));
         let mut global_in = [0.0f32; 12];
-        global_in[0..3].copy_from_slice(&mean_rgb);
-        global_in[3..6].copy_from_slice(&std_rgb);
+        global_in[0..3].copy_from_slice(&moments.mean_rgb);
+        global_in[3..6].copy_from_slice(&moments.var_rgb.map(f32::sqrt));
         global_in[6..9].copy_from_slice(&mean_d);
-        global_in[9..12].copy_from_slice(&std_d);
+        global_in[9..12].copy_from_slice(&moments.var_d.map(f32::sqrt));
         let mut global: [f32; 16] = self.global.eval(&global_in);
         relu_in_place(&mut global);
 
@@ -943,7 +959,13 @@ impl StructV2 {
         })
     }
 
-    pub(super) fn eval(&self, tile: &Tile<'_>, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(super) fn eval(
+        &self,
+        tile: &Tile<'_>,
+        moments: &Moments,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+    ) {
         let Scratch {
             input,
             a,
@@ -955,7 +977,7 @@ impl StructV2 {
             ..
         } = scratch;
         let input = &mut input[..TILE_CELLS * 29];
-        let context = self.stem_input(tile, input, d, high_pass);
+        let context = stem_input(tile, moments, input, d, high_pass);
         let mut tile_bias = [0.0f32; 16];
         for o in 0..16 {
             tile_bias[o] = self.stages[0].project.bias[o]
@@ -1012,163 +1034,98 @@ impl StructV2 {
         features[240..252].copy_from_slice(&context);
         self.projection.eval(&features, out);
     }
+}
 
-    /// Fill the folded 29 input channels and return the 12 page-context features.
-    fn stem_input(
-        &self,
-        tile: &Tile<'_>,
-        input: &mut [f32],
-        d: &mut [[f32; 3]],
-        high_pass: &mut [[f32; 3]],
-    ) -> [f32; 12] {
-        let mut mean_range = [0i32; 3];
-        let mut d_sum = [0.0f32; 3];
-        for (slot, block) in d.iter_mut().zip(tile.iter().flat_map(|row| row.iter())) {
-            let diff = differences(block.mean_rgb());
-            *slot = diff;
-            for i in 0..3 {
-                d_sum[i] += diff[i];
-                mean_range[i] += i32::from(block.max_d[i]) - i32::from(block.min_d[i]);
-            }
+/// Fill the folded 29 input channels of `struct_v2` and return its 12
+/// page-context features.
+fn stem_input(
+    tile: &Tile<'_>,
+    moments: &Moments,
+    input: &mut [f32],
+    d: &mut [i32],
+    high_pass: &mut [i32],
+) -> [f32; 12] {
+    for (blocks, d) in tile.iter().zip(&mut d.as_chunks_mut::<D_ROW>().0[1..]) {
+        for (block, d) in blocks.iter().zip(d[3..].as_chunks_mut::<3>().0) {
+            let [red, green, blue] = block.small[0].map(i32::from);
+            *d = [red - green, green - blue, red - blue];
         }
-        let mean = d_sum.map(|sum| sum * CELL_WEIGHT);
-
-        // How far each block sits from its 3x3 neighbourhood; split the 62x62
-        // interior (constant 1/9 weight) from the 1-pixel border.
-        let mut mean_high_pass = [0.0f32; 3];
-        let mut variance = [0.0f32; 3];
-        const INV_9: f32 = 1.0 / 9.0;
-        let around = |at: usize| at.saturating_sub(1)..(at + 2).min(TILE_BLOCKS);
-        for y in 0..TILE_BLOCKS {
-            let row_off = y * TILE_BLOCKS;
-            if (1..TILE_BLOCKS - 1).contains(&y) {
-                for x in [0, TILE_BLOCKS - 1] {
-                    let index = row_off + x;
-                    let (rows, columns) = (around(y), around(x));
-                    let weight = 1.0 / (rows.len() * columns.len()) as f32;
-                    let mut sum = [0.0f32; 3];
-                    for ny in rows {
-                        for nd in &d[ny * TILE_BLOCKS..][columns.clone()] {
-                            for (s, &v) in sum.iter_mut().zip(nd) {
-                                *s += v;
-                            }
-                        }
-                    }
-                    for i in 0..3 {
-                        let centered = d[index][i] - mean[i];
-                        variance[i] += centered * centered;
-                        let hp = (d[index][i] - sum[i] * weight).abs();
-                        high_pass[index][i] = hp;
-                        mean_high_pass[i] += hp;
-                    }
-                }
-                let r0 = &d[(y - 1) * TILE_BLOCKS..][..TILE_BLOCKS];
-                let r1 = &d[row_off..][..TILE_BLOCKS];
-                let r2 = &d[(y + 1) * TILE_BLOCKS..][..TILE_BLOCKS];
-                // 3-column sliding vertical sums cut the 3x3 interior from 8 to
-                // 2 additions per channel.
-                let mut c0 = [
-                    r0[0][0] + r1[0][0] + r2[0][0],
-                    r0[0][1] + r1[0][1] + r2[0][1],
-                    r0[0][2] + r1[0][2] + r2[0][2],
-                ];
-                let mut c1 = [
-                    r0[1][0] + r1[1][0] + r2[1][0],
-                    r0[1][1] + r1[1][1] + r2[1][1],
-                    r0[1][2] + r1[1][2] + r2[1][2],
-                ];
-                for x in 1..TILE_BLOCKS - 1 {
-                    let index = row_off + x;
-                    let cur = r1[x];
-                    let c2 = [
-                        r0[x + 1][0] + r1[x + 1][0] + r2[x + 1][0],
-                        r0[x + 1][1] + r1[x + 1][1] + r2[x + 1][1],
-                        r0[x + 1][2] + r1[x + 1][2] + r2[x + 1][2],
-                    ];
-                    for i in 0..3 {
-                        let sum = c0[i] + c1[i] + c2[i];
-                        let centered = cur[i] - mean[i];
-                        variance[i] += centered * centered;
-                        let hp = (cur[i] - sum * INV_9).abs();
-                        high_pass[index][i] = hp;
-                        mean_high_pass[i] += hp;
-                    }
-                    c0 = c1;
-                    c1 = c2;
-                }
-            } else {
-                let rows = around(y);
-                for x in 0..TILE_BLOCKS {
-                    let index = row_off + x;
-                    let columns = around(x);
-                    let weight = 1.0 / (rows.len() * columns.len()) as f32;
-                    let mut sum = [0.0f32; 3];
-                    for ny in rows.clone() {
-                        for nd in &d[ny * TILE_BLOCKS..][columns.clone()] {
-                            for (s, &v) in sum.iter_mut().zip(nd) {
-                                *s += v;
-                            }
-                        }
-                    }
-                    for i in 0..3 {
-                        let centered = d[index][i] - mean[i];
-                        variance[i] += centered * centered;
-                        let hp = (d[index][i] - sum[i] * weight).abs();
-                        high_pass[index][i] = hp;
-                        mean_high_pass[i] += hp;
-                    }
-                }
-            }
-        }
-        let mean_high_pass = mean_high_pass.map(|sum| sum * CELL_WEIGHT);
-        let inv_mhp = mean_high_pass.map(|m| 1.0 / (m + 0.008));
-
-        let mut sc_row = [[0.0f32; 3]; TILE_BLOCKS];
-        for (y, in_row) in input
-            .as_chunks_mut::<{ TILE_BLOCKS * 29 }>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let row_off = y * TILE_BLOCKS;
-            simd::soft_clamp_row(
-                &d[row_off..row_off + TILE_BLOCKS],
-                inv_mhp,
-                15.0,
-                &mut sc_row,
-            );
-            for (x, input) in in_row.as_chunks_mut::<29>().0.iter_mut().enumerate() {
-                let index = row_off + x;
-                let block = &tile[y][x];
-                let rgb = block.mean_rgb();
-                let max_d = block.max_d_f32();
-                let min_d = block.min_d_f32();
-                let quarter_mid = block.quarter_mid_f32();
-                // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
-                let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-                let dv = d[index];
-                input[0..3].copy_from_slice(&rgb);
-                input[3..6].copy_from_slice(&max_d);
-                input[6..9].copy_from_slice(&min_d);
-                input[9..12].copy_from_slice(&quarter_mid);
-                input[12] = dv[0] * luma;
-                input[13] = dv[1] * luma;
-                input[14] = dv[2] * luma;
-                input[15..18].copy_from_slice(&high_pass[index]);
-                input[18..21].copy_from_slice(&sc_row[x]);
-                input[21..29].copy_from_slice(&block.struct_max);
-            }
-        }
-
-        let mut context = [0.0; 12];
-        for i in 0..3 {
-            context[i] = mean[i];
-            context[3 + i] = (variance[i] * CELL_WEIGHT + 1e-8).sqrt();
-            context[6 + i] = mean_high_pass[i];
-            context[9 + i] = (mean_range[i] as f32) * INV_255 * CELL_WEIGHT;
-        }
-        context
     }
+
+    // How far each block sits from the mean of its 3x3 neighbourhood, which
+    // holds 4, 6 or 9 blocks.  In units of a 36th, that is exact.
+    const HIGH_PASS_UNIT: f32 = INV_4080 / 36.0;
+    let mut high_pass_sum = [0i32; 3];
+    for (y, high_pass) in high_pass
+        .as_chunks_mut::<{ TILE_BLOCKS * 3 }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let row = |y: usize| -> &[i32; D_ROW] { d[y * D_ROW..][..D_ROW].try_into().unwrap() };
+        let (above, here, below) = (row(y), row(y + 1), row(y + 2));
+        let column: [i32; D_ROW] = std::array::from_fn(|i| above[i] + here[i] + below[i]);
+        let rows = if y == 0 || y + 1 == TILE_BLOCKS { 2 } else { 3 };
+        let distance = |i: usize, count: i32| {
+            let sum = column[i] + column[i + 3] + column[i + 6];
+            (count * here[i + 3] - sum).abs() * (36 / count)
+        };
+        let inside = rows * 3;
+        for (i, out) in high_pass.iter_mut().enumerate() {
+            *out = distance(i, inside);
+        }
+        for i in [
+            0,
+            1,
+            2,
+            TILE_BLOCKS * 3 - 3,
+            TILE_BLOCKS * 3 - 2,
+            TILE_BLOCKS * 3 - 1,
+        ] {
+            high_pass[i] = distance(i, rows * 2);
+        }
+        for block in high_pass.as_chunks::<3>().0 {
+            for i in 0..3 {
+                high_pass_sum[i] += block[i];
+            }
+        }
+    }
+    let mean_high_pass = high_pass_sum.map(|sum| sum as f32 * (HIGH_PASS_UNIT * CELL_WEIGHT));
+    let clamp_scale = mean_high_pass.map(|mean| 1.0 / (mean + 0.008));
+
+    let mut d_row = [[0.0f32; 3]; TILE_BLOCKS];
+    let mut clamped = [[0.0f32; 3]; TILE_BLOCKS];
+    for (y, input) in input
+        .as_chunks_mut::<{ TILE_BLOCKS * 29 }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let d = &d[(y + 1) * D_ROW + 3..][..TILE_BLOCKS * 3];
+        for (out, &d) in d_row.as_flattened_mut().iter_mut().zip(d) {
+            *out = d as f32 * INV_4080;
+        }
+        simd::soft_clamp_row(&d_row, clamp_scale, 15.0, &mut clamped);
+        let high_pass = high_pass[y * TILE_BLOCKS * 3..].as_chunks::<3>().0;
+        for (x, input) in input.as_chunks_mut::<29>().0.iter_mut().enumerate() {
+            let block = &tile[y][x];
+            let scaled = block.scaled();
+            // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
+            let luma = 0.299 * scaled[0] + 0.587 * scaled[1] + 0.114 * scaled[2];
+            input[..12].copy_from_slice(&scaled);
+            input[12..15].copy_from_slice(&d_row[x].map(|d| d * luma));
+            input[15..18].copy_from_slice(&high_pass[x].map(|v| v as f32 * HIGH_PASS_UNIT));
+            input[18..21].copy_from_slice(&clamped[x]);
+            input[21..29].copy_from_slice(&block.struct_max);
+        }
+    }
+
+    let mut context = [0.0; 12];
+    context[..3].copy_from_slice(&moments.mean_d);
+    context[3..6].copy_from_slice(&moments.var_d.map(|variance| (variance + 1e-8).sqrt()));
+    context[6..9].copy_from_slice(&mean_high_pass);
+    context[9..].copy_from_slice(&moments.range_d);
+    context
 }
 
 #[derive(Debug, Clone)]

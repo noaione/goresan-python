@@ -21,7 +21,9 @@ mod backbones;
 mod gray;
 mod simd;
 
-use backbones::{Avx8, Head, Scratch, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo};
+use backbones::{
+    Avx8, Head, Moments, Scratch, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,
+};
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
 
@@ -325,8 +327,13 @@ fn solid_color(tile: &Tile<'_>) -> Option<[u8; 3]> {
 
 fn tile_vector(model: &OgsoxV2Model, tile: &Tile<'_>, scratch: &mut Scratch) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
-    model.struct_v2.eval(tile, scratch, &mut vector[..33]);
-    model.turbo.eval(tile, scratch, &mut vector[33..98]);
+    let moments = Moments::new(tile);
+    model
+        .struct_v2
+        .eval(tile, &moments, scratch, &mut vector[..33]);
+    model
+        .turbo
+        .eval(tile, &moments, scratch, &mut vector[33..98]);
     model.avx8.eval(tile, scratch, &mut vector[98..]);
     // The graph's own guard between the backbones and the head.
     vector.map(|value| {
