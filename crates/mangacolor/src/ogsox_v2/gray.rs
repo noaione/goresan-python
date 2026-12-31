@@ -14,10 +14,10 @@ const SAMPLE_STEP: usize = 4;
 const BINS: usize = 16;
 /// The strongest median cast a tint may have in an occupied bin.
 const TINT_MAX: i32 = 16;
-/// How far a block's average may sit from the tint.
-const TINT_BLOCK_MAX: i32 = 10;
+/// How far a block's summed cast may sit from the tint: ten steps per pixel.
+pub(super) const TINT_BLOCK_LIMIT: i32 = 10 * (BLOCK * BLOCK) as i32;
 /// How far a single pixel may sit from the tint.
-const TINT_PIXEL_MAX: i32 = 64;
+pub(super) const TINT_PIXEL_MAX: i32 = 64;
 /// A cast this strong over neutral black is a printed colour, not aged paper.
 const TINT_DESIGNED_MIN: i32 = 8;
 /// The largest cast that still counts as neutral black.
@@ -113,13 +113,22 @@ pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usiz
         }
     }
 
-    let block_limit = TINT_BLOCK_MAX * (BLOCK * BLOCK) as i32;
-    for block_y in (0..h).step_by(BLOCK) {
-        for block_x in (0..w).step_by(BLOCK) {
-            let mut sums = [0i32; 2];
-            for y in block_y..block_y + BLOCK {
-                for x in block_x..block_x + BLOCK {
-                    let pixel = pixel(x, y);
+    super::simd::blocks_match_tint(pixels, width, height, channels, &tint)
+}
+
+pub(super) fn blocks_match_tint_scalar(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    tint: &[[i32; BINS]; 2],
+) -> bool {
+    let mut sums = vec![[0i32; 2]; width / BLOCK];
+    for rows in pixels[..width * height * channels].chunks_exact(width * channels * BLOCK) {
+        sums.fill([0; 2]);
+        for row in rows.chunks_exact(width * channels) {
+            for (sums, block) in sums.iter_mut().zip(row.chunks_exact(BLOCK * channels)) {
+                for pixel in block.chunks_exact(channels) {
                     let bin = luma_bin(pixel);
                     let cast = cast(pixel);
                     for side in 0..2 {
@@ -131,9 +140,13 @@ pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usiz
                     }
                 }
             }
-            if sums.iter().any(|sum| sum.abs() > block_limit) {
-                return false;
-            }
+        }
+        if sums
+            .as_flattened()
+            .iter()
+            .any(|sum| sum.abs() > TINT_BLOCK_LIMIT)
+        {
+            return false;
         }
     }
     true
@@ -219,6 +232,66 @@ mod tests {
         // Off the sampling grid, so only the full pass can see it.
         pixels[(41 * 64 + 41) * 4..][..3].copy_from_slice(&[230, 20, 20]);
         assert!(!is_tinted_gray(&pixels, 64, 64, 4));
+    }
+
+    #[test]
+    fn tint_check_matches_scalar_around_both_limits() {
+        // Every bin has its own tint, so a wrong bin shows as a wrong offset.
+        let tint: [[i32; BINS]; 2] = [
+            std::array::from_fn(|bin| bin as i32 - 4),
+            std::array::from_fn(|bin| 3 - 2 * bin as i32),
+        ];
+        // Too wide for the vector tables, so this one runs the fallback.
+        let mut rare = tint;
+        rare[0][15] = 200;
+        let (width, height) = (53, 37);
+        for (channels, tint) in [(3, tint), (4, tint), (3, rare)] {
+            let page: Vec<u8> = (0..width * height)
+                .flat_map(|i| {
+                    let g = (30 + i * 7 % 190) as i32;
+                    let pixel = |bin: usize| [g + tint[0][bin], g, g + tint[1][bin], 99];
+                    let pixel = (0..BINS)
+                        .map(|bin| (bin, pixel(bin).map(|value| value as u8)))
+                        .find(|(bin, pixel)| luma_bin(pixel) == *bin)
+                        .map_or([g as u8, g as u8, g as u8, 99], |(_, pixel)| pixel);
+                    pixel.into_iter().take(channels)
+                })
+                .collect();
+            let check = |page: &[u8]| {
+                let expected = blocks_match_tint_scalar(page, width, height, channels, &tint);
+                let got =
+                    super::super::simd::blocks_match_tint(page, width, height, channels, &tint);
+                assert_eq!(got, expected, "channels={channels}");
+                got
+            };
+            assert!(check(&page));
+
+            let mut verdicts = [0; 2];
+            // One pixel around `TINT_PIXEL_MAX`; the last two are outside the
+            // whole blocks and never checked.
+            for (x, y) in [(0, 0), (15, 15), (16, 3), (47, 31), (48, 0), (0, 32)] {
+                for side in [0, 2] {
+                    for step in 60..70 {
+                        let mut page = page.clone();
+                        let value = &mut page[(y * width + x) * channels + side];
+                        *value = value.wrapping_add(step);
+                        verdicts[usize::from(check(&page))] += 1;
+                    }
+                }
+            }
+            assert!(verdicts.iter().all(|&count| count > 0), "{verdicts:?}");
+            // One block around `TINT_BLOCK_LIMIT`.
+            verdicts = [0; 2];
+            for step in 0..24 {
+                let mut page = page.clone();
+                for i in 0..BLOCK * BLOCK {
+                    let at = ((16 + i / BLOCK) * width + 32 + i % BLOCK) * channels;
+                    page[at + 2] = page[at + 2].saturating_add(step);
+                }
+                verdicts[usize::from(check(&page))] += 1;
+            }
+            assert!(verdicts.iter().all(|&count| count > 0), "{verdicts:?}");
+        }
     }
 
     #[test]

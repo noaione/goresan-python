@@ -7,7 +7,7 @@
 use crate::math::{dense_transposed, relu_in_place};
 
 use super::backbones::{Stem, StemBlock};
-use super::gray::is_low_chroma_scalar;
+use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
 
 /// Reduce a row of 4x4 blocks of interleaved RGB/RGBA pixels, dispatching
 /// feature detection once per row instead of once per block.
@@ -958,6 +958,29 @@ pub(super) fn avx8_stem_row(
     }
 }
 
+/// Whether every pixel and every whole 16x16 block stays close to `tint`, the
+/// expected cast per luma bin.
+pub(super) fn blocks_match_tint(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    tint: &[[i32; 16]; 2],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        assert!(pixels.len() >= width * height * channels);
+        // Bins too rare to be limited by `TINT_MAX` can hold any cast.
+        let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
+        if narrow.iter().flatten().all(Option::is_some) {
+            let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
+            // SAFETY: AVX2 was detected and the buffer length checked above.
+            return unsafe { avx2::blocks_match_tint(pixels, width, height, channels, &narrow) };
+        }
+    }
+    blocks_match_tint_scalar(pixels, width, height, channels, tint)
+}
+
 /// 3x3 depthwise convolution with reflected edges, for `side >= 2`.
 ///
 /// `weight` is stored as `(9, channels)`.
@@ -1157,6 +1180,7 @@ mod neon {
     use std::arch::aarch64::*;
 
     use super::super::backbones::{Stem, StemBlock};
+    use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
     use super::is_low_chroma_scalar;
 
     /// Multiply-accumulate matching scalar order by default, or fused when
@@ -1931,6 +1955,7 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     use super::super::backbones::{Stem, StemBlock};
+    use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
     use super::is_low_chroma_scalar;
 
     /// The shuffle that gathers `channel` of sixteen RGB pixels in one 128-bit
@@ -2359,6 +2384,115 @@ mod avx2 {
 
             let tail = std::slice::from_raw_parts(ptr, remaining);
             is_low_chroma_scalar(tail, channels, max_delta, max_stray - strays)
+        }
+    }
+
+    /// Sixteen interleaved pixels as one vector per colour channel.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2, `channels` is 3 or 4 and `16 * channels`
+    /// readable bytes at `from`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn planes_16(from: *const u8, channels: usize) -> [__m128i; 3] {
+        // SAFETY: the caller guarantees the bytes; masks are 32 bytes long.
+        unsafe {
+            let load = |index: usize| _mm_loadu_si128(from.add(index * 16).cast());
+            if channels == 3 {
+                let chunks = [load(0), load(1), load(2)];
+                return RGB_MASKS.map(|masks| {
+                    let [a, b, c]: [__m128i; 3] = std::array::from_fn(|i| {
+                        _mm_shuffle_epi8(chunks[i], _mm_loadu_si128(masks[i].as_ptr().cast()))
+                    });
+                    _mm_or_si128(_mm_or_si128(a, b), c)
+                });
+            }
+            let order = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+            let [a, b, c, d]: [__m128i; 4] =
+                std::array::from_fn(|i| _mm_shuffle_epi8(load(i), order));
+            let (rg_lo, rg_hi) = (_mm_unpacklo_epi32(a, b), _mm_unpacklo_epi32(c, d));
+            let (ba_lo, ba_hi) = (_mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d));
+            [
+                _mm_unpacklo_epi64(rg_lo, rg_hi),
+                _mm_unpackhi_epi64(rg_lo, rg_hi),
+                _mm_unpacklo_epi64(ba_lo, ba_hi),
+            ]
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2, `channels` is 3 or 4 and `pixels` covers
+    /// `width * height * channels`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn blocks_match_tint(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        channels: usize,
+        tint: &[[i8; 16]; 2],
+    ) -> bool {
+        // SAFETY: only whole blocks inside the frame are read.
+        unsafe {
+            let tint = tint.each_ref().map(|t| _mm_loadu_si128(t.as_ptr().cast()));
+            // `mangafilters::luma` in 16-bit factors: green's 46871 does not
+            // fit, so it is 65536 - 18665.
+            let red_green = _mm256_set1_epi32(((-18_665i32) << 16) | 13_933);
+            let blue = _mm256_set1_epi32(4_732);
+            let round = _mm256_set1_epi32(32_768);
+            let green_only = _mm256_set1_epi32(0xffff_0000_u32 as i32);
+            let zero = _mm256_setzero_si256();
+            let ones = _mm256_set1_epi16(1);
+            let limit = _mm256_set1_epi16(TINT_PIXEL_MAX as i16);
+            let mut sums = vec![[zero; 2]; width / 16];
+            for y in 0..height / 16 * 16 {
+                let row = pixels.as_ptr().add(y * width * channels);
+                let mut over = zero;
+                for (x, sums) in sums.iter_mut().enumerate() {
+                    let [r, g, b] = planes_16(row.add(x * 16 * channels), channels)
+                        .map(|plane| _mm256_cvtepu8_epi16(plane));
+                    let bin = |rg: __m256i, b: __m256i| {
+                        let sum = _mm256_add_epi32(
+                            _mm256_madd_epi16(rg, red_green),
+                            _mm256_and_si256(rg, green_only),
+                        );
+                        let sum = _mm256_add_epi32(sum, _mm256_madd_epi16(b, blue));
+                        _mm256_srli_epi32::<20>(_mm256_add_epi32(sum, round))
+                    };
+                    let bins = _mm256_packs_epi32(
+                        bin(_mm256_unpacklo_epi16(r, g), _mm256_unpacklo_epi16(b, zero)),
+                        bin(_mm256_unpackhi_epi16(r, g), _mm256_unpackhi_epi16(b, zero)),
+                    );
+                    let bins = _mm_packus_epi16(
+                        _mm256_castsi256_si128(bins),
+                        _mm256_extracti128_si256::<1>(bins),
+                    );
+                    for ((sum, tint), side) in sums.iter_mut().zip(tint).zip([r, b]) {
+                        let expected = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(tint, bins));
+                        let offset = _mm256_sub_epi16(_mm256_sub_epi16(side, g), expected);
+                        over = _mm256_or_si256(
+                            over,
+                            _mm256_cmpgt_epi16(_mm256_abs_epi16(offset), limit),
+                        );
+                        *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(offset, ones));
+                    }
+                }
+                if _mm256_testz_si256(over, over) == 0 {
+                    return false;
+                }
+                if y % 16 == 15 {
+                    for sum in sums.as_flattened_mut() {
+                        let mut lanes = [0i32; 8];
+                        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), *sum);
+                        if lanes.iter().sum::<i32>().abs() > TINT_BLOCK_LIMIT {
+                            return false;
+                        }
+                        *sum = zero;
+                    }
+                }
+            }
+            true
         }
     }
 
