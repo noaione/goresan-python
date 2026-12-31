@@ -11,6 +11,7 @@ rust-version.workspace = true
 description = "A collection of library for processing manga pages"
 
 [features]
+default = ["fma"]
 vulkan = ["dep:goresan-vulkan"]
 fma = ["mangacolor/fma"]
 
@@ -20,7 +21,7 @@ thiserror.workspace = true
 
 mangafilters.workspace = true
 mangaspreads = { path = "../mangaspreads" }
-mangacolor = { path = "../mangacolor" }
+mangacolor = { path = "../mangacolor", default-features = false }
 unsize = { path = "../unsize" }
 goresan-vulkan = { path = "../goresan-vulkan", optional = true }
 
