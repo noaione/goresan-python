@@ -300,16 +300,9 @@ struct ResBlock {
     pointwise: Dense,
 }
 
-/// Accumulate one freshly-computed row into an `avg_pool` output buffer,
-/// scaling by `1 / (size * size)` when the last row of a pool band finishes.
-fn avg_pool_row_accum(row: &[f32], y: usize, size: usize, channels: usize, out: &mut [f32]) {
-    let pooled_y = y / size;
-    let row_out_len = (row.len() / channels / size) * channels;
-    let dst = &mut out[pooled_y * row_out_len..(pooled_y + 1) * row_out_len];
-    if y.is_multiple_of(size) {
-        dst.fill(0.0);
-    }
-    for (out_px, chunk) in dst
+/// Add every `size` pixels of `row` to one pixel of `out`.
+fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32]) {
+    for (out_px, chunk) in out
         .chunks_exact_mut(channels)
         .zip(row.chunks_exact(size * channels))
     {
@@ -319,6 +312,18 @@ fn avg_pool_row_accum(row: &[f32], y: usize, size: usize, channels: usize, out: 
             }
         }
     }
+}
+
+/// Accumulate one freshly-computed row into an `avg_pool` output buffer,
+/// scaling by `1 / (size * size)` when the last row of a pool band finishes.
+fn avg_pool_row_accum(row: &[f32], y: usize, size: usize, channels: usize, out: &mut [f32]) {
+    let pooled_y = y / size;
+    let row_out_len = (row.len() / channels / size) * channels;
+    let dst = &mut out[pooled_y * row_out_len..(pooled_y + 1) * row_out_len];
+    if y.is_multiple_of(size) {
+        dst.fill(0.0);
+    }
+    pool_row(row, size, channels, dst);
     if y % size == size - 1 {
         let weight = 1.0 / (size * size) as f32;
         for o in dst {
@@ -405,20 +410,29 @@ impl ResBlock {
 ///
 /// `fill` writes a row of the input and `emit` receives each row of the output.
 /// `rings` holds three rows of every block's input and one of the output, which
-/// is all that ever exists of the maps in between.
+/// is all that ever exists of the maps in between.  Output rows in `known` are
+/// not emitted, nor is anything computed that only they need.
 fn stream_blocks(
     blocks: &[ResBlock],
     side: usize,
     rings: &mut [Vec<f32>],
     dw_row: &mut [f32],
+    known: Range<usize>,
     mut fill: impl FnMut(usize, &mut [f32]),
     emit: &mut dyn FnMut(usize, &[f32]),
 ) {
     let row_len = side * blocks[0].scale.len();
     for y in 0..side {
-        fill(y, &mut rings[0][y % 3 * row_len..][..row_len]);
-        advance(blocks, side, rings, &mut dw_row[..row_len], y, emit);
+        if !needless(&known, y, blocks.len()) {
+            fill(y, &mut rings[0][y % 3 * row_len..][..row_len]);
+        }
+        advance(blocks, side, rings, &mut dw_row[..row_len], &known, y, emit);
     }
+}
+
+/// Whether row `y` is only read, through `later` more blocks, by known rows.
+fn needless(known: &Range<usize>, y: usize, later: usize) -> bool {
+    y >= known.start + later && y + later < known.end
 }
 
 /// Run every row that became ready once row `y` of `rings[0]` was written.
@@ -427,6 +441,7 @@ fn advance(
     side: usize,
     rings: &mut [Vec<f32>],
     dw_row: &mut [f32],
+    known: &Range<usize>,
     y: usize,
     emit: &mut dyn FnMut(usize, &[f32]),
 ) {
@@ -437,11 +452,14 @@ fn advance(
     emit_ring_ready(ring, row_len, y, side, |y, top, mid, bot| {
         let slot = if later.is_empty() { 0 } else { y % 3 * row_len };
         let out = &mut rings[0][slot..slot + row_len];
-        block.apply_row(top, mid, bot, side, dw_row, out);
-        if later.is_empty() {
+        let needless = needless(known, y, later.len());
+        if !needless {
+            block.apply_row(top, mid, bot, side, dw_row, out);
+        }
+        if !later.is_empty() {
+            advance(later, side, rings, dw_row, known, y, emit);
+        } else if !needless {
             emit(y, out);
-        } else {
-            advance(later, side, rings, dw_row, y, emit);
         }
     });
 }
@@ -613,6 +631,38 @@ impl Scratch {
     }
 }
 
+/// Statistics of `avx8`'s final map over the rows a tile shares with the one
+/// below it.  Two 3x3 convolutions blur two rows at each edge of a tile, so of
+/// the twelve shared rows of blocks, eight come out the same in both.
+#[derive(Clone)]
+pub(super) struct SharedRows {
+    max: [f32; 16],
+    sum: [f32; 16],
+    /// Sums over the 4x4 cells of the lower tile's first three rows of cells.
+    cells: [f32; 3 * 16 * 16],
+}
+
+impl SharedRows {
+    /// Where the rows are in the lower tile.
+    const LOWER: Range<usize> = 2..10;
+    /// How much further down they are in the upper tile.
+    const SHIFT: usize = super::STRIDE / 4;
+
+    fn new() -> Self {
+        Self {
+            max: [f32::NEG_INFINITY; 16],
+            sum: [0.0; 16],
+            cells: [0.0; 3 * 16 * 16],
+        }
+    }
+
+    /// Add row `y` of the lower tile.
+    fn add(&mut self, y: usize, row: &[f32]) {
+        simd::max_sum_row(row, &mut self.max, &mut self.sum);
+        pool_row(row, 4, 16, &mut self.cells[y / 4 * 16 * 16..][..16 * 16]);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Avx8 {
     pub stem: Stem,
@@ -629,10 +679,13 @@ impl Avx8 {
         })
     }
 
+    /// `shared` holds the rows known from the tile above, if any, and is left
+    /// with those of this tile.
     pub(super) fn eval(
         &self,
         tile: &Tile<'_>,
         moments: &Moments,
+        shared: &mut Option<SharedRows>,
         scratch: &mut Scratch,
         out: &mut [f32],
     ) {
@@ -650,19 +703,46 @@ impl Avx8 {
             }
         }
 
+        middle.fill(0.0);
         let mut max0 = [f32::NEG_INFINITY; 16];
         let mut sum0 = [0.0f32; 16];
+        // The shared rows are always summed on their own, so reusing them does
+        // not change the rounding.
+        let above = shared.take();
+        let known = above.as_ref().map_or(0..0, |_| SharedRows::LOWER);
+        let mut upper = above.unwrap_or_else(SharedRows::new);
+        let below = shared.insert(SharedRows::new());
         stream_blocks(
             &self.blocks,
             TILE_BLOCKS,
             rings,
             dw_row,
+            known,
             |y, row| row.copy_from_slice(tile[y].avx8),
             &mut |y, row| {
+                if SharedRows::LOWER.contains(&y) {
+                    upper.add(y, row);
+                    return;
+                }
                 simd::max_sum_row(row, &mut max0, &mut sum0);
-                avg_pool_row_accum(row, y, 4, 16, middle);
+                pool_row(row, 4, 16, &mut middle[y / 4 * 16 * 16..][..16 * 16]);
+                if let Some(y) = y.checked_sub(SharedRows::SHIFT)
+                    && SharedRows::LOWER.contains(&y)
+                {
+                    below.add(y, row);
+                }
             },
         );
+        for (sum, shared) in middle.iter_mut().zip(&upper.cells) {
+            *sum += shared;
+        }
+        for sum in &mut *middle {
+            *sum *= 1.0 / 16.0;
+        }
+        for i in 0..16 {
+            max0[i] = max0[i].max(upper.max[i]);
+            sum0[i] += upper.sum[i];
+        }
         let mean0 = sum0.map(|s| s * CELL_WEIGHT);
         avg_pool(middle, 16, 4, 16, coarse);
 
@@ -776,6 +856,7 @@ impl Turbo {
             TILE_BLOCKS,
             rings,
             dw_row,
+            0..0,
             |y, row| {
                 for (facts, input) in tile[y].facts.iter().zip(in_row.as_chunks_mut::<10>().0) {
                     input[..9].copy_from_slice(&facts.scaled()[..9]);
@@ -863,6 +944,7 @@ impl Stage {
             side,
             rings,
             dw_row,
+            0..0,
             fill,
             &mut |y, row| {
                 simd::max_sum_row(row, &mut max, &mut sum);

@@ -23,7 +23,8 @@ mod gray;
 mod simd;
 
 use backbones::{
-    Avx8, Blocks, Head, Moments, Scratch, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,
+    Avx8, Blocks, Head, Moments, Scratch, SharedRows, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS,
+    Tile, Turbo,
 };
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
@@ -228,6 +229,8 @@ struct Session {
     tile: Blocks,
     above: Blocks,
     below: Blocks,
+    /// See [`SharedRows`], per tile column.
+    shared: Vec<Option<SharedRows>>,
     scratch: Scratch,
     solids: HashMap<[u8; 3], [f32; VECTOR]>,
 }
@@ -238,6 +241,7 @@ impl Session {
             tile: Blocks::default(),
             above: Blocks::default(),
             below: Blocks::default(),
+            shared: Vec::new(),
             scratch: Scratch::new(),
             solids: HashMap::new(),
         }
@@ -266,9 +270,12 @@ fn tile_vectors_with(
         tile,
         above,
         below,
+        shared,
         scratch,
         solids,
     } = session;
+    shared.clear();
+    shared.resize(columns.len(), None);
     solids.clear();
     tile.resize(TILE_CELLS);
 
@@ -280,6 +287,9 @@ fn tile_vectors_with(
         let top = shared_blocks(&rows, row);
         let bottom = shared_blocks(&rows, row + 1);
         std::mem::swap(above, below);
+        if row > 0 && y - rows[row - 1] != STRIDE {
+            shared.fill(None);
+        }
         below.resize(columns.len() * bottom * TILE_BLOCKS);
         for (column, &x) in columns.iter().enumerate() {
             let left = shared_blocks(&columns, column);
@@ -297,11 +307,16 @@ fn tile_vectors_with(
                 TILE_CELLS - bottom * TILE_BLOCKS..TILE_CELLS,
             );
             let tile = tile.tile();
+            let shared = &mut shared[column];
             let vector = match solid_color(&tile) {
-                Some(color) => *solids
-                    .entry(color)
-                    .or_insert_with(|| tile_vector(model, &tile, scratch)),
-                None => tile_vector(model, &tile, scratch),
+                Some(color) => {
+                    // An answer from the map leaves nothing to share.
+                    *shared = None;
+                    *solids
+                        .entry(color)
+                        .or_insert_with(|| tile_vector(model, &tile, &mut None, scratch))
+                }
+                None => tile_vector(model, &tile, shared, scratch),
             };
             vectors.push(vector);
         }
@@ -334,11 +349,18 @@ fn solid_color(tile: &Tile<'_>) -> Option<[u8; 3]> {
     })
 }
 
-fn tile_vector(model: &OgsoxV2Model, tile: &Tile<'_>, scratch: &mut Scratch) -> [f32; VECTOR] {
+fn tile_vector(
+    model: &OgsoxV2Model,
+    tile: &Tile<'_>,
+    shared: &mut Option<SharedRows>,
+    scratch: &mut Scratch,
+) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
     let moments = Moments::new(tile);
     // `struct_v2` last: its buffers push the tile out of the L2 cache.
-    model.avx8.eval(tile, &moments, scratch, &mut vector[98..]);
+    model
+        .avx8
+        .eval(tile, &moments, shared, scratch, &mut vector[98..]);
     model
         .turbo
         .eval(tile, &moments, scratch, &mut vector[33..98]);
@@ -438,7 +460,7 @@ mod tests {
                         let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
                         stem_row(&model, &page, (x, y + dy * BLOCK), &mut tile, slots);
                     }
-                    expected.push(tile_vector(&model, &tile.tile(), &mut scratch));
+                    expected.push(tile_vector(&model, &tile.tile(), &mut None, &mut scratch));
                 }
             }
             assert_eq!(tile_vectors(&model, &page), expected, "{width}x{height}");
