@@ -1627,3 +1627,66 @@ pub(super) fn high_pass_row(
         out[i] = (count * here[i + 3] - sum).abs() * (36 / count);
     }
 }
+
+/// `e^x` with a relative error below 4e-7, for `x` clamped to `-87.3..=88`.
+/// No fused multiply-add, so the `fma` feature does not change the answer.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn exp(x: __m256) -> __m256 {
+    let x = _mm256_min_ps(
+        _mm256_max_ps(x, _mm256_set1_ps(-87.3)),
+        _mm256_set1_ps(88.0),
+    );
+    let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        x,
+        _mm256_set1_ps(std::f32::consts::LOG2_E),
+    ));
+    // ln 2 in two parts, of which `k` times the first is exact.
+    let r = _mm256_sub_ps(x, _mm256_mul_ps(k, _mm256_set1_ps(0.693_145_75)));
+    let r = _mm256_sub_ps(r, _mm256_mul_ps(k, _mm256_set1_ps(1.428_606_8e-6)));
+    let mut p = _mm256_set1_ps(1.0 / 720.0);
+    for factor in [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+        p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(factor));
+    }
+    let bits = _mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127));
+    _mm256_mul_ps(p, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(bits)))
+}
+
+/// See [`super::silu_in_place`].
+#[target_feature(enable = "avx2")]
+pub(super) fn silu_in_place(values: &mut [[f32; 8]]) {
+    let sign = _mm256_set1_ps(-0.0);
+    for values in values {
+        // SAFETY: `values` is as wide as the vector.
+        unsafe {
+            let x = _mm256_loadu_ps(values.as_ptr());
+            let below = _mm256_add_ps(_mm256_set1_ps(1.0), exp(_mm256_xor_ps(x, sign)));
+            _mm256_storeu_ps(values.as_mut_ptr(), _mm256_div_ps(x, below));
+        }
+    }
+}
+
+/// See [`super::add_exp_row`].
+#[target_feature(enable = "avx2")]
+pub(super) fn add_exp_row(row: &[f32], alpha: &[f32], extreme: &[f32], sum: &mut [f32]) {
+    let add = |row: &[f32; 8], alpha: &[f32; 8], extreme: &[f32; 8], sum: &mut [f32; 8]| {
+        // SAFETY: every array is as wide as the vector.
+        unsafe {
+            let load = |from: &[f32; 8]| _mm256_loadu_ps(from.as_ptr());
+            let distance = _mm256_sub_ps(load(row), load(extreme));
+            let power = exp(_mm256_mul_ps(load(alpha), distance));
+            _mm256_storeu_ps(sum.as_mut_ptr(), _mm256_add_ps(load(sum), power));
+        }
+    };
+    let (row, row_end) = row.as_chunks::<8>();
+    let (alpha, alpha_end) = alpha.as_chunks::<8>();
+    let (extreme, extreme_end) = extreme.as_chunks::<8>();
+    let (sum, sum_end) = sum.as_chunks_mut::<8>();
+    for (((row, alpha), extreme), sum) in row.iter().zip(alpha).zip(extreme).zip(sum) {
+        add(row, alpha, extreme, sum);
+    }
+    let pad = |end: &[f32]| std::array::from_fn(|i| end.get(i).copied().unwrap_or(0.0));
+    let mut last = pad(sum_end);
+    add(&pad(row_end), &pad(alpha_end), &pad(extreme_end), &mut last);
+    sum_end.copy_from_slice(&last[..sum_end.len()]);
+}

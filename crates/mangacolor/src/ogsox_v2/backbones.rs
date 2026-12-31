@@ -827,12 +827,6 @@ pub(super) fn top_mean_scalar<const C: usize, const K: usize>(data: &[f32]) -> [
     std::array::from_fn(|c| top.iter().map(|rank| rank[c]).sum::<f32>() / K as f32)
 }
 
-fn silu_in_place(values: &mut [f32]) {
-    for value in values {
-        *value /= 1.0 + (-*value).exp();
-    }
-}
-
 pub(super) fn soft_clamp(value: f32, limit: f32) -> f32 {
     limit * value / (value.abs() + limit)
 }
@@ -863,7 +857,7 @@ impl Projection {
         let normalized = &mut normalized_buf[..features.len()];
         self.norm_in.apply(features, normalized);
         let mut hidden: [f32; 128] = self.hidden.eval(normalized);
-        silu_in_place(&mut hidden);
+        simd::silu_in_place(&mut hidden);
         let embedding: [f32; 32] = self.norm_out.eval(&self.embed.eval::<32>(&hidden));
         let embedding = embedding.map(|value| soft_clamp(value, 5.0));
         let [logit] = self.logit.eval(&embedding);
@@ -1231,7 +1225,7 @@ impl Turbo {
         self.spatial_norm.apply(&spatial, &mut fused[..264]);
         self.global_norm.apply(&global, &mut fused[264..]);
         let mut embedding: [f32; 64] = self.fuse.eval(&fused);
-        silu_in_place(&mut embedding);
+        simd::silu_in_place(&mut embedding);
         let (out, logit) = out.split_at_mut(64);
         self.fuse_norm.apply(&embedding, out);
         self.logit.apply(out, logit);
@@ -1541,7 +1535,7 @@ impl StructV2 {
         film_in[96..108].copy_from_slice(&context);
         let normalized: [f32; 108] = self.film_norm.eval(&film_in);
         let mut hidden: [f32; 64] = self.film_hidden.eval(&normalized);
-        silu_in_place(&mut hidden);
+        simd::silu_in_place(&mut hidden);
         let mut film: [f32; 96] = self.film.eval(&hidden);
         tanh_in_place(&mut film);
 
@@ -1763,14 +1757,18 @@ impl Head {
                     raw += z * fold.weight[2 * VECTOR + d];
                 }
             } else {
+                let scales = &fold.scale[START..][..LEN];
+                let alpha: [f32; LEN] = std::array::from_fn(|ld| 2.0 * scales[ld]);
+                let extreme: [f32; LEN] = std::array::from_fn(|ld| {
+                    if scales[ld] >= 0.0 {
+                        p_max[ld]
+                    } else {
+                        p_min[ld]
+                    }
+                });
                 let mut exp_sum = [0.0f32; LEN];
                 for tile in tiles {
-                    for (ld, sum) in exp_sum.iter_mut().enumerate() {
-                        let d = START + ld;
-                        let scale = fold.scale[d];
-                        let extreme = if scale >= 0.0 { p_max[ld] } else { p_min[ld] };
-                        *sum += (2.0 * scale * (tile[d] - extreme)).exp();
-                    }
+                    simd::add_exp_row(&tile[START..][..LEN], &alpha, &extreme, &mut exp_sum);
                 }
                 for (ld, &mean) in p_mean.iter().enumerate() {
                     let d = START + ld;

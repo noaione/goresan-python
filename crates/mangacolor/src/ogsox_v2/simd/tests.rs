@@ -995,3 +995,39 @@ fn struct_inputs_match_scalar_bit_for_bit() {
         assert_eq!(got, want, "round {round}");
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn exp_kernels_match_scalar() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let mut rng = Stream(0x5851_f42d_4c95_7f2d);
+    // Every size the silu sees, from beyond the clamp to around zero.
+    let mut got: Vec<f32> = [0.01, 1.0, 10.0, 60.0]
+        .iter()
+        .flat_map(|scale| rng.vec(2048).into_iter().map(move |v| v * scale))
+        .collect();
+    let want: Vec<f32> = got.iter().map(|v| v / (1.0 + (-v).exp())).collect();
+    silu_in_place(&mut got);
+    for (got, want) in got.iter().zip(&want) {
+        let tolerance = want.abs() * 4e-7 + 1e-30;
+        assert!((got - want).abs() <= tolerance, "{got} is not {want}");
+    }
+
+    // The lengths of the turbo part and of a whole vector.
+    for len in [65, VECTOR] {
+        let (row, alpha) = (rng.vec(len), rng.vec(len));
+        let extreme: Vec<f32> = alpha.iter().map(|a| 3.0f32.copysign(*a)).collect();
+        let mut got = vec![0.5; len];
+        add_exp_row(&row, &alpha, &extreme, &mut got);
+        for i in 0..len {
+            let want = 0.5 + (alpha[i] * (row[i] - extreme[i])).exp();
+            assert!(
+                (got[i] - want).abs() <= 4e-7,
+                "{len} {i}: {} {want}",
+                got[i]
+            );
+        }
+    }
+}

@@ -791,11 +791,36 @@ pub(super) fn head_lse_exp_sum(
     {
         out.fill(0.0);
         for p in patches {
-            for d in 0..VECTOR {
-                let arg = (alpha[d] * (p[d] - x_ext[d])).min(0.0);
-                out[d] += arg.exp();
-            }
+            add_exp_row(p, alpha, x_ext, out);
         }
+    }
+}
+
+/// Add `e^(alpha * (row - extreme))` to `sum`, no power being above zero.
+pub(super) fn add_exp_row(row: &[f32], alpha: &[f32], extreme: &[f32], sum: &mut [f32]) {
+    assert_eq!([row.len(), alpha.len(), extreme.len()], [sum.len(); 3]);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected.
+        unsafe { avx2::add_exp_row(row, alpha, extreme, sum) };
+        return;
+    }
+    for d in 0..sum.len() {
+        sum[d] += (alpha[d] * (row[d] - extreme[d])).min(0.0).exp();
+    }
+}
+
+pub(super) fn silu_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2")
+        && let (values, []) = values.as_chunks_mut::<8>()
+    {
+        // SAFETY: AVX2 was detected.
+        unsafe { avx2::silu_in_place(values) };
+        return;
+    }
+    for value in values {
+        *value /= 1.0 + (-*value).exp();
     }
 }
 
