@@ -538,7 +538,8 @@ fn fill_repeated_columns_i16(row: &mut [i16], channels: usize, repeats: u64) {
 
 #[inline]
 fn round_to_i16(value: f32) -> i16 {
-    value.round().clamp(-32_767.0, 32_767.0) as i16
+    // `f32::round` is a library call on baseline x86-64.
+    (value + 0.5f32.copysign(value)).clamp(-32_767.0, 32_767.0) as i16
 }
 
 impl ResBlock {
@@ -584,7 +585,10 @@ impl ResBlock {
                 repeats,
                 dw_row,
             );
-            fill_repeats::<C>(dw_row, repeats);
+            // Only a scan for the range would read the repeated columns.
+            if bounds.is_none() {
+                fill_repeats::<C>(dw_row, repeats);
+            }
             if simd::conv_relu_residual_i8_with_bounds(
                 dw_row,
                 &self.pointwise_bias_folded,

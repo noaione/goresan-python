@@ -5,13 +5,12 @@ pub(crate) const QUANT_OFF_SAFE_MAX: f32 = 1_048_576.0;
 /// Most elements in one row of at most 64 blocks of 48 channels.
 pub(crate) const Q_STACK_CAP: usize = 64 * 48;
 
-/// Symmetric per-output-channel `i8` weights pre-packed for `dotprod` /
-/// AVX-VNNI 1x1 convolutions.  Entries of `weight` are `(c_in, c_out)`.
+/// Symmetric per-output-channel `i8` weights pre-packed for four-input dot
+/// products (`dotprod`, `vpmaddubsw`, `vpdpbusd`).  Entries of `weight` are
+/// `(c_in, c_out)`.
 #[derive(Debug, Clone)]
 pub(crate) struct QuantI8 {
     pub(crate) w_packed: Box<[i8]>,
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) w_i16: Box<[i16]>,
     pub(crate) w_scale: Box<[f32]>,
     pub(crate) w_col_sum_scaled: Box<[f32]>,
 }
@@ -29,6 +28,16 @@ impl QuantI8 {
             let mut amax = 0.0f32;
             for ci in 0..c_in {
                 amax = amax.max(weight[ci * c_out + co].abs());
+            }
+            // `vpmaddubsw` adds two `u8 * i8` products in an `i16`.  Weights of
+            // one sign that add up to at most 127 before rounding are at most
+            // 128 after it, and 255 * 128 still fits.
+            #[cfg(target_arch = "x86_64")]
+            for ci in (0..c_in).step_by(2) {
+                let pair = [ci, ci + 1].map(|ci| weight[ci * c_out + co]);
+                amax = amax
+                    .max(pair.iter().map(|w| w.max(0.0)).sum())
+                    .max(pair.iter().map(|w| (-w).max(0.0)).sum());
             }
             if amax > 0.0 {
                 let sc = amax / 127.0;
@@ -60,35 +69,49 @@ impl QuantI8 {
                 }
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        let mut packed_i16 = vec![0i16; len];
-        #[cfg(target_arch = "x86_64")]
-        {
-            let n_pairs = c_in / 2;
-            let n_j8 = c_out / 8;
-            for kp in 0..n_pairs {
-                for j in 0..n_j8 {
-                    let base = (kp * n_j8 + j) * 16;
-                    for lane in 0..8 {
-                        let co = j * 8 + lane;
-                        packed_i16[base + lane * 2] = i16::from(q[(2 * kp) * c_out + co]);
-                        packed_i16[base + lane * 2 + 1] = i16::from(q[(2 * kp + 1) * c_out + co]);
-                    }
-                }
-            }
-        }
         Self {
             w_packed: packed.into_boxed_slice(),
-            #[cfg(target_arch = "x86_64")]
-            w_i16: packed_i16.into_boxed_slice(),
             w_scale: scale.into_boxed_slice(),
             w_col_sum_scaled: col_sum_scaled.into_boxed_slice(),
         }
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_fma() -> bool {
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+}
+
+/// 256-bit VNNI, which some CPUs without AVX-VNNI have through AVX-512.
+#[cfg(target_arch = "x86_64")]
+fn has_avx512_vnni() -> bool {
+    std::is_x86_feature_detected!("avx512vnni") && std::is_x86_feature_detected!("avx512vl")
+}
+
+/// Whether [`Mode::Fast`](super::super::backbones::Mode) quantizes here, so
+/// that borderline scores need the exact kernels.
+pub(crate) fn fast_mode_is_quantized() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return has_avx2_fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    cfg!(target_arch = "aarch64")
+}
+
+/// The fastest `u8 x i8` kernel for a shape.  They agree bit for bit.
+#[cfg(target_arch = "x86_64")]
+macro_rules! conv_u8i8 {
+    ($($shape:literal),*) => {
+        if has_avx512_vnni() {
+            super::avx2::conv_relu_u8i8_vnni::<$($shape),*>
+        } else {
+            super::avx2::conv_relu_u8i8::<$($shape),*>
+        }
+    };
+}
+
 /// `out = skip + scale * relu(bias + quant(input) * pw_q)` over one row,
-/// with optional already-known row min/max (fused into depthwise). Returns
+/// with optional already-known row min/max (fused into depthwise), without
+/// which `input` must be filled in for the columns in `repeats` too. Returns
 /// `false` when no INT8 kernel handled the row and the caller should use exact
 /// float32 instead.
 #[allow(clippy::too_many_arguments)]
@@ -109,14 +132,10 @@ pub(crate) fn conv_relu_residual_i8_with_bounds(
     assert_eq!(input.len(), count * channels);
     assert_eq!(out.len(), count * channels);
     assert_eq!(quant.w_packed.len(), channels * channels);
-    #[cfg(target_arch = "x86_64")]
-    assert_eq!(quant.w_i16.len(), channels * channels);
     assert_eq!(quant.w_scale.len(), channels);
     assert_eq!(quant.w_col_sum_scaled.len(), channels);
     let refs = QuantRefs {
         w_packed: &quant.w_packed,
-        #[cfg(target_arch = "x86_64")]
-        w_x86: &quant.w_i16,
         w_scale: &quant.w_scale,
         w_col_sum_scaled: &quant.w_col_sum_scaled,
     };
@@ -142,26 +161,16 @@ pub(crate) fn conv_relu_residual_i8_with_bounds(
         };
     }
     #[cfg(target_arch = "x86_64")]
-    if matches!(channels, 16 | 24 | 32 | 48)
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
-    {
-        // SAFETY: AVX2+FMA were detected and slice lengths were checked above.
+    if has_avx2_fma() {
+        let residual = [skip, scale];
+        // SAFETY: the features were detected and slice lengths were checked above.
         return unsafe {
             match channels {
-                16 => super::avx2::conv_relu_residual_i8::<2, 4>(
-                    input, bias, skip, scale, repeats, refs, bounds, out,
-                ),
-                24 => super::avx2::conv_relu_residual_i8::<3, 2>(
-                    input, bias, skip, scale, repeats, refs, bounds, out,
-                ),
-                32 => super::avx2::conv_relu_residual_i8::<4, 2>(
-                    input, bias, skip, scale, repeats, refs, bounds, out,
-                ),
-                48 => super::avx2::conv_relu_residual_i8::<6, 2>(
-                    input, bias, skip, scale, repeats, refs, bounds, out,
-                ),
-                _ => unreachable!(),
+                16 => conv_u8i8!(4, 2, 4, true)(input, bias, residual, repeats, refs, bounds, out),
+                24 => conv_u8i8!(6, 3, 3, true)(input, bias, residual, repeats, refs, bounds, out),
+                32 => conv_u8i8!(8, 4, 2, true)(input, bias, residual, repeats, refs, bounds, out),
+                48 => conv_u8i8!(12, 6, 2, true)(input, bias, residual, repeats, refs, bounds, out),
+                _ => false,
             }
         };
     }
@@ -177,6 +186,10 @@ pub(crate) const I16_QMAX: f32 = 8191.0;
 #[derive(Debug, Clone)]
 pub(crate) struct QuantI16 {
     pub(crate) w: Box<[i16]>,
+    /// `w` with each two inputs side by side, as `vpmaddwd` reads them, and a
+    /// zero beside an odd last one.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) w_pairs: Box<[i16]>,
     pub(crate) w_scale: Box<[f32]>,
 }
 
@@ -204,6 +217,14 @@ impl QuantI16 {
             }
         }
         Self {
+            #[cfg(target_arch = "x86_64")]
+            w_pairs: (0..c_in.next_multiple_of(2) * c_out)
+                .map(|i| {
+                    let ci = i / (2 * c_out) * 2 + i % 2;
+                    let co = i % (2 * c_out) / 2;
+                    w.get(ci * c_out + co).copied().unwrap_or(0)
+                })
+                .collect(),
             w: w.into_boxed_slice(),
             w_scale: w_scale.into_boxed_slice(),
         }
@@ -330,6 +351,21 @@ pub(crate) fn conv_relu_i16_prequant(
             }
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        use super::avx2::{conv_relu_i16_prequant as avx2, conv_relu_i16_prequant_vnni as vnni};
+        // SAFETY: the features were detected and slice lengths were checked above.
+        unsafe {
+            match (c_in, c_out, has_avx512_vnni()) {
+                (10, 24, true) => vnni::<10, 3, 4>(q_in, bias, repeats, quant, out),
+                (10, 24, false) => avx2::<10, 3, 4>(q_in, bias, repeats, quant, out),
+                (29, 16, true) => vnni::<29, 2, 4>(q_in, bias, repeats, quant, out),
+                (29, 16, false) => avx2::<29, 2, 4>(q_in, bias, repeats, quant, out),
+                _ => return false,
+            }
+        }
+        return true;
+    }
     #[allow(unreachable_code)]
     false
 }
@@ -351,8 +387,6 @@ pub(crate) fn conv_relu_i8(
     assert_eq!(input.len(), count * c_in);
     let refs = QuantRefs {
         w_packed: &quant.w_packed,
-        #[cfg(target_arch = "x86_64")]
-        w_x86: &quant.w_i16,
         w_scale: &quant.w_scale,
         w_col_sum_scaled: &quant.w_col_sum_scaled,
     };
@@ -368,6 +402,19 @@ pub(crate) fn conv_relu_i8(
             }
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        let none = super::NO_RESIDUAL;
+        // SAFETY: the features were detected and slice lengths were checked above.
+        return unsafe {
+            match (c_in, c_out) {
+                (16, 24) => conv_u8i8!(4, 3, 4, false)(input, bias, none, repeats, refs, None, out),
+                (24, 32) => conv_u8i8!(6, 4, 3, false)(input, bias, none, repeats, refs, None, out),
+                (32, 48) => conv_u8i8!(8, 6, 2, false)(input, bias, none, repeats, refs, None, out),
+                _ => false,
+            }
+        };
+    }
     let _ = refs;
     false
 }
@@ -375,8 +422,6 @@ pub(crate) fn conv_relu_i8(
 #[derive(Clone, Copy)]
 pub(crate) struct QuantRefs<'a> {
     pub w_packed: &'a [i8],
-    #[cfg(target_arch = "x86_64")]
-    pub w_x86: &'a [i16],
     pub w_scale: &'a [f32],
     pub w_col_sum_scaled: &'a [f32],
 }

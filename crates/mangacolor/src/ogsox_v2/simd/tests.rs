@@ -89,9 +89,10 @@ fn conv_relu_residual_i8_tracks_float32() {
                 .into_iter()
                 .map(|v| v / 3.0)
                 .collect::<Vec<_>>();
-            // A few repeated columns so the sparse-column path is exercised.
+            // A few repeated columns, the last among them, so the
+            // sparse-column path is exercised.
             let repeats = if pixels >= 7 {
-                (1u64 << 2) | (1u64 << 4) | (1u64 << 5)
+                0b11_0100 | !0u64 << (pixels - 1)
             } else {
                 0
             };
@@ -789,6 +790,98 @@ fn integer_row_sums_and_high_pass_match_scalar() {
                 inside
             };
             assert_eq!(value, distance(i, count), "inside={inside} lane {i}");
+        }
+    }
+}
+
+/// `vpmaddubsw` saturates where `vpdpbusd` does not, unless the weights are
+/// packed for it.  Dispatch only ever runs one of them, so call both.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn u8i8_kernels_agree_and_never_saturate() {
+    use super::avx2::{conv_relu_u8i8, conv_relu_u8i8_vnni};
+    const PIXELS: usize = 7;
+    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+        return;
+    }
+    let vnni = is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl");
+    let mut rng = Stream(0x0bad_cafe_dead_beef);
+    let random = rng.vec(24 * 32);
+    // Pairs of equal weights use the whole bound: 64 + 64 = 128.
+    for (label, w) in [
+        ("random", random),
+        ("ones", vec![1.0; 24 * 32]),
+        ("minus ones", vec![-1.0; 24 * 32]),
+    ] {
+        // Mostly the largest quantized input, 255.
+        let x: Vec<f32> = (0..PIXELS * 24)
+            .map(|i| if i % 11 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        // Large enough that no output is cut off at zero.
+        let b = vec![100.0; 32];
+        let quant = QuantI8::from_weight_io(&w, 24, 32);
+        let refs = QuantRefs {
+            w_packed: &quant.w_packed,
+            w_scale: &quant.w_scale,
+            w_col_sum_scaled: &quant.w_col_sum_scaled,
+        };
+        let mut want = vec![0.0; PIXELS * 32];
+        conv_relu_scalar(&x, &w, 32, 24, &b, 0, &mut want);
+        let mut got = vec![0.0; PIXELS * 32];
+        // SAFETY: the features were detected and every length fits the shape.
+        assert!(unsafe {
+            conv_relu_u8i8::<6, 4, 3, false>(&x, &b, NO_RESIDUAL, 0, refs, None, &mut got)
+        });
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (got - want).abs() < 0.3,
+                "{label} {i}: got {got} want {want}"
+            );
+        }
+        if vnni {
+            let mut other = vec![0.0; PIXELS * 32];
+            // SAFETY: as above, with AVX-512 VNNI and VL.
+            assert!(unsafe {
+                conv_relu_u8i8_vnni::<6, 4, 3, false>(
+                    &x,
+                    &b,
+                    NO_RESIDUAL,
+                    0,
+                    refs,
+                    None,
+                    &mut other,
+                )
+            });
+            assert_eq!(got, other, "{label}");
+        }
+    }
+}
+
+#[test]
+fn conv_relu_i16_prequant_matches_integer_reference() {
+    let mut rng = Stream(0x7777_1111_3333_9999);
+    for (inputs, outputs) in [(10usize, 24usize), (29, 16)] {
+        for pixels in [1usize, 3, 4, 9] {
+            let q: Vec<i16> = rng
+                .vec(pixels * inputs)
+                .into_iter()
+                .map(|v| (v * 2000.0) as i16)
+                .collect();
+            let w: Vec<f32> = rng.vec(inputs * outputs);
+            let b = rng.vec(outputs);
+            let quant = QuantI16::from_weight_io(&w, inputs, outputs);
+            let mut got = vec![0.0; pixels * outputs];
+            if !conv_relu_i16_prequant(&q, &b, 0, &quant, &mut got) {
+                continue;
+            }
+            for (i, &got) in got.iter().enumerate() {
+                let (p, co) = (i / outputs, i % outputs);
+                let sum: i32 = (0..inputs)
+                    .map(|k| i32::from(q[p * inputs + k]) * i32::from(quant.w[k * outputs + co]))
+                    .sum();
+                let want = (sum as f32).mul_add(quant.w_scale[co], b[co]).max(0.0);
+                assert_eq!(got, want, "{inputs}->{outputs} px={pixels} idx={i}");
+            }
         }
     }
 }

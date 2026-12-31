@@ -1,8 +1,9 @@
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
 
 use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
 use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
-use super::{Columns, is_low_chroma_scalar};
+use super::{Columns, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI16, QuantRefs, is_low_chroma_scalar};
 
 /// The shuffle that gathers `channel` of sixteen RGB pixels in one 128-bit
 /// lane from that lane's `chunk`-th 16 bytes; other bytes are zeroed.
@@ -1012,161 +1013,277 @@ pub(super) unsafe fn soft_clamp_row(
     }
 }
 
+/// Smallest and largest value of a row.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn quantize_row_i8_avx2(
-    input: &[f32],
-    n_elems: usize,
-    inv_scale: f32,
-    off: f32,
-    q_ptr: *mut i8,
-) {
-    unsafe {
-        let inv = _mm256_set1_ps(inv_scale);
-        let off_v = _mm256_set1_ps(off);
-        let v128 = _mm256_set1_epi32(128);
-        let mut i = 0usize;
-        while i + 8 <= n_elems {
-            let x = _mm256_loadu_ps(input.as_ptr().add(i));
-            let q = _mm256_sub_epi32(_mm256_cvtps_epi32(_mm256_fmadd_ps(x, inv, off_v)), v128);
-            let lo = _mm256_castsi256_si128(q);
-            let hi = _mm256_extracti128_si256::<1>(q);
-            let s16 = _mm_packs_epi32(lo, hi);
-            let s8 = _mm_packs_epi16(s16, s16);
-            std::ptr::write_unaligned(q_ptr.add(i).cast::<u64>(), _mm_cvtsi128_si64(s8) as u64);
-            i += 8;
+fn row_range(input: &[f32]) -> (f32, f32) {
+    let (chunks, tail) = input.as_chunks::<32>();
+    // Four of each, so that no step waits for the one before it.
+    let mut lows = [_mm256_set1_ps(f32::INFINITY); 4];
+    let mut highs = [_mm256_set1_ps(f32::NEG_INFINITY); 4];
+    for chunk in chunks {
+        for i in 0..4 {
+            // SAFETY: `chunk` is 32 floats long.
+            let v = unsafe { _mm256_loadu_ps(chunk.as_ptr().add(i * 8)) };
+            lows[i] = _mm256_min_ps(lows[i], v);
+            highs[i] = _mm256_max_ps(highs[i], v);
         }
-        while i < n_elems {
-            let q = (input[i].mul_add(inv_scale, off).round_ties_even() as i32 - 128)
-                .clamp(-128, 127) as i8;
-            *q_ptr.add(i) = q;
-            i += 1;
+    }
+    let [a, b, c, d] = lows;
+    let low = _mm256_min_ps(_mm256_min_ps(a, b), _mm256_min_ps(c, d));
+    let [a, b, c, d] = highs;
+    let high = _mm256_max_ps(_mm256_max_ps(a, b), _mm256_max_ps(c, d));
+    let mut lanes = [[0.0f32; 8]; 2];
+    // SAFETY: each half of `lanes` is eight floats long.
+    unsafe {
+        _mm256_storeu_ps(lanes[0].as_mut_ptr(), low);
+        _mm256_storeu_ps(lanes[1].as_mut_ptr(), high);
+    }
+    let low = lanes[0].iter().chain(tail).copied().reduce(f32::min);
+    let high = lanes[1].iter().chain(tail).copied().reduce(f32::max);
+    (low.unwrap_or(0.0), high.unwrap_or(0.0))
+}
+
+/// Quantize the columns of a row that are not in `repeats` to `u8` over the
+/// row's range, or `bounds` if known, and return `(scale, minimum)`.  Returns
+/// `None` when the range does not quantize.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn quantize_row_u8(
+    input: &[f32],
+    channels: usize,
+    repeats: u64,
+    bounds: Option<(f32, f32)>,
+    out: &mut [MaybeUninit<u8>],
+) -> Option<(f32, f32)> {
+    let out = out.get_mut(..input.len())?;
+    let (x_min, x_max) = bounds.unwrap_or_else(|| row_range(input));
+    let range = x_max - x_min;
+    let (scale, inv) = (range * (1.0 / 255.0), 255.0 / range);
+    let off = (-f64::from(x_min) * f64::from(inv)) as f32;
+    if !range.is_finite()
+        || range <= 0.0
+        || !inv.is_finite()
+        || scale <= 0.0
+        || !off.is_finite()
+        || off.abs() >= QUANT_OFF_SAFE_MAX
+    {
+        return None;
+    }
+    let mut fresh = Columns::new(input.len() / channels, repeats).0;
+    while fresh != 0 {
+        let from = fresh.trailing_zeros() as usize;
+        let run = (!(fresh >> from)).trailing_zeros() as usize;
+        let run = from * channels..(from + run) * channels;
+        quantize_u8(&input[run.clone()], inv, off, &mut out[run]);
+        // Carries through the run and clears it.
+        fresh &= fresh.wrapping_add(1 << from);
+    }
+    Some((scale, x_min))
+}
+
+/// `input * inv + off` as `u8`, for a multiple of eight values.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn quantize_u8(input: &[f32], inv: f32, off: f32, out: &mut [MaybeUninit<u8>]) {
+    let (inv, off) = (_mm256_set1_ps(inv), _mm256_set1_ps(off));
+    // The packs work within 128-bit lanes; this puts their dwords in order.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let (chunks, tail) = input.as_chunks::<32>();
+    let (out_chunks, out_tail) = out.as_chunks_mut::<32>();
+    for (chunk, out) in chunks.iter().zip(out_chunks) {
+        // SAFETY: `chunk` is 32 floats long and `out` 32 bytes.
+        unsafe {
+            let [a, b, c, d]: [__m256i; 4] = std::array::from_fn(|i| {
+                let v = _mm256_loadu_ps(chunk.as_ptr().add(i * 8));
+                _mm256_cvtps_epi32(_mm256_fmadd_ps(v, inv, off))
+            });
+            let packed = _mm256_packus_epi16(_mm256_packs_epi32(a, b), _mm256_packs_epi32(c, d));
+            let packed = _mm256_permutevar8x32_epi32(packed, order);
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), packed);
+        }
+    }
+    for (chunk, out) in tail
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(out_tail.as_chunks_mut::<8>().0)
+    {
+        // SAFETY: `chunk` is eight floats long and `out` eight bytes.
+        unsafe {
+            let v = _mm256_loadu_ps(chunk.as_ptr());
+            let q = _mm256_cvtps_epi32(_mm256_fmadd_ps(v, inv, off));
+            let q = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+            _mm_storel_epi64(out.as_mut_ptr().cast(), _mm_packus_epi16(q, q));
         }
     }
 }
 
-/// Exact AVX2 i16 pair dot product (`vpmaddwd`) fallback for the dynamic
-/// `u8 x i8` residual pointwise convolution when AVX-VNNI is unavailable.
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn conv_relu_residual_i8<const OUT_GROUPS: usize, const PIX: usize>(
-    input: &[f32],
-    bias: &[f32],
-    skip: &[f32],
-    scale: &[f32],
-    repeats: u64,
-    quant: super::quant::QuantRefs<'_>,
-    bounds: Option<(f32, f32)>,
-    out: &mut [f32],
-) -> bool {
-    let channels = scale.len();
-    let c_out = OUT_GROUPS * 8;
-    if channels != c_out {
-        return false;
-    }
-    let n_pixels = out.len() / c_out;
-    if n_pixels == 0 {
-        return true;
-    }
-    let n_elems = n_pixels * channels;
-    if n_elems > super::quant::Q_STACK_CAP {
-        return false;
-    }
-    let input = &input[..n_elems];
-    let (x_min, x_max) = match bounds {
-        Some(bounds) => bounds,
-        None => unsafe {
-            let mut vmin = _mm256_set1_ps(f32::INFINITY);
-            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-            let mut i = 0usize;
-            while i + 8 <= n_elems {
-                let v = _mm256_loadu_ps(input.as_ptr().add(i));
-                vmin = _mm256_min_ps(vmin, v);
-                vmax = _mm256_max_ps(vmax, v);
-                i += 8;
+macro_rules! define_conv_relu_u8i8 {
+    ($name:ident, $features:literal, $dot:expr) => {
+        /// `relu(bias + quant(input) * weight)` over one row for `IN4 * 4`
+        /// inputs and `OUT_VECS * 8` outputs, and with `RESIDUAL`
+        /// `skip + scale * relu(..)`.
+        ///
+        /// Returns `false`, with `out` untouched, when the row does not
+        /// quantize.
+        ///
+        /// # Safety
+        ///
+        /// Caller guarantees the required x86 features, `quant` packed for
+        /// these shapes, `bias.len() == OUT_VECS * 8`, `input` and `out` of
+        /// the same number of pixels, and if `RESIDUAL`, `skip.len() ==
+        /// out.len()` and `scale.len() == bias.len()`.
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $name<
+            const IN4: usize,
+            const OUT_VECS: usize,
+            const PIXELS: usize,
+            const RESIDUAL: bool,
+        >(
+            input: &[f32],
+            bias: &[f32],
+            [skip, scale]: [&[f32]; 2],
+            repeats: u64,
+            quant: QuantRefs<'_>,
+            bounds: Option<(f32, f32)>,
+            out: &mut [f32],
+        ) -> bool {
+            let (inputs, outputs) = (IN4 * 4, OUT_VECS * 8);
+            let mut row = [MaybeUninit::<u8>::uninit(); Q_STACK_CAP];
+            let Some((x_scale, x_min)) = quantize_row_u8(input, inputs, repeats, bounds, &mut row)
+            else {
+                return false;
+            };
+            let dot = $dot;
+            unsafe {
+                let load = |from: &[f32], g: usize| _mm256_loadu_ps(from.as_ptr().add(g * 8));
+                let x_scale = _mm256_set1_ps(x_scale);
+                let x_min = _mm256_set1_ps(x_min);
+                let sum_scale: [__m256; OUT_VECS] =
+                    std::array::from_fn(|g| _mm256_mul_ps(x_scale, load(quant.w_scale, g)));
+                let sum_bias: [__m256; OUT_VECS] = std::array::from_fn(|g| {
+                    _mm256_fmadd_ps(x_min, load(quant.w_col_sum_scaled, g), load(bias, g))
+                });
+                let zero = _mm256_setzero_ps();
+                let row = row.as_ptr().cast::<u8>();
+                let weight = quant.w_packed.as_ptr();
+                let mut columns = Columns::new(out.len() / outputs, repeats);
+                while let Some(at) = columns.next::<PIXELS>() {
+                    let mut acc = [[_mm256_setzero_si256(); OUT_VECS]; PIXELS];
+                    for k in 0..IN4 {
+                        let w = weight.add(k * 4 * outputs);
+                        for (&at, acc) in at.iter().zip(&mut acc) {
+                            let four = row.add(at * inputs + k * 4).cast::<i32>();
+                            let x = _mm256_set1_epi32(four.read_unaligned());
+                            for (g, acc) in acc.iter_mut().enumerate() {
+                                *acc = dot(*acc, x, _mm256_loadu_si256(w.add(g * 32).cast()));
+                            }
+                        }
+                    }
+                    for (at, acc) in at.into_iter().zip(acc) {
+                        for (g, acc) in acc.into_iter().enumerate() {
+                            let sum =
+                                _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), sum_scale[g], sum_bias[g]);
+                            let mut result = _mm256_max_ps(sum, zero);
+                            let at = at * outputs + g * 8;
+                            if RESIDUAL {
+                                let skip = _mm256_loadu_ps(skip.as_ptr().add(at));
+                                result = _mm256_fmadd_ps(load(scale, g), result, skip);
+                            }
+                            _mm256_storeu_ps(out.as_mut_ptr().add(at), result);
+                        }
+                    }
+                }
             }
-            let mut min_arr = [0.0f32; 8];
-            let mut max_arr = [0.0f32; 8];
-            _mm256_storeu_ps(min_arr.as_mut_ptr(), vmin);
-            _mm256_storeu_ps(max_arr.as_mut_ptr(), vmax);
-            let mut min = min_arr[0];
-            let mut max = max_arr[0];
-            for k in 1..8 {
-                min = min.min(min_arr[k]);
-                max = max.max(max_arr[k]);
-            }
-            while i < n_elems {
-                min = min.min(input[i]);
-                max = max.max(input[i]);
-                i += 1;
-            }
-            (min, max)
-        },
+            true
+        }
     };
-    let range = x_max - x_min;
-    if !x_min.is_finite() || !x_max.is_finite() || !range.is_finite() {
-        return false;
-    }
-    let x_scale = range * (1.0 / 255.0);
-    let inv_scale = 255.0 / range;
-    if range <= 0.0 || !inv_scale.is_finite() || x_scale == 0.0 {
-        return false;
-    }
-    let off = (-f64::from(x_min) * f64::from(inv_scale)) as f32;
-    if !off.is_finite() || off.abs() >= super::quant::QUANT_OFF_SAFE_MAX {
-        return false;
-    }
-    let mut q_stack = std::mem::MaybeUninit::<[i8; super::quant::Q_STACK_CAP]>::uninit();
-    let q_ptr = q_stack.as_mut_ptr().cast::<i8>();
-    unsafe {
-        quantize_row_i8_avx2(input, n_elems, inv_scale, off, q_ptr);
-    }
-    let x_scale_v = _mm256_set1_ps(x_scale);
-    let x_bias_v = _mm256_set1_ps(x_min + 128.0 * x_scale);
-    let zero = _mm256_setzero_ps();
-    let w = quant.w_x86;
-    let k_pairs = channels / 2;
-    let mut columns = Columns::new(n_pixels, repeats);
-    while let Some(at) = columns.next::<PIX>() {
-        let mut acc = [[_mm256_setzero_si256(); OUT_GROUPS]; PIX];
-        for kp in 0..k_pairs {
-            let mut act = [_mm256_setzero_si256(); PIX];
-            for (px, slot) in act.iter_mut().enumerate() {
-                let q0 = unsafe { *q_ptr.add(at[px] * channels + 2 * kp) } as i16;
-                let q1 = unsafe { *q_ptr.add(at[px] * channels + 2 * kp + 1) } as i16;
-                let pair = (q0 as u16 as u32) | ((q1 as u16 as u32) << 16);
-                *slot = _mm256_set1_epi32(pair as i32);
-            }
-            let base = kp * OUT_GROUPS * 16;
-            for g in 0..OUT_GROUPS {
-                let wv = unsafe { _mm256_loadu_si256(w.as_ptr().add(base + g * 16).cast()) };
-                for px in 0..PIX {
-                    acc[px][g] = _mm256_add_epi32(acc[px][g], _mm256_madd_epi16(act[px], wv));
+}
+
+// `QuantI8` bounds each pair of weights so that `vpmaddubsw` cannot saturate,
+// which makes this exact: the same integers as `vpdpbusd` in three steps.
+define_conv_relu_u8i8!(conv_relu_u8i8, "avx2,fma", |acc, x, w| {
+    let pairs = _mm256_maddubs_epi16(x, w);
+    _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)))
+});
+define_conv_relu_u8i8!(
+    conv_relu_u8i8_vnni,
+    "avx2,fma,avx512vnni,avx512vl",
+    |acc, x, w| _mm256_dpbusd_epi32(acc, x, w)
+);
+
+macro_rules! define_conv_relu_i16_prequant {
+    ($name:ident, $features:literal, $dot:expr) => {
+        /// `relu(bias + q_in * weight)` over one row of `INPUTS` fixed-point
+        /// values and `OUT_VECS * 8` outputs per pixel.
+        ///
+        /// # Safety
+        ///
+        /// Caller guarantees the required x86 features, `quant` packed for
+        /// these shapes, `bias.len() == OUT_VECS * 8`, and `q_in` and `out` of
+        /// the same number of pixels.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $name<
+            const INPUTS: usize,
+            const OUT_VECS: usize,
+            const PIXELS: usize,
+        >(
+            q_in: &[i16],
+            bias: &[f32],
+            repeats: u64,
+            quant: &QuantI16,
+            out: &mut [f32],
+        ) {
+            let outputs = OUT_VECS * 8;
+            let dot = $dot;
+            unsafe {
+                let zero = _mm256_setzero_ps();
+                let weight = quant.w_pairs.as_ptr();
+                let mut columns = Columns::new(out.len() / outputs, repeats);
+                while let Some(at) = columns.next::<PIXELS>() {
+                    let mut acc = [[_mm256_setzero_si256(); OUT_VECS]; PIXELS];
+                    for k in 0..INPUTS.div_ceil(2) {
+                        let w = weight.add(k * 2 * outputs);
+                        for (&at, acc) in at.iter().zip(&mut acc) {
+                            let from = q_in.as_ptr().add(at * INPUTS + k * 2);
+                            // An odd last input has no partner to read.
+                            let two = if k * 2 + 1 < INPUTS {
+                                from.cast::<i32>().read_unaligned()
+                            } else {
+                                i32::from(*from as u16)
+                            };
+                            let x = _mm256_set1_epi32(two);
+                            for (g, acc) in acc.iter_mut().enumerate() {
+                                *acc = dot(*acc, x, _mm256_loadu_si256(w.add(g * 16).cast()));
+                            }
+                        }
+                    }
+                    for (at, acc) in at.into_iter().zip(acc) {
+                        for (g, acc) in acc.into_iter().enumerate() {
+                            let sum = _mm256_fmadd_ps(
+                                _mm256_cvtepi32_ps(acc),
+                                _mm256_loadu_ps(quant.w_scale.as_ptr().add(g * 8)),
+                                _mm256_loadu_ps(bias.as_ptr().add(g * 8)),
+                            );
+                            _mm256_storeu_ps(
+                                out.as_mut_ptr().add(at * outputs + g * 8),
+                                _mm256_max_ps(sum, zero),
+                            );
+                        }
+                    }
                 }
             }
         }
-        for px in 0..PIX {
-            for (g, &value) in acc[px].iter().enumerate() {
-                let co = g * 8;
-                let es = unsafe {
-                    _mm256_mul_ps(x_scale_v, _mm256_loadu_ps(quant.w_scale.as_ptr().add(co)))
-                };
-                let eb = unsafe {
-                    _mm256_fmadd_ps(
-                        x_bias_v,
-                        _mm256_loadu_ps(quant.w_col_sum_scaled.as_ptr().add(co)),
-                        _mm256_loadu_ps(bias.as_ptr().add(co)),
-                    )
-                };
-                let pre = _mm256_fmadd_ps(_mm256_cvtepi32_ps(value), es, eb);
-                let relu = _mm256_max_ps(pre, zero);
-                let base = at[px] * channels + co;
-                let sk = unsafe { _mm256_loadu_ps(skip.as_ptr().add(base)) };
-                let sc = unsafe { _mm256_loadu_ps(scale.as_ptr().add(co)) };
-                let res = _mm256_fmadd_ps(sc, relu, sk);
-                unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(base), res) };
-            }
-        }
-    }
-    true
+    };
 }
+
+define_conv_relu_i16_prequant!(conv_relu_i16_prequant, "avx2,fma", |acc, x, w| {
+    _mm256_add_epi32(acc, _mm256_madd_epi16(x, w))
+});
+define_conv_relu_i16_prequant!(
+    conv_relu_i16_prequant_vnni,
+    "avx2,fma,avx512vnni,avx512vl",
+    |acc, x, w| _mm256_dpwssd_epi32(acc, x, w)
+);
