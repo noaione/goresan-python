@@ -1489,6 +1489,7 @@ pub(super) fn moments_row(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
     let mut squares = _mm256_setzero_si256();
     // 64 ranges of at most 510 fit in `i16`.
     let mut ranges = _mm_setzero_si128();
+    let mut largest = [_mm_setzero_si128(); 2];
     let mut repeats = 0u64;
     let mut before = [_mm_setzero_si128(); 2];
     let mut green_range = 0;
@@ -1504,6 +1505,9 @@ pub(super) fn moments_row(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
         squares = _mm256_add_epi32(squares, _mm256_madd_epi16(sizes, sizes));
         let range = _mm_sub_epi16(_mm_srli_si128::<6>(low), _mm_srli_si128::<4>(high));
         ranges = _mm_add_epi16(ranges, range);
+        for (largest, values) in largest.iter_mut().zip(small) {
+            *largest = _mm_max_epi16(*largest, _mm_abs_epi16(values));
+        }
         // Whether a block is solid, and its colour, follows from the rest.
         let changed = _mm_or_si128(
             _mm_xor_si128(low, before[0]),
@@ -1515,16 +1519,25 @@ pub(super) fn moments_row(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
     }
     let mut lanes = [[0i32; 8]; 2];
     let mut range_lanes = [0i16; 8];
+    let mut largest_lanes = [[0i16; 8]; 2];
     // SAFETY: every destination is as wide as its vector.
     unsafe {
         _mm256_storeu_si256(lanes[0].as_mut_ptr().cast(), sums);
         _mm256_storeu_si256(lanes[1].as_mut_ptr().cast(), squares);
         _mm_storeu_si128(range_lanes.as_mut_ptr().cast(), ranges);
+        for (lanes, largest) in largest_lanes.iter_mut().zip(largest) {
+            _mm_storeu_si128(lanes.as_mut_ptr().cast(), largest);
+        }
     }
     RowMoments {
         sums: std::array::from_fn(|i| lanes[0][i]),
         squares: std::array::from_fn(|i| lanes[1][i]),
         ranges: std::array::from_fn(|i| range_lanes[i]),
+        // `max_d` and `min_d`: the last five of the first eight values, and
+        // the fifth of the last eight.
+        chroma: largest_lanes[0][3..]
+            .iter()
+            .fold(largest_lanes[1][4], |largest, &value| largest.max(value)),
         repeats: repeats & !1,
     }
 }

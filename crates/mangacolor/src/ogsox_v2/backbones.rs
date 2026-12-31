@@ -237,6 +237,8 @@ pub(super) struct Moments {
     var_d: [f32; 3],
     /// Mean of `max_d - min_d`.
     range_d: [f32; 3],
+    /// The largest difference between two channels of a pixel.
+    pub(super) chroma: u16,
     /// Per row, a bit for each block the same as the one to its left.  The
     /// networks need not compute such a column again.  [`Self::new`] compares
     /// facts, which is all `turbo` reads.
@@ -248,10 +250,12 @@ impl Moments {
         let mut sums = [0i64; 6];
         let mut squares = [0i64; 6];
         let mut ranges = [0i32; 3];
+        let mut chroma = 0;
         let mut repeats = [0u64; TILE_BLOCKS];
         for (row, repeats) in tile.iter().zip(&mut repeats) {
             let row = simd::moments_row(row.facts);
             *repeats = row.repeats;
+            chroma = chroma.max(row.chroma.unsigned_abs());
             for i in 0..6 {
                 sums[i] += i64::from(row.sums[i]);
                 squares[i] += i64::from(row.squares[i]);
@@ -272,6 +276,7 @@ impl Moments {
             mean_d: std::array::from_fn(|i| mean(i + 3)),
             var_d: std::array::from_fn(|i| variance(i + 3)),
             repeats,
+            chroma,
             range_d: ranges.map(|sum| sum as f32 * (INV_255 * CELL_WEIGHT)),
         }
     }

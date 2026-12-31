@@ -804,6 +804,8 @@ pub(super) struct RowMoments {
     pub squares: [i32; 6],
     /// Of `max_d - min_d`.
     pub ranges: [i16; 3],
+    /// The largest `|d|` of a pixel.
+    pub chroma: i16,
     /// A bit for each block with the same facts as the one to its left.
     pub repeats: u64,
 }
@@ -823,6 +825,7 @@ fn moments_row_portable(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
     let mut planes = [[0i16; TILE_BLOCKS]; 6];
     // 64 ranges of at most 510 fit in `i16`.
     let mut ranges = [0i16; 3];
+    let mut chroma = 0;
     for (x, facts) in facts.iter().enumerate() {
         let [[red, green, blue], max_d, min_d, _] = facts.small;
         let values = [red, green, blue, red - green, green - blue, red - blue];
@@ -831,6 +834,7 @@ fn moments_row_portable(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
         }
         for i in 0..3 {
             ranges[i] += max_d[i] - min_d[i];
+            chroma = chroma.max(max_d[i].abs()).max(min_d[i].abs());
         }
     }
     // 64 squares of at most 4080 fit in `i32`.
@@ -839,6 +843,7 @@ fn moments_row_portable(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
         sums: totals.map(|(sum, _)| sum),
         squares: totals.map(|(_, square)| square),
         ranges,
+        chroma,
         repeats: (1..TILE_BLOCKS)
             .filter(|&x| facts[x] == facts[x - 1])
             .fold(0, |bits, x| bits | 1 << x),

@@ -490,15 +490,13 @@ fn try_hi_res_budget(
                 Some(color) => *turbo_solids.entry(color).or_insert_with(|| {
                     let mut out = [0.0f32; VECTOR];
                     let view = solid_tile(model, tile, color);
-                    let (_, moments) =
-                        tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    let moments = tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
                     (out, moments)
                 }),
                 None => {
                     let mut out = [0.0f32; VECTOR];
                     let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, true, tile);
-                    let (_, moments) =
-                        tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    let moments = tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
                     (out, moments)
                 }
             };
@@ -1064,35 +1062,18 @@ fn tile_vectors_with(
     )
 }
 
-fn chroma_of_color([r, g, b]: [u8; 3]) -> u16 {
-    u16::from(r.max(g).max(b) - r.min(g).min(b))
-}
-
-fn tile_chroma(tile: &Tile<'_>) -> u16 {
-    let mut chroma = 0u16;
-    for row in tile {
-        for facts in row.facts {
-            for (max_d, min_d) in facts.small[1].iter().zip(facts.small[2]) {
-                let value = max_d.unsigned_abs().max(min_d.unsigned_abs());
-                chroma = chroma.max(value);
-            }
-        }
-    }
-    chroma
-}
-
 fn tile_turbo_vector(
     model: &OgsoxV2Model,
     tile: &Tile<'_>,
     mode: Mode,
     scratch: &mut Scratch,
     out: &mut [f32; VECTOR],
-) -> (u16, Moments) {
+) -> Moments {
     let moments = Moments::new(tile);
     model
         .turbo
         .eval(tile, &moments, mode, scratch, &mut out[33..98]);
-    (tile_chroma(tile), moments)
+    moments
 }
 
 fn tile_turbo_vectors_config(
@@ -1127,25 +1108,22 @@ fn tile_turbo_vectors_config(
             mode,
             true,
             |_pos, view, solid, slot| {
-                let (vector, chroma, moments) = match solid {
+                let (vector, moments) = match solid {
                     Some(color) => {
                         *slot = None;
-                        let (vector, moments) = *turbo_solids.entry(color).or_insert_with(|| {
+                        *turbo_solids.entry(color).or_insert_with(|| {
                             let mut out = [0.0f32; VECTOR];
-                            let (_, moments) =
-                                tile_turbo_vector(model, view, mode, scratch, &mut out);
+                            let moments = tile_turbo_vector(model, view, mode, scratch, &mut out);
                             (out, moments)
-                        });
-                        (vector, chroma_of_color(color), moments)
+                        })
                     }
                     None => {
                         let mut out = [0.0f32; VECTOR];
-                        let (chroma, moments) =
-                            tile_turbo_vector(model, view, mode, scratch, &mut out);
-                        (out, chroma, moments)
+                        let moments = tile_turbo_vector(model, view, mode, scratch, &mut out);
+                        (out, moments)
                     }
                 };
-                max_chroma = max_chroma.max(chroma);
+                max_chroma = max_chroma.max(moments.chroma);
                 all_moments.push(moments);
                 vector
             },
