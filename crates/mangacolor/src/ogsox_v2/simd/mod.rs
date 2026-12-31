@@ -941,6 +941,21 @@ pub(super) fn top_mean(data: &[f32], channels: usize, k: usize, out: &mut [f32])
     false
 }
 
+/// Multiply a row by a uniform factor in place.
+pub(super) fn scale_row(data: &mut [f32], factor: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64; the kernel handles the tail.
+        unsafe { neon::scale_row(data, factor) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for value in data {
+            *value *= factor;
+        }
+    }
+}
+
 /// Add every `size` pixels of `row` to one pixel of `out`.
 pub(super) fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32]) -> bool {
     #[cfg(target_arch = "aarch64")]

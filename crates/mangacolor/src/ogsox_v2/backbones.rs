@@ -454,9 +454,7 @@ fn avg_pool_row_accum(row: &[f32], y: usize, size: usize, channels: usize, out: 
     pool_row(row, size, channels, dst);
     if y % size == size - 1 {
         let weight = 1.0 / (size * size) as f32;
-        for o in dst {
-            *o *= weight;
-        }
+        simd::scale_row(dst, weight);
     }
 }
 

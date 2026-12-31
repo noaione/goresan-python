@@ -1887,6 +1887,22 @@ pub(super) unsafe fn pool_row(row: &[f32], size: usize, channels: usize, out: &m
     true
 }
 
+/// Multiply a row by a uniform factor in place.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn scale_row(data: &mut [f32], factor: f32) {
+    let factor_v = vdupq_n_f32(factor);
+    let (chunks, tail) = data.as_chunks_mut::<4>();
+    for chunk in chunks {
+        unsafe {
+            let value = vld1q_f32(chunk.as_ptr());
+            vst1q_f32(chunk.as_mut_ptr(), vmulq_f32(value, factor_v));
+        }
+    }
+    for value in tail {
+        *value *= factor;
+    }
+}
+
 const EXP_MIN_X: f32 = -87.336_55;
 const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
 const EXP_LN2_HI: f32 = 0.693_145_75;
