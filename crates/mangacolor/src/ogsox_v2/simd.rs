@@ -864,6 +864,11 @@ mod neon {
     /// 3x3 depthwise convolution with reflected edges, splitting the interior
     /// from the 1-pixel border.
     ///
+    /// Interior pixels are processed 4 horizontally at a time per 4-channel
+    /// vector so the 9 kernel weights and bias stay in registers across the
+    /// whole row and each horizontal neighbor load is reused instead of loaded
+    /// three times.
+    ///
     /// # Safety
     ///
     /// Caller guarantees `side >= 2`, `weight.len() == 9 * VECS * 4`,
@@ -899,7 +904,7 @@ mod neon {
             unsafe { depthwise_pixel(in_base, w_base, &bias_v, side, ys, reflect(x), out_ptr) };
         }
 
-        // Interior rows: left border, branchless interior, right border.
+        // Interior rows: left border, 4px sliding-window interior, right border.
         for y in 1..side - 1 {
             let row_out = unsafe { out_base.add(y * row_stride) };
             unsafe {
@@ -914,45 +919,136 @@ mod neon {
                 );
             }
 
-            let r0 = unsafe { in_base.add((y - 1) * row_stride) };
-            let r1 = unsafe { in_base.add(y * row_stride) };
-            let r2 = unsafe { in_base.add((y + 1) * row_stride) };
-            for x in 1..side - 1 {
-                let mut acc = bias_v;
-                let left = (x - 1) * channels;
-                let mid = x * channels;
-                let right = (x + 1) * channels;
-                let taps = [
-                    (r0, left, 0usize),
-                    (r0, mid, 1),
-                    (r0, right, 2),
-                    (r1, left, 3),
-                    (r1, mid, 4),
-                    (r1, right, 5),
-                    (r2, left, 6),
-                    (r2, mid, 7),
-                    (r2, right, 8),
-                ];
-                for (row_ptr, col_off, k) in taps {
-                    let p_ptr = unsafe { row_ptr.add(col_off) };
-                    let kw_ptr = unsafe { w_base.add(k * channels) };
-                    for (g, a) in acc.iter_mut().enumerate() {
-                        unsafe {
-                            let val = vld1q_f32(p_ptr.add(g * 4));
-                            let wt = vld1q_f32(kw_ptr.add(g * 4));
-                            *a = vaddq_f32(*a, vmulq_f32(val, wt));
-                        }
-                    }
-                }
-                let out_ptr = unsafe { row_out.add(mid) };
-                for (g, a) in acc.into_iter().enumerate() {
+            let r0_base = unsafe { in_base.add((y - 1) * row_stride) };
+            let r1_base = unsafe { in_base.add(y * row_stride) };
+            let r2_base = unsafe { in_base.add((y + 1) * row_stride) };
+            let right_edge = side - 1;
+
+            for (g, &bv) in bias_v.iter().enumerate() {
+                let off = g * 4;
+                let (w0, w1, w2, w3, w4, w5, w6, w7, w8) = unsafe {
+                    (
+                        vld1q_f32(w_base.add(off)),
+                        vld1q_f32(w_base.add(channels + off)),
+                        vld1q_f32(w_base.add(2 * channels + off)),
+                        vld1q_f32(w_base.add(3 * channels + off)),
+                        vld1q_f32(w_base.add(4 * channels + off)),
+                        vld1q_f32(w_base.add(5 * channels + off)),
+                        vld1q_f32(w_base.add(6 * channels + off)),
+                        vld1q_f32(w_base.add(7 * channels + off)),
+                        vld1q_f32(w_base.add(8 * channels + off)),
+                    )
+                };
+
+                let mut x = 1usize;
+                while x + 4 <= right_edge {
                     unsafe {
-                        vst1q_f32(out_ptr.add(g * 4), a);
+                        let base = (x - 1) * channels + off;
+                        let p0 = vld1q_f32(r0_base.add(base));
+                        let p1 = vld1q_f32(r0_base.add(base + channels));
+                        let p2 = vld1q_f32(r0_base.add(base + 2 * channels));
+                        let p3 = vld1q_f32(r0_base.add(base + 3 * channels));
+                        let p4 = vld1q_f32(r0_base.add(base + 4 * channels));
+                        let p5 = vld1q_f32(r0_base.add(base + 5 * channels));
+
+                        let mut a0 = vaddq_f32(bv, vmulq_f32(p0, w0));
+                        a0 = vaddq_f32(a0, vmulq_f32(p1, w1));
+                        a0 = vaddq_f32(a0, vmulq_f32(p2, w2));
+
+                        let mut a1 = vaddq_f32(bv, vmulq_f32(p1, w0));
+                        a1 = vaddq_f32(a1, vmulq_f32(p2, w1));
+                        a1 = vaddq_f32(a1, vmulq_f32(p3, w2));
+
+                        let mut a2 = vaddq_f32(bv, vmulq_f32(p2, w0));
+                        a2 = vaddq_f32(a2, vmulq_f32(p3, w1));
+                        a2 = vaddq_f32(a2, vmulq_f32(p4, w2));
+
+                        let mut a3 = vaddq_f32(bv, vmulq_f32(p3, w0));
+                        a3 = vaddq_f32(a3, vmulq_f32(p4, w1));
+                        a3 = vaddq_f32(a3, vmulq_f32(p5, w2));
+
+                        let p0 = vld1q_f32(r1_base.add(base));
+                        let p1 = vld1q_f32(r1_base.add(base + channels));
+                        let p2 = vld1q_f32(r1_base.add(base + 2 * channels));
+                        let p3 = vld1q_f32(r1_base.add(base + 3 * channels));
+                        let p4 = vld1q_f32(r1_base.add(base + 4 * channels));
+                        let p5 = vld1q_f32(r1_base.add(base + 5 * channels));
+
+                        a0 = vaddq_f32(a0, vmulq_f32(p0, w3));
+                        a0 = vaddq_f32(a0, vmulq_f32(p1, w4));
+                        a0 = vaddq_f32(a0, vmulq_f32(p2, w5));
+
+                        a1 = vaddq_f32(a1, vmulq_f32(p1, w3));
+                        a1 = vaddq_f32(a1, vmulq_f32(p2, w4));
+                        a1 = vaddq_f32(a1, vmulq_f32(p3, w5));
+
+                        a2 = vaddq_f32(a2, vmulq_f32(p2, w3));
+                        a2 = vaddq_f32(a2, vmulq_f32(p3, w4));
+                        a2 = vaddq_f32(a2, vmulq_f32(p4, w5));
+
+                        a3 = vaddq_f32(a3, vmulq_f32(p3, w3));
+                        a3 = vaddq_f32(a3, vmulq_f32(p4, w4));
+                        a3 = vaddq_f32(a3, vmulq_f32(p5, w5));
+
+                        let p0 = vld1q_f32(r2_base.add(base));
+                        let p1 = vld1q_f32(r2_base.add(base + channels));
+                        let p2 = vld1q_f32(r2_base.add(base + 2 * channels));
+                        let p3 = vld1q_f32(r2_base.add(base + 3 * channels));
+                        let p4 = vld1q_f32(r2_base.add(base + 4 * channels));
+                        let p5 = vld1q_f32(r2_base.add(base + 5 * channels));
+
+                        a0 = vaddq_f32(a0, vmulq_f32(p0, w6));
+                        a0 = vaddq_f32(a0, vmulq_f32(p1, w7));
+                        a0 = vaddq_f32(a0, vmulq_f32(p2, w8));
+
+                        a1 = vaddq_f32(a1, vmulq_f32(p1, w6));
+                        a1 = vaddq_f32(a1, vmulq_f32(p2, w7));
+                        a1 = vaddq_f32(a1, vmulq_f32(p3, w8));
+
+                        a2 = vaddq_f32(a2, vmulq_f32(p2, w6));
+                        a2 = vaddq_f32(a2, vmulq_f32(p3, w7));
+                        a2 = vaddq_f32(a2, vmulq_f32(p4, w8));
+
+                        a3 = vaddq_f32(a3, vmulq_f32(p3, w6));
+                        a3 = vaddq_f32(a3, vmulq_f32(p4, w7));
+                        a3 = vaddq_f32(a3, vmulq_f32(p5, w8));
+
+                        let op = row_out.add(x * channels + off);
+                        vst1q_f32(op, a0);
+                        vst1q_f32(op.add(channels), a1);
+                        vst1q_f32(op.add(2 * channels), a2);
+                        vst1q_f32(op.add(3 * channels), a3);
                     }
+                    x += 4;
+                }
+                while x < right_edge {
+                    unsafe {
+                        let base = (x - 1) * channels + off;
+                        let mut a = vaddq_f32(bv, vmulq_f32(vld1q_f32(r0_base.add(base)), w0));
+                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r0_base.add(base + channels)), w1));
+                        a = vaddq_f32(
+                            a,
+                            vmulq_f32(vld1q_f32(r0_base.add(base + 2 * channels)), w2),
+                        );
+                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r1_base.add(base)), w3));
+                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r1_base.add(base + channels)), w4));
+                        a = vaddq_f32(
+                            a,
+                            vmulq_f32(vld1q_f32(r1_base.add(base + 2 * channels)), w5),
+                        );
+                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r2_base.add(base)), w6));
+                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r2_base.add(base + channels)), w7));
+                        a = vaddq_f32(
+                            a,
+                            vmulq_f32(vld1q_f32(r2_base.add(base + 2 * channels)), w8),
+                        );
+                        vst1q_f32(row_out.add(x * channels + off), a);
+                    }
+                    x += 1;
                 }
             }
 
-            let right_out = unsafe { row_out.add((side - 1) * channels) };
+            let right_out = unsafe { row_out.add(right_edge * channels) };
             unsafe {
                 depthwise_pixel(
                     in_base,
@@ -960,7 +1056,7 @@ mod neon {
                     &bias_v,
                     side,
                     [y - 1, y, y + 1],
-                    reflect(side - 1),
+                    reflect(right_edge),
                     right_out,
                 );
             }
