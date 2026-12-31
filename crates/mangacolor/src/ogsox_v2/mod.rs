@@ -940,6 +940,7 @@ fn visit_tiles<R>(
     shared.clear();
     shared.resize(columns.len(), None);
     tile.resize(TILE_CELLS);
+    let mut flat = Blocks::default();
     let mut results = Vec::with_capacity(rows.len() * columns.len());
     for (row, &y) in rows.iter().enumerate() {
         let top = shared_blocks(&rows, row);
@@ -951,6 +952,18 @@ fn visit_tiles<R>(
         }
         below.resize(columns.len() * bottom * TILE_BLOCKS);
         for (column, &x) in columns.iter().enumerate() {
+            let pos = TilePos { x, y };
+            // No other tile reads the blocks of this one, so a solid tile
+            // needs none.
+            if bottom == 0
+                && shared_blocks(&columns, column + 1) == 0
+                && let Some(color) =
+                    scan::solid_color(&page.pixels, page.width, page.channels, x, y)
+            {
+                let view = solid_tile(model, &mut flat, color);
+                results.push(visit(&pos, &view, Some(color), &mut shared[column]));
+                continue;
+            }
             let left = shared_blocks(&columns, column);
             let kept = TILE_BLOCKS - bottom;
             let (upper, lower) = (band(column, top).start, band(column, bottom).start);
@@ -989,7 +1002,6 @@ fn visit_tiles<R>(
                 }
             });
             let solid = solid_color(&view);
-            let pos = TilePos { x, y };
             results.push(visit(&pos, &view, solid, &mut shared[column]));
         }
     }
@@ -1356,7 +1368,11 @@ mod tests {
         // than a full stride.
         let model = arbitrary_model();
         for (width, height) in [(301, 700), (304, 701), (564, 520), (768, 512)] {
+            // One tile is solid, which matters where it shares no blocks.
             let pixels = page(width, height, |x, y| {
+                if (256..512).contains(&x) && y < 256 {
+                    return [90, 80, 70];
+                }
                 [(x * 3 + y) as u8, (y * 5) as u8, (x ^ y) as u8]
             });
             let page = Page::padded(&pixels, width, height, 3).expect("page");

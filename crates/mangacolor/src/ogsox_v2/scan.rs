@@ -39,6 +39,23 @@ pub(super) fn tile_scan(
     tile_scan_scalar(pixels, width, channels, x, y)
 }
 
+/// The colour of a tile whose pixels are all the same, found by comparing rows
+/// as bytes.  Stops at the first row that differs, and misses RGBA tiles whose
+/// alpha varies.
+pub(super) fn solid_color(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+) -> Option<[u8; 3]> {
+    let row = |dy: usize| &pixels[((y + dy) * width + x) * channels..][..TILE * channels];
+    let first = row(0);
+    // Each pixel equals the one before it.
+    let flat = first[channels..] == first[..first.len() - channels];
+    (flat && (1..TILE).all(|dy| row(dy) == first)).then(|| [first[0], first[1], first[2]])
+}
+
 const TILE: usize = 256;
 
 pub(super) fn tile_scan_scalar(
@@ -153,11 +170,14 @@ mod tests {
             };
             assert_eq!(tile_scan_scalar(&pixels, width, channels, 0, 0), solid);
             assert_eq!(tile_scan(&pixels, width, channels, 0, 0), solid);
+            let color = solid.solid.filter(|_| channels == 3);
+            assert_eq!(solid_color(&pixels, width, channels, 0, 0), color);
 
             let last = ((height - 1) * width + width - 1) * channels;
             pixels[last] = 200;
             let expected = tile_scan_scalar(&pixels, width, channels, 0, 0);
             assert_eq!(expected.solid, None);
+            assert_eq!(solid_color(&pixels, width, channels, 0, 0), None);
             assert_eq!(tile_scan(&pixels, width, channels, 0, 0), expected);
         }
     }
