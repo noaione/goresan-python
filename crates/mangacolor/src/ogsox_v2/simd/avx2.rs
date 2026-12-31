@@ -862,7 +862,11 @@ define_depthwise_reflect_3rows!(depthwise_reflect_3rows_fma, "avx2,fma", |acc, a
 /// Caller guarantees AVX2, `max.len() == mean.len() == VECS * 8`,
 /// `data.len() > 0`, and `data.len()` is a multiple of `VECS * 8`.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn max_mean<const VECS: usize>(data: &[f32], max: &mut [f32], mean: &mut [f32]) {
+pub(super) unsafe fn max_mean<const VECS: usize>(
+    data: &[f32],
+    max: &mut [f32],
+    mean: &mut [f32],
+) -> bool {
     let channels = VECS * 8;
     let pixels = data.len() / channels;
     let mut max_v = [_mm256_set1_ps(f32::NEG_INFINITY); VECS];
@@ -889,6 +893,7 @@ pub(super) unsafe fn max_mean<const VECS: usize>(data: &[f32], max: &mut [f32], 
             );
         }
     }
+    true
 }
 
 /// Per-channel population standard deviation over `data` in ascending pixel order.
@@ -898,7 +903,11 @@ pub(super) unsafe fn max_mean<const VECS: usize>(data: &[f32], max: &mut [f32], 
 /// Caller guarantees AVX2, `mean.len() == out.len() == VECS * 8`,
 /// `data.len() > 0`, and `data.len()` is a multiple of `VECS * 8`.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn deviation<const VECS: usize>(data: &[f32], mean: &[f32], out: &mut [f32]) {
+pub(super) unsafe fn deviation<const VECS: usize>(
+    data: &[f32],
+    mean: &[f32],
+    out: &mut [f32],
+) -> bool {
     let channels = VECS * 8;
     let pixels = data.len() / channels;
     let mut mean_v = [_mm256_setzero_ps(); VECS];
@@ -919,6 +928,7 @@ pub(super) unsafe fn deviation<const VECS: usize>(data: &[f32], mean: &[f32], ou
         let std = _mm256_sqrt_ps(_mm256_div_ps(sum, count_v));
         unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(g * 8), std) };
     }
+    true
 }
 
 /// Update per-channel `max` and running `sum` over one freshly-written row
