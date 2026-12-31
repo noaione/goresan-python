@@ -5,7 +5,7 @@
 //! kernels.  Pixels are read at native resolution, straight from interleaved
 //! RGB or RGBA.
 //!
-//! Every backbone starts by reducing 4x4 pixel blocks, so [`StemBlock`]s are
+//! Every backbone starts by reducing 4x4 pixel blocks, so `StemBlock`s are
 //! computed once per block and shared by the backbones and by overlapping
 //! tiles.  Tiles of one solid colour are answered once per colour.
 
@@ -23,8 +23,8 @@ mod gray;
 mod simd;
 
 use backbones::{
-    Avx8, Blocks, Head, Moments, Scratch, SharedRows, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS,
-    Tile, Turbo,
+    Avx8, Blocks, Head, Moments, Scratch, SharedRows, StructV2, TILE_BLOCKS, TILE_CELLS, Tile,
+    Turbo,
 };
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
@@ -306,7 +306,7 @@ fn tile_vectors_with(
                 tile,
                 TILE_CELLS - bottom * TILE_BLOCKS..TILE_CELLS,
             );
-            let tile = tile.tile();
+            let tile: Tile<'_> = std::array::from_fn(|y| tile.row(y * TILE_BLOCKS));
             let shared = &mut shared[column];
             let vector = match solid_color(&tile) {
                 Some(color) => {
@@ -388,8 +388,6 @@ fn stem_row(
     out: &mut Blocks,
     slots: Range<usize>,
 ) {
-    let mut blocks = [StemBlock::default(); TILE_BLOCKS];
-    let blocks = &mut blocks[..slots.len()];
     simd::stem_row(
         &page.pixels,
         page.width,
@@ -398,9 +396,8 @@ fn stem_row(
         y,
         &model.avx8.stem,
         &model.struct_v2.stem,
-        blocks,
+        out.row_mut(slots),
     );
-    out.store(slots.start, blocks, &model.avx8.stem);
 }
 
 #[cfg(test)]
@@ -460,7 +457,8 @@ mod tests {
                         let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
                         stem_row(&model, &page, (x, y + dy * BLOCK), &mut tile, slots);
                     }
-                    expected.push(tile_vector(&model, &tile.tile(), &mut None, &mut scratch));
+                    let tile = std::array::from_fn(|y| tile.row(y * TILE_BLOCKS));
+                    expected.push(tile_vector(&model, &tile, &mut None, &mut scratch));
                 }
             }
             assert_eq!(tile_vectors(&model, &page), expected, "{width}x{height}");

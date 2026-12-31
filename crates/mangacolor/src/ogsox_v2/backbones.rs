@@ -27,14 +27,58 @@ pub(super) const INV_255: f32 = 1.0 / 255.0;
 pub(super) const INV_4080: f32 = 1.0 / (16.0 * 255.0);
 
 /// The reductions of one 4x4 pixel block that the backbones share.
-///
-/// Packed to exactly 128 bytes (two cache lines): the block sums and
-/// differences are exact small integers converted to `f32` when read.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) struct StemBlock {
-    pub avx8_max: [f32; 8],
+    /// The input channels of `avx8`: its largest absolute stem outputs, then
+    /// the output for the mean colour.
+    pub avx8: [f32; 16],
+    /// The mean of its absolute stem outputs.
     pub avx8_mean: [f32; 8],
     pub struct_max: [f32; 8],
+    pub facts: Facts,
+}
+
+impl StemBlock {
+    pub(super) fn new(
+        avx8_stem: &Stem,
+        avx8_max: [f32; 8],
+        avx8_mean: [f32; 8],
+        struct_max: [f32; 8],
+        facts: Facts,
+    ) -> Self {
+        let mean_rgb = facts.small[0].map(|sum| f32::from(sum) * INV_4080);
+        let mut avx8 = [0.0; 16];
+        avx8[..8].copy_from_slice(&avx8_max);
+        avx8[8..].copy_from_slice(&avx8_stem.eval(mean_rgb));
+        Self {
+            avx8,
+            avx8_mean,
+            struct_max,
+            facts,
+        }
+    }
+
+    /// A block of sixteen pixels of the same `color`, which needs each stem
+    /// once, not sixteen times.
+    pub(super) fn solid(avx8_stem: &Stem, struct_stem: &Stem, color: [u8; 3]) -> Self {
+        let unit = color.map(|value| f32::from(value) * INV_255);
+        let [r, g, b] = color.map(i16::from);
+        let d = [r - g, g - b, r - b];
+        let avx8 = avx8_stem.eval(unit).map(f32::abs);
+        let struct_max = struct_stem.eval(unit).map(f32::abs);
+        let facts = Facts {
+            small: [[r * 16, g * 16, b * 16], d, d, d.map(|v| (v * 2).abs())],
+            solid: Some(color),
+            green_range: 0,
+        };
+        Self::new(avx8_stem, avx8, avx8, struct_max, facts)
+    }
+}
+
+/// What a block's colours are, as exact small integers that become `f32` when
+/// read.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(super) struct Facts {
     /// In the order the networks read them, so [`Self::scaled`] vectorizes.
     /// With `d` the channel differences `(r - g, g - b, r - b)`:
     /// - the sum of the 16 pixel values per channel, in `0..=4080`;
@@ -44,16 +88,6 @@ pub(super) struct StemBlock {
     /// The colour of a block whose 16 pixels are identical.
     pub solid: Option<[u8; 3]>,
     pub green_range: u8,
-}
-
-const _: () = assert!(std::mem::size_of::<StemBlock>() == 128);
-
-/// The part of a [`StemBlock`] that is about its colours alone.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Facts {
-    small: [[i16; 3]; 4],
-    pub solid: Option<[u8; 3]>,
-    green_range: u8,
 }
 
 impl Facts {
@@ -70,7 +104,6 @@ impl Facts {
 #[derive(Default)]
 pub(super) struct Blocks {
     facts: Vec<Facts>,
-    /// The input channels of `avx8`: largest stem outputs, then their mean.
     avx8: Vec<[f32; 16]>,
     avx8_mean: Vec<[f32; 8]>,
     struct_max: Vec<[f32; 8]>,
@@ -84,26 +117,13 @@ impl Blocks {
         self.struct_max.resize(count, [0.0; 8]);
     }
 
-    pub(super) fn store(&mut self, at: usize, blocks: &[StemBlock], avx8_stem: &Stem) {
-        let range = at..at + blocks.len();
-        simd::avx8_stem_row(
-            blocks,
-            avx8_stem,
-            self.avx8[range.clone()].as_flattened_mut(),
-        );
-        for (((block, facts), mean), max) in blocks
-            .iter()
-            .zip(&mut self.facts[range.clone()])
-            .zip(&mut self.avx8_mean[range.clone()])
-            .zip(&mut self.struct_max[range])
-        {
-            *facts = Facts {
-                small: block.small,
-                solid: block.solid,
-                green_range: block.green_range,
-            };
-            *mean = block.avx8_mean;
-            *max = block.struct_max;
+    /// Blocks to fill in with [`BlockRowMut::set`].
+    pub(super) fn row_mut(&mut self, range: Range<usize>) -> BlockRowMut<'_> {
+        BlockRowMut {
+            facts: &mut self.facts[range.clone()],
+            avx8: &mut self.avx8[range.clone()],
+            avx8_mean: &mut self.avx8_mean[range.clone()],
+            struct_max: &mut self.struct_max[range],
         }
     }
 
@@ -123,17 +143,47 @@ impl Blocks {
         self.struct_max.copy_within(from, at);
     }
 
-    /// The first 64 rows.
-    pub(super) fn tile(&self) -> Tile<'_> {
-        std::array::from_fn(|y| {
-            let range = y * TILE_BLOCKS..(y + 1) * TILE_BLOCKS;
-            BlockRow {
-                facts: &self.facts[range.clone()],
-                avx8: self.avx8[range.clone()].as_flattened(),
-                avx8_mean: &self.avx8_mean[range.clone()],
-                struct_max: &self.struct_max[range],
-            }
-        })
+    /// The 64 blocks starting at `at`.
+    pub(super) fn row(&self, at: usize) -> BlockRow<'_> {
+        let range = at..at + TILE_BLOCKS;
+        BlockRow {
+            facts: &self.facts[range.clone()],
+            avx8: self.avx8[range.clone()].as_flattened(),
+            avx8_mean: &self.avx8_mean[range.clone()],
+            struct_max: &self.struct_max[range],
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn block(&self, at: usize) -> StemBlock {
+        StemBlock {
+            avx8: self.avx8[at],
+            avx8_mean: self.avx8_mean[at],
+            struct_max: self.struct_max[at],
+            facts: self.facts[at],
+        }
+    }
+}
+
+/// Neighbouring blocks being reduced.
+pub(super) struct BlockRowMut<'a> {
+    facts: &'a mut [Facts],
+    avx8: &'a mut [[f32; 16]],
+    avx8_mean: &'a mut [[f32; 8]],
+    struct_max: &'a mut [[f32; 8]],
+}
+
+impl BlockRowMut<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    #[inline(always)]
+    pub(super) fn set(&mut self, index: usize, block: &StemBlock) {
+        self.facts[index] = block.facts;
+        self.avx8[index] = block.avx8;
+        self.avx8_mean[index] = block.avx8_mean;
+        self.struct_max[index] = block.struct_max;
     }
 }
 

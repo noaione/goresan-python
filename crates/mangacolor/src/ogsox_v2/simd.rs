@@ -6,7 +6,7 @@
 
 use crate::math::{dense_transposed, relu_in_place};
 
-use super::backbones::{INV_4080, Stem, StemBlock};
+use super::backbones::{BlockRowMut, Facts, Stem, StemBlock};
 use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
 
 /// Reduce a row of 4x4 blocks of interleaved RGB/RGBA pixels, dispatching
@@ -20,14 +20,14 @@ pub(super) fn stem_row(
     y: usize,
     avx8_stem: &Stem,
     struct_stem: &Stem,
-    out: &mut [StemBlock],
+    mut out: BlockRowMut<'_>,
 ) {
     #[cfg(target_arch = "aarch64")]
     if channels == 3 || channels == 4 {
-        for (i, block) in out.iter_mut().enumerate() {
+        for i in 0..out.len() {
             // SAFETY: `Page::padded` guarantees each block is in bounds and
             // NEON is part of aarch64.
-            *block = unsafe {
+            let block = unsafe {
                 neon::stem_block(
                     pixels,
                     width,
@@ -38,6 +38,7 @@ pub(super) fn stem_row(
                     struct_stem,
                 )
             };
+            out.set(i, &block);
         }
         return;
     }
@@ -59,8 +60,8 @@ pub(super) fn stem_row(
         }
         return;
     }
-    for (i, block) in out.iter_mut().enumerate() {
-        *block = stem_block_scalar(
+    for i in 0..out.len() {
+        let block = stem_block_scalar(
             pixels,
             width,
             channels,
@@ -69,6 +70,7 @@ pub(super) fn stem_row(
             avx8_stem,
             struct_stem,
         );
+        out.set(i, &block);
     }
 }
 
@@ -83,7 +85,8 @@ fn stem_block(
     avx8_stem: &Stem,
     struct_stem: &Stem,
 ) -> StemBlock {
-    let mut out = StemBlock::default();
+    let mut out = super::backbones::Blocks::default();
+    out.resize(1);
     stem_row(
         pixels,
         width,
@@ -92,9 +95,9 @@ fn stem_block(
         y,
         avx8_stem,
         struct_stem,
-        std::slice::from_mut(&mut out),
+        out.row_mut(0..1),
     );
-    out
+    out.block(0)
 }
 
 fn stem_block_scalar(
@@ -130,28 +133,13 @@ fn stem_block_scalar(
 
     let first = block_pixels[0];
     if block_pixels.iter().all(|&pixel| pixel == first) {
-        // Margins and flat fills need each stem once, not sixteen times.
-        let d = differences(first);
-        let avx8 = absolute(avx8_stem, first);
-        return StemBlock {
-            avx8_max: avx8,
-            avx8_mean: avx8,
-            struct_max: absolute(struct_stem, first),
-            small: [
-                first.map(|v| i16::from(v) * 16),
-                d,
-                d,
-                d.map(|v| (v * 2).abs()),
-            ],
-            solid: Some(first),
-            green_range: 0,
-        };
+        return StemBlock::solid(avx8_stem, struct_stem, first);
     }
 
     let mut sums = [0i16; 3];
     let mut green = (u8::MAX, u8::MIN);
     let mut quarters = [[(i16::MIN, i16::MAX); 3]; 4];
-    let mut block = StemBlock::default();
+    let [mut avx8_max, mut avx8_sum, mut struct_max] = [[0.0f32; 8]; 3];
     let (mut max_d, mut min_d, mut quarter_mid) = ([i16::MIN; 3], [i16::MAX; 3], [0; 3]);
     for (index, &pixel) in block_pixels.iter().enumerate() {
         let quarter = &mut quarters[index / 8 * 2 + index % 4 / 2];
@@ -168,9 +156,9 @@ fn stem_block_scalar(
         let avx8 = absolute(avx8_stem, pixel);
         let struct_v2 = absolute(struct_stem, pixel);
         for i in 0..8 {
-            block.avx8_max[i] = block.avx8_max[i].max(avx8[i]);
-            block.avx8_mean[i] += avx8[i];
-            block.struct_max[i] = block.struct_max[i].max(struct_v2[i]);
+            avx8_max[i] = avx8_max[i].max(avx8[i]);
+            avx8_sum[i] += avx8[i];
+            struct_max[i] = struct_max[i].max(struct_v2[i]);
         }
     }
     for quarter in quarters {
@@ -180,10 +168,13 @@ fn stem_block_scalar(
             quarter_mid[i] = quarter_mid[i].max((max + min).abs());
         }
     }
-    block.small = [sums, max_d, min_d, quarter_mid];
-    block.green_range = green.1 - green.0;
-    block.avx8_mean = block.avx8_mean.map(|sum| sum * (1.0 / 16.0));
-    block
+    let facts = Facts {
+        small: [sums, max_d, min_d, quarter_mid],
+        solid: None,
+        green_range: green.1 - green.0,
+    };
+    let avx8_mean = avx8_sum.map(|sum| sum * (1.0 / 16.0));
+    StemBlock::new(avx8_stem, avx8_max, avx8_mean, struct_max, facts)
 }
 
 /// Whether at most `max_stray` pixels have red or blue further than
@@ -740,29 +731,6 @@ pub(super) fn soft_clamp_row(d: &[[f32; 3]], inv_mhp: [f32; 3], limit: f32, out:
     }
 }
 
-/// Evaluate `Avx8`'s 3->8 stem over one row of `StemBlock`s, writing the 16
-/// input channels (`[avx8_max, stem]`) and accumulating `stem_mean`/`abs_mean`.
-pub(super) fn avx8_stem_row(blocks: &[StemBlock], stem: &Stem, out: &mut [f32]) {
-    assert_eq!(out.len(), blocks.len() * 16);
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        #[cfg(feature = "fma")]
-        if is_x86_feature_detected!("fma") {
-            // SAFETY: slice lengths were checked above and AVX2+FMA detected.
-            unsafe { avx2::avx8_stem_row_fma(blocks, stem, out) };
-            return;
-        }
-        // SAFETY: slice lengths were checked above and AVX2 was detected.
-        unsafe { avx2::avx8_stem_row(blocks, stem, out) };
-        return;
-    }
-    for (block, input) in blocks.iter().zip(out.as_chunks_mut::<16>().0) {
-        let mean = block.small[0].map(|sum| f32::from(sum) * INV_4080);
-        input[..8].copy_from_slice(&block.avx8_max);
-        input[8..].copy_from_slice(&stem.eval(mean));
-    }
-}
-
 /// Whether every pixel and every whole 16x16 block stays close to `tint`, the
 /// expected cast per luma bin.
 pub(super) fn blocks_match_tint(
@@ -864,7 +832,7 @@ fn depthwise_reflect_3rows_scalar(
 mod neon {
     use std::arch::aarch64::*;
 
-    use super::super::backbones::{Stem, StemBlock};
+    use super::super::backbones::{Facts, Stem, StemBlock};
     use super::is_low_chroma_scalar;
 
     /// Multiply-accumulate matching scalar order by default, or fused when
@@ -1027,27 +995,7 @@ mod neon {
         };
         if is_solid {
             let first = [r[0], g[0], b[0]];
-            let unit = first.map(|value| f32::from(value) * INV_255);
-            let d = [
-                i16::from(first[0]) - i16::from(first[1]),
-                i16::from(first[1]) - i16::from(first[2]),
-                i16::from(first[0]) - i16::from(first[2]),
-            ];
-            let avx8 = avx8_stem.eval(unit).map(f32::abs);
-            let struct_max = struct_stem.eval(unit).map(f32::abs);
-            return StemBlock {
-                avx8_max: avx8,
-                avx8_mean: avx8,
-                struct_max,
-                small: [
-                    first.map(|v| i16::from(v) * 16),
-                    d,
-                    d,
-                    d.map(|v| (v * 2).abs()),
-                ],
-                solid: Some(first),
-                green_range: 0,
-            };
+            return StemBlock::solid(avx8_stem, struct_stem, first);
         }
 
         let (sum_r, sum_g, sum_b, g_range) = unsafe {
@@ -1118,10 +1066,7 @@ mod neon {
             eval_stem_16(struct_stem, &quarters, &mut struct_max, None);
         }
 
-        StemBlock {
-            avx8_max,
-            avx8_mean,
-            struct_max,
+        let facts = Facts {
             small: [
                 [sum_r, sum_g, sum_b].map(|sum| sum as i16),
                 max_d,
@@ -1130,7 +1075,8 @@ mod neon {
             ],
             solid: None,
             green_range: g_range,
-        }
+        };
+        StemBlock::new(avx8_stem, avx8_max, avx8_mean, struct_max, facts)
     }
 
     /// Check 16 pixels per iteration; only count lanes when a violation occurs.
@@ -1396,7 +1342,7 @@ mod neon {
 mod avx2 {
     use std::arch::x86_64::*;
 
-    use super::super::backbones::{INV_4080, Stem, StemBlock};
+    use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
     use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
     use super::is_low_chroma_scalar;
 
@@ -1440,44 +1386,54 @@ mod avx2 {
         masks
     };
 
-    // `phminposuw` finds an unsigned minimum, so flip the lanes into its order.
+    /// The largest, the smallest and the largest `|max + min|` of a 2x2 quarter
+    /// for three differences of sixteen pixels, grouped by quarter.  Each comes
+    /// in the low three lanes.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn hmax_epi16_128(v: __m128i) -> i16 {
-        !hmin_epi16_128(_mm_xor_si128(v, _mm_set1_epi16(-1)))
+    fn diff_stats([a, b, c]: [__m256i; 3]) -> [__m128i; 3] {
+        // Interleave to one `a b c c` per pixel, so all three reduce at once:
+        // pixels 0-3 and 8-11 in `low`, the others in `high`.
+        let (ab, cc) = (_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(c, c));
+        let low = [_mm256_unpacklo_epi32(ab, cc), _mm256_unpackhi_epi32(ab, cc)];
+        let (ab, cc) = (_mm256_unpackhi_epi16(a, b), _mm256_unpackhi_epi16(c, c));
+        let high = [_mm256_unpacklo_epi32(ab, cc), _mm256_unpackhi_epi32(ab, cc)];
+
+        let quarters = |pick: fn(__m256i, __m256i) -> __m256i| {
+            let (low, high) = (pick(low[0], low[1]), pick(high[0], high[1]));
+            pick(
+                _mm256_unpacklo_epi64(low, high),
+                _mm256_unpackhi_epi64(low, high),
+            )
+        };
+        let most = quarters(|a, b| _mm256_max_epi16(a, b));
+        let least = quarters(|a, b| _mm256_min_epi16(a, b));
+        let middle = _mm256_abs_epi16(_mm256_add_epi16(most, least));
+
+        let reduce = |v: __m256i, pick: fn(__m128i, __m128i) -> __m128i| {
+            let v = pick(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            pick(v, _mm_unpackhi_epi64(v, v))
+        };
+        [
+            reduce(most, |a, b| _mm_max_epi16(a, b)),
+            reduce(least, |a, b| _mm_min_epi16(a, b)),
+            reduce(middle, |a, b| _mm_max_epi16(a, b)),
+        ]
+    }
+
+    /// The smallest of sixteen bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hmin_epu8(v: __m128i) -> u8 {
+        let pairs = _mm_min_epu8(v, _mm_srli_epi16::<8>(v));
+        _mm_cvtsi128_si32(_mm_minpos_epu16(pairs)) as u8
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn hmin_epi16_128(v: __m128i) -> i16 {
-        let lowest = _mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16(i16::MIN)));
-        _mm_extract_epi16::<0>(lowest) as i16 ^ i16::MIN
-    }
-
-    /// Reduce a 2x2-quarter-grouped difference channel (16 pixels as i16) to
-    /// `(max, min, quarter_mid)`.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn diff_stats(d: __m256i) -> (i16, i16, i16) {
-        // Each 2x2 quarter occupies four contiguous i16 lanes (one u64), so
-        // quarter max/min already reduce to four identical copies per quarter.
-        let qmax = _mm256_max_epi16(d, _mm256_shufflelo_epi16::<0b10_11_00_01>(d));
-        let qmax = _mm256_max_epi16(qmax, _mm256_shufflehi_epi16::<0b10_11_00_01>(qmax));
-        let qmax = _mm256_max_epi16(qmax, _mm256_shuffle_epi32::<0b10_11_00_01>(qmax));
-
-        let qmin = _mm256_min_epi16(d, _mm256_shufflelo_epi16::<0b10_11_00_01>(d));
-        let qmin = _mm256_min_epi16(qmin, _mm256_shufflehi_epi16::<0b10_11_00_01>(qmin));
-        let qmin = _mm256_min_epi16(qmin, _mm256_shuffle_epi32::<0b10_11_00_01>(qmin));
-
-        let halves = |v: __m256i| (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let (max_lo, max_hi) = halves(qmax);
-        let (min_lo, min_hi) = halves(qmin);
-        let (mid_lo, mid_hi) = halves(_mm256_abs_epi16(_mm256_add_epi16(qmax, qmin)));
-        (
-            hmax_epi16_128(_mm_max_epi16(max_lo, max_hi)),
-            hmin_epi16_128(_mm_min_epi16(min_lo, min_hi)),
-            hmax_epi16_128(_mm_max_epi16(mid_lo, mid_hi)),
-        )
+    fn first_three(v: __m128i) -> [i16; 3] {
+        let v = _mm_cvtsi128_si64(v);
+        [v as i16, (v >> 16) as i16, (v >> 32) as i16]
     }
 
     macro_rules! define_stem_row {
@@ -1504,9 +1460,8 @@ mod avx2 {
                 y: usize,
                 avx8_stem: &Stem,
                 struct_stem: &Stem,
-                out: &mut [StemBlock],
+                mut out: BlockRowMut<'_>,
             ) {
-                const INV_255: f32 = 1.0 / 255.0;
                 let row_bytes = width * channels;
                 let row_base = unsafe { pixels.as_ptr().add(y * row_bytes + x * channels) };
 
@@ -1534,9 +1489,11 @@ mod avx2 {
                     let by_quarter =
                         _mm_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15);
                     let unit = _mm256_set1_ps(INV_255);
-                    let mut last_solid: Option<([u8; 3], StemBlock)> = None;
+                    // The last solid block, and a row of its pixels as loaded.
+                    let mut solid = StemBlock::default();
+                    let mut solid_row = zero;
 
-                    for (col, slot) in out.iter_mut().enumerate() {
+                    for col in 0..out.len() {
                         // Four rows of `rrrr gggg bbbb`, transposed into one
                         // vector per channel.
                         let base = row_base.add(col * 4 * channels);
@@ -1554,6 +1511,15 @@ mod avx2 {
                             };
                             _mm_shuffle_epi8(pixels, by_channel)
                         });
+                        // Margins and flat fills run on, so try that first.
+                        let changed = [p0, p1, p2, p3]
+                            .map(|row| _mm_xor_si128(row, solid_row))
+                            .into_iter()
+                            .fold(zero, |a, b| _mm_or_si128(a, b));
+                        if _mm_testz_si128(changed, changed) == 1 && solid.facts.solid.is_some() {
+                            out.set(col, &solid);
+                            continue;
+                        }
                         let (rg0, rg1) = (_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
                         let rv = _mm_unpacklo_epi64(rg0, rg1);
                         let gv = _mm_unpackhi_epi64(rg0, rg1);
@@ -1571,63 +1537,76 @@ mod avx2 {
                             _mm_cmpeq_epi8(bv, _mm_set1_epi8(first[2] as i8)),
                         );
                         if _mm_movemask_epi8(eq) == 0xffff {
-                            if let Some((cached, block)) = last_solid
-                                && cached == first
-                            {
-                                *slot = block;
-                                continue;
-                            }
-                            let unit = first.map(|value| f32::from(value) * INV_255);
-                            let d = [
-                                i16::from(first[0]) - i16::from(first[1]),
-                                i16::from(first[1]) - i16::from(first[2]),
-                                i16::from(first[0]) - i16::from(first[2]),
-                            ];
-                            let avx8 = avx8_stem.eval(unit).map(f32::abs);
-                            let struct_max = struct_stem.eval(unit).map(f32::abs);
-                            let block = StemBlock {
-                                avx8_max: avx8,
-                                avx8_mean: avx8,
-                                struct_max,
-                                small: [
-                                    first.map(|v| i16::from(v) * 16),
-                                    d,
-                                    d,
-                                    d.map(|v| (v * 2).abs()),
-                                ],
-                                solid: Some(first),
-                                green_range: 0,
-                            };
-                            last_solid = Some((first, block));
-                            *slot = block;
+                            solid = StemBlock::solid(avx8_stem, struct_stem, first);
+                            solid_row = p0;
+                            out.set(col, &solid);
                             continue;
                         }
 
-                        let sum_u8 = |v: __m128i| -> i16 {
-                            let s = _mm_sad_epu8(v, zero);
-                            (_mm_extract_epi64::<0>(s) + _mm_extract_epi64::<1>(s)) as i16
-                        };
-                        let sum_r = sum_u8(rv);
-                        let sum_g = sum_u8(gv);
-                        let sum_b = sum_u8(bv);
-
-                        let mut gmin = _mm_min_epu8(gv, _mm_shuffle_epi32::<0b01_00_11_10>(gv));
-                        gmin = _mm_min_epu8(gmin, _mm_shuffle_epi32::<0b10_11_00_01>(gmin));
-                        gmin = _mm_min_epu8(gmin, _mm_srli_epi32::<16>(gmin));
-                        gmin = _mm_min_epu8(gmin, _mm_srli_epi16::<8>(gmin));
-
-                        let mut gmax = _mm_max_epu8(gv, _mm_shuffle_epi32::<0b01_00_11_10>(gv));
-                        gmax = _mm_max_epu8(gmax, _mm_shuffle_epi32::<0b10_11_00_01>(gmax));
-                        gmax = _mm_max_epu8(gmax, _mm_srli_epi32::<16>(gmax));
-                        gmax = _mm_max_epu8(gmax, _mm_srli_epi16::<8>(gmax));
-                        let g_range =
-                            (_mm_extract_epi8::<0>(gmax) - _mm_extract_epi8::<0>(gmin)) as u8;
-
+                        let sums = [rv, gv, bv].map(|v| {
+                            let halves = _mm_sad_epu8(v, zero);
+                            let sum = _mm_add_epi32(halves, _mm_unpackhi_epi64(halves, halves));
+                            _mm_cvtsi128_si32(sum) as i16
+                        });
+                        let darkest = hmin_epu8(gv);
+                        let brightest = !hmin_epu8(_mm_xor_si128(gv, _mm_set1_epi8(-1)));
                         let [r16, g16, b16] = [rv, gv, bv]
                             .map(|v| _mm256_cvtepu8_epi16(_mm_shuffle_epi8(v, by_quarter)));
-                        let (mx0, mn0, qm0) = diff_stats(_mm256_sub_epi16(r16, g16));
-                        let (mx1, mn1, qm1) = diff_stats(_mm256_sub_epi16(g16, b16));
-                        let (mx2, mn2, qm2) = diff_stats(_mm256_sub_epi16(r16, b16));
+                        let stats = diff_stats([
+                            _mm256_sub_epi16(r16, g16),
+                            _mm256_sub_epi16(g16, b16),
+                            _mm256_sub_epi16(r16, b16),
+                        ]);
+                        let [max_d, min_d, quarter_mid] = stats.map(|v| first_three(v));
+
+                        let a_eval =
+                            |[r, g, b]: [__m256; 3]| mla(mla(mla(a_bv, r, a_wr), g, a_wg), b, a_wb);
+                        let s_eval =
+                            |[r, g, b]: [__m256; 3]| mla(mla(mla(s_bv, r, s_wr), g, s_wg), b, s_wb);
+                        let a_mean =
+                            a_eval(sums.map(|sum| _mm256_set1_ps(f32::from(sum) * INV_4080)));
+                        let finish = |a_max, a_abs_mean, s_max| {
+                            let mut block = StemBlock {
+                                facts: Facts {
+                                    small: [sums, max_d, min_d, quarter_mid],
+                                    solid: None,
+                                    green_range: brightest - darkest,
+                                },
+                                ..StemBlock::default()
+                            };
+                            _mm256_storeu_ps(block.avx8.as_mut_ptr(), a_max);
+                            _mm256_storeu_ps(block.avx8.as_mut_ptr().add(8), a_mean);
+                            _mm256_storeu_ps(block.avx8_mean.as_mut_ptr(), a_abs_mean);
+                            _mm256_storeu_ps(block.struct_max.as_mut_ptr(), s_max);
+                            block
+                        };
+
+                        // Gray pixels, plain or under one tint, lie on a line
+                        // through colour space.  A stem is linear, so its
+                        // largest absolute outputs are at the line's ends, and
+                        // where no output changes sign in between, the mean of
+                        // the absolute outputs is that of the mean colour.
+                        if max_d == min_d {
+                            let ends = [darkest, brightest].map(|green| {
+                                let green = i16::from(green);
+                                [green + max_d[0], green, green - max_d[1]]
+                                    .map(|value| _mm256_set1_ps(f32::from(value) * INV_255))
+                            });
+                            let [a0, a1] = ends.map(|color| a_eval(color));
+                            if _mm256_movemask_ps(_mm256_xor_ps(a0, a1)) == 0 {
+                                let [s0, s1] = ends.map(|color| s_eval(color));
+                                let abs = |v| _mm256_and_ps(v, abs_mask);
+                                out.set(
+                                    col,
+                                    &finish(
+                                        _mm256_max_ps(abs(a0), abs(a1)),
+                                        abs(a_mean),
+                                        _mm256_max_ps(abs(s0), abs(s1)),
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
 
                         let mut a_max = _mm256_setzero_ps();
                         let mut a_sum0 = _mm256_setzero_ps();
@@ -1650,17 +1629,10 @@ mod avx2 {
                         // independent sum chains hide the add latency.
                         let [red, green, blue] = &units;
                         for step in 0..16 {
-                            let rf = _mm256_broadcast_ss(&red[step]);
-                            let gf = _mm256_broadcast_ss(&green[step]);
-                            let bf = _mm256_broadcast_ss(&blue[step]);
-                            let av = _mm256_and_ps(
-                                mla(mla(mla(a_bv, rf, a_wr), gf, a_wg), bf, a_wb),
-                                abs_mask,
-                            );
-                            let sv = _mm256_and_ps(
-                                mla(mla(mla(s_bv, rf, s_wr), gf, s_wg), bf, s_wb),
-                                abs_mask,
-                            );
+                            let color =
+                                [red, green, blue].map(|units| _mm256_broadcast_ss(&units[step]));
+                            let av = _mm256_and_ps(a_eval(color), abs_mask);
+                            let sv = _mm256_and_ps(s_eval(color), abs_mask);
                             a_max = _mm256_max_ps(a_max, av);
                             if $split_sum && (step & 1) == 1 {
                                 a_sum1 = _mm256_add_ps(a_sum1, av);
@@ -1675,26 +1647,7 @@ mod avx2 {
                             a_sum0
                         };
 
-                        let mut avx8_max = [0.0f32; 8];
-                        let mut avx8_mean = [0.0f32; 8];
-                        let mut struct_max = [0.0f32; 8];
-                        _mm256_storeu_ps(avx8_max.as_mut_ptr(), a_max);
-                        _mm256_storeu_ps(avx8_mean.as_mut_ptr(), _mm256_mul_ps(a_sum, inv_16));
-                        _mm256_storeu_ps(struct_max.as_mut_ptr(), s_max);
-
-                        *slot = StemBlock {
-                            avx8_max,
-                            avx8_mean,
-                            struct_max,
-                            small: [
-                                [sum_r, sum_g, sum_b],
-                                [mx0, mx1, mx2],
-                                [mn0, mn1, mn2],
-                                [qm0, qm1, qm2],
-                            ],
-                            solid: None,
-                            green_range: g_range,
-                        };
+                        out.set(col, &finish(a_max, _mm256_mul_ps(a_sum, inv_16), s_max));
                     }
                 }
             }
@@ -2427,49 +2380,6 @@ mod avx2 {
             i += 1;
         }
     }
-
-    macro_rules! define_avx8_stem_row {
-        ($name:ident, $features:literal, $mla:expr) => {
-            /// Evaluate `Avx8`'s 3->8 stem over one row of `StemBlock`s,
-            /// pinning the 4 weight vectors in registers for the whole row.
-            ///
-            /// # Safety
-            ///
-            /// Caller guarantees the required x86 features and
-            /// `out.len() == blocks.len() * 16`.
-            #[target_feature(enable = $features)]
-            pub(super) unsafe fn $name(blocks: &[StemBlock], stem: &Stem, out: &mut [f32]) {
-                unsafe {
-                    let mla = $mla;
-                    let ([wr, wg, wb], bias) = stem.weights();
-                    let wr = _mm256_loadu_ps(wr.as_ptr());
-                    let wg = _mm256_loadu_ps(wg.as_ptr());
-                    let wb = _mm256_loadu_ps(wb.as_ptr());
-                    let bv = _mm256_loadu_ps(bias.as_ptr());
-                    let mut dst = out.as_mut_ptr();
-                    for block in blocks {
-                        let [sr, sg, sb] = block.small[0];
-                        let rf = _mm256_set1_ps(f32::from(sr) * INV_4080);
-                        let gf = _mm256_set1_ps(f32::from(sg) * INV_4080);
-                        let bf = _mm256_set1_ps(f32::from(sb) * INV_4080);
-                        let s = mla(mla(mla(bv, rf, wr), gf, wg), bf, wb);
-                        let mx = _mm256_loadu_ps(block.avx8_max.as_ptr());
-                        _mm256_storeu_ps(dst, mx);
-                        _mm256_storeu_ps(dst.add(8), s);
-                        dst = dst.add(16);
-                    }
-                }
-            }
-        };
-    }
-
-    define_avx8_stem_row!(avx8_stem_row, "avx2", |acc, a, b| {
-        _mm256_add_ps(acc, _mm256_mul_ps(a, b))
-    });
-    #[cfg(feature = "fma")]
-    define_avx8_stem_row!(avx8_stem_row_fma, "avx2,fma", |acc, a, b| {
-        _mm256_fmadd_ps(a, b, acc)
-    });
 }
 
 #[cfg(test)]
@@ -2660,8 +2570,8 @@ mod tests {
         }
         let stem_b = Stem::read(&mut crate::weights::Reader::new("b", &bytes)).expect("b");
 
-        let assert_close = |a: [f32; 8], b: [f32; 8], label: &str| {
-            for i in 0..8 {
+        let assert_close = |a: &[f32], b: &[f32], label: &str| {
+            for i in 0..a.len() {
                 assert!(
                     (a[i] - b[i]).abs() <= 1e-5,
                     "{label}[{i}]: got {} want {}",
@@ -2684,6 +2594,51 @@ mod tests {
             let got = stem_block(&solid, 8, channels, 2, 1, &stem_a, &stem_b);
             assert_eq!(got, want);
 
+            // A run of flat blocks, black first, broken by one odd pixel in
+            // each row of a block in turn.  Alpha is not part of the colour.
+            let flat = [[0u8; 3], [0; 3], [90, 80, 70], [90, 80, 70], [90, 80, 70]];
+            for odd_row in 0..4 {
+                let width = flat.len() * 4;
+                let mut frame = vec![0u8; width * 4 * channels];
+                for (i, p) in frame.chunks_exact_mut(channels).enumerate() {
+                    p[..3].copy_from_slice(&flat[i % width / 4]);
+                    p[3..].fill(i as u8);
+                }
+                frame[(odd_row * width + 13) * channels + 2] += 1;
+                let mut row = super::super::backbones::Blocks::default();
+                row.resize(flat.len());
+                let out = row.row_mut(0..flat.len());
+                stem_row(&frame, width, channels, 0, 0, &stem_a, &stem_b, out);
+                for i in 0..flat.len() {
+                    let (got, x) = (row.block(i), i * 4);
+                    let want = stem_block_scalar(&frame, width, channels, x, 0, &stem_a, &stem_b);
+                    assert_eq!(got.facts, want.facts, "block {i}, odd row {odd_row}");
+                    assert_close(&got.avx8, &want.avx8, "run avx8");
+                    assert_close(&got.struct_max, &want.struct_max, "run struct_max");
+                }
+            }
+
+            // Gray and tinted blocks, over greens where the stems keep their
+            // signs and where they do not.
+            for tint in [[0i32, 0], [9, -14]] {
+                for (base, spread) in [(20, 1), (20, 14), (100, 9), (230, 1)] {
+                    let mut frame = vec![0u8; 8 * 8 * channels];
+                    for (i, p) in frame.chunks_exact_mut(channels).enumerate() {
+                        let green = base + (i * 7 % 16) as i32 * spread / 14;
+                        p[..3].copy_from_slice(
+                            &[green + tint[0], green, green + tint[1]].map(|v| v as u8),
+                        );
+                    }
+                    let want = stem_block_scalar(&frame, 8, channels, 1, 2, &stem_a, &stem_b);
+                    let got = stem_block(&frame, 8, channels, 1, 2, &stem_a, &stem_b);
+                    assert_eq!(got.facts, want.facts);
+                    assert!(got.facts.solid.is_none());
+                    assert_close(&got.avx8, &want.avx8, "line avx8");
+                    assert_close(&got.avx8_mean, &want.avx8_mean, "line avx8_mean");
+                    assert_close(&got.struct_max, &want.struct_max, "line struct_max");
+                }
+            }
+
             // Pseudo-random non-solid block.
             let mut state = 0x9e37_79b9_7f4a_7c15u64;
             let frame: Vec<u8> = (0..8 * 8 * channels)
@@ -2696,12 +2651,10 @@ mod tests {
                 .collect();
             let want = stem_block_scalar(&frame, 8, channels, 3, 2, &stem_a, &stem_b);
             let got = stem_block(&frame, 8, channels, 3, 2, &stem_a, &stem_b);
-            assert_eq!(got.solid, want.solid);
-            assert_eq!(got.small, want.small);
-            assert_eq!(got.green_range, want.green_range);
-            assert_close(got.avx8_max, want.avx8_max, "avx8_max");
-            assert_close(got.avx8_mean, want.avx8_mean, "avx8_mean");
-            assert_close(got.struct_max, want.struct_max, "struct_max");
+            assert_eq!(got.facts, want.facts);
+            assert_close(&got.avx8, &want.avx8, "avx8");
+            assert_close(&got.avx8_mean, &want.avx8_mean, "avx8_mean");
+            assert_close(&got.struct_max, &want.struct_max, "struct_max");
         }
     }
 }
