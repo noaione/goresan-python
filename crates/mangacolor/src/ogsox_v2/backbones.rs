@@ -1568,28 +1568,10 @@ fn high_pass_context(
         .iter_mut()
         .enumerate()
     {
-        let row = |y: usize| -> &[i32; D_ROW] { d[y * D_ROW..][..D_ROW].try_into().unwrap() };
+        let row = |y: usize| -> &[i32] { &d[y * D_ROW..][..D_ROW] };
         let (above, here, below) = (row(y), row(y + 1), row(y + 2));
-        let column: [i32; D_ROW] = std::array::from_fn(|i| above[i] + here[i] + below[i]);
-        let rows = if y == 0 || y + 1 == TILE_BLOCKS { 2 } else { 3 };
-        let distance = |i: usize, count: i32| {
-            let sum = column[i] + column[i + 3] + column[i + 6];
-            (count * here[i + 3] - sum).abs() * (36 / count)
-        };
-        let inside = rows * 3;
-        for (i, out) in high_pass.iter_mut().enumerate() {
-            *out = distance(i, inside);
-        }
-        for i in [
-            0,
-            1,
-            2,
-            TILE_BLOCKS * 3 - 3,
-            TILE_BLOCKS * 3 - 2,
-            TILE_BLOCKS * 3 - 1,
-        ] {
-            high_pass[i] = distance(i, rows * 2);
-        }
+        let inside = if y == 0 || y + 1 == TILE_BLOCKS { 6 } else { 9 };
+        simd::high_pass_row(above, here, below, inside, high_pass);
         for block in high_pass.as_chunks::<3>().0 {
             for i in 0..3 {
                 high_pass_sum[i] += block[i];

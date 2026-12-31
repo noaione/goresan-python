@@ -793,6 +793,42 @@ pub(super) fn head_lse_exp_sum(
     }
 }
 
+/// One row of the separable integer high-pass distance over 64 blocks.
+pub(super) fn high_pass_row(
+    above: &[i32],
+    here: &[i32],
+    below: &[i32],
+    inside: i32,
+    out: &mut [i32],
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64; the kernel validates row lengths.
+        unsafe { neon::high_pass_row(above, here, below, inside, out) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let column: Vec<i32> = above
+            .iter()
+            .zip(here)
+            .zip(below)
+            .map(|((&a, &h), &b)| a + h + b)
+            .collect();
+        let rows = inside / 3;
+        let distance = |i: usize, count: i32| {
+            let sum = column[i] + column[i + 3] + column[i + 6];
+            (count * here[i + 3] - sum).abs() * (36 / count)
+        };
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = distance(i, inside);
+        }
+        let edge_count = rows * 2;
+        for i in [0, 1, 2, out.len() - 3, out.len() - 2, out.len() - 1] {
+            out[i] = distance(i, edge_count);
+        }
+    }
+}
+
 /// Exact sum and sum of squares of a 64-block `i16` plane.
 pub(super) fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {
     #[cfg(target_arch = "aarch64")]

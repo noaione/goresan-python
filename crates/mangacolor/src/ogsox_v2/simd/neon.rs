@@ -1600,6 +1600,64 @@ pub(super) unsafe fn conv_relu_residual_i8<const CHUNKS4: usize, const PIX: usiz
     true
 }
 
+/// One row of the separable integer high-pass distance over 64 blocks.
+///
+/// `above`, `here`, and `below` are the three padded `D_ROW` difference rows;
+/// `out` has 64 interleaved triples.  `inside` is the interior neighbourhood
+/// size (6 at the top/bottom edge, 9 otherwise).
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn high_pass_row(
+    above: &[i32],
+    here: &[i32],
+    below: &[i32],
+    inside: i32,
+    out: &mut [i32],
+) {
+    const D_ROW: usize = 66 * 3;
+    const OUT: usize = 64 * 3;
+    assert!(above.len() >= D_ROW && here.len() >= D_ROW && below.len() >= D_ROW);
+    assert_eq!(out.len(), OUT);
+    unsafe {
+        let mut column = [0i32; D_ROW];
+        let mut i = 0usize;
+        while i + 4 <= D_ROW {
+            let a = vld1q_s32(above.as_ptr().add(i));
+            let h = vld1q_s32(here.as_ptr().add(i));
+            let b = vld1q_s32(below.as_ptr().add(i));
+            vst1q_s32(column.as_mut_ptr().add(i), vaddq_s32(vaddq_s32(a, h), b));
+            i += 4;
+        }
+        while i < D_ROW {
+            column[i] = above[i] + here[i] + below[i];
+            i += 1;
+        }
+        let count = vdupq_n_s32(inside);
+        let factor = vdupq_n_s32(36 / inside);
+        let mut i = 0usize;
+        while i + 4 <= OUT {
+            let c0 = vld1q_s32(column.as_ptr().add(i));
+            let c1 = vld1q_s32(column.as_ptr().add(i + 3));
+            let c2 = vld1q_s32(column.as_ptr().add(i + 6));
+            let sum = vaddq_s32(vaddq_s32(c0, c1), c2);
+            let h = vld1q_s32(here.as_ptr().add(i + 3));
+            let diff = vsubq_s32(vmulq_s32(count, h), sum);
+            let value = vmulq_s32(vabsq_s32(diff), factor);
+            vst1q_s32(out.as_mut_ptr().add(i), value);
+            i += 4;
+        }
+        let rows = inside / 3;
+        let edge_count = rows * 2;
+        let edge_factor = 36 / edge_count;
+        let distance_edge = |i: usize| {
+            let sum = column[i] + column[i + 3] + column[i + 6];
+            (edge_count * here[i + 3] - sum).abs() * edge_factor
+        };
+        for i in [0, 1, 2, OUT - 3, OUT - 2, OUT - 1] {
+            out[i] = distance_edge(i);
+        }
+    }
+}
+
 /// Exact per-channel sum and sum of squares of one 64-block `i16` plane.
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {

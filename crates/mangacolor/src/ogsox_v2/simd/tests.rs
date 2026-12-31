@@ -734,3 +734,42 @@ fn top_mean_and_pool_row_match_scalar_bit_for_bit() {
         }
     }
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn integer_row_sums_and_high_pass_match_scalar() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let plane: [i16; 64] = std::array::from_fn(|_| (next() % 8161) as i16 - 4080);
+    let (sum, squares) = super::sum_squares_i16(&plane);
+    let want_sum: i32 = plane.iter().map(|&v| i32::from(v)).sum();
+    let want_squares: i32 = plane.iter().map(|&v| i32::from(v) * i32::from(v)).sum();
+    assert_eq!((sum, squares), (want_sum, want_squares));
+
+    let row: [i32; 198] = std::array::from_fn(|_| next() as i32 % 16_000 - 8_000);
+    let above: [i32; 198] = std::array::from_fn(|_| next() as i32 % 16_000 - 8_000);
+    let below: [i32; 198] = std::array::from_fn(|_| next() as i32 % 16_000 - 8_000);
+    for inside in [6i32, 9] {
+        let mut got = [0i32; 192];
+        super::high_pass_row(&above, &row, &below, inside, &mut got);
+        let column: [i32; 198] = std::array::from_fn(|i| above[i] + row[i] + below[i]);
+        let rows = inside / 3;
+        let distance = |i: usize, count: i32| {
+            let sum = column[i] + column[i + 3] + column[i + 6];
+            (count * row[i + 3] - sum).abs() * (36 / count)
+        };
+        for (i, &value) in got.iter().enumerate() {
+            let count = if matches!(i, 0 | 1 | 2 | 189 | 190 | 191) {
+                rows * 2
+            } else {
+                inside
+            };
+            assert_eq!(value, distance(i, count), "inside={inside} lane {i}");
+        }
+    }
+}
