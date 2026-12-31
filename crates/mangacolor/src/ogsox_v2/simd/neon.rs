@@ -290,6 +290,111 @@ pub(super) unsafe fn stem_row(
     }
 }
 
+/// Reduce a row of 4x4 blocks into their integer [`Facts`] only, skipping the
+/// floating-point stem projections that only `avx8` and `struct_v2` need.
+///
+/// # Safety
+///
+/// Caller guarantees each block in `out` is inside `pixels` with row width
+/// `width`, and `channels` is 3 or 4.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn stem_ints_row(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    out: &mut [Facts],
+) {
+    const X: u8 = 0xff;
+    const BY_CHANNEL: [[u8; 16]; 2] = [
+        [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, X, X, X, X],
+        [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, X, X, X, X],
+    ];
+    const FIRST: [u8; 16] = [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, X, X, X, X];
+    const BY_QUARTER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+
+    let row_bytes = width * channels;
+    unsafe {
+        let row_base = pixels.as_ptr().add(y * row_bytes + x * channels);
+        let by_channel = vld1q_u8(BY_CHANNEL[channels - 3].as_ptr());
+        let first = vld1q_u8(FIRST.as_ptr());
+        let by_quarter = vld1q_u8(BY_QUARTER.as_ptr());
+        let mut block = Facts::default();
+        let mut before = [vdupq_n_u8(X); 4];
+
+        for (col, slot) in out.iter_mut().enumerate() {
+            let base = row_base.add(col * 4 * channels);
+            let rows: [uint8x16_t; 4] = std::array::from_fn(|dy| {
+                let row = base.add(dy * row_bytes);
+                let pixels = if channels == 3 {
+                    let low = vcombine_u8(vld1_u8(row), vdup_n_u8(0));
+                    let high = row.add(8).cast::<u32>().read_unaligned();
+                    vreinterpretq_u8_u32(vsetq_lane_u32::<2>(high, vreinterpretq_u32_u8(low)))
+                } else {
+                    vld1q_u8(row)
+                };
+                vqtbl1q_u8(pixels, by_channel)
+            });
+            let differ = |others: [uint8x16_t; 4]| {
+                let [a, b, c, d]: [uint8x16_t; 4] =
+                    std::array::from_fn(|i| veorq_u8(rows[i], others[i]));
+                let any = vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
+                vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0
+            };
+            if !differ(before) {
+                *slot = block;
+                continue;
+            }
+            before = rows;
+            let flat = vqtbl1q_u8(rows[0], first);
+            if !differ([flat; 4]) {
+                let color = [
+                    vgetq_lane_u8::<0>(flat),
+                    vgetq_lane_u8::<4>(flat),
+                    vgetq_lane_u8::<8>(flat),
+                ];
+                let [r, g, b] = color.map(i16::from);
+                let d = [r - g, g - b, r - b];
+                block = Facts {
+                    small: [[r * 16, g * 16, b * 16], d, d, d.map(|v| (v * 2).abs())],
+                    solid: Some(color),
+                    green_range: 0,
+                };
+                *slot = block;
+                continue;
+            }
+            let [p0, p1, p2, p3] = rows.map(|row| vreinterpretq_u32_u8(row));
+            let join = |a, b| (vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b));
+            let (rg0, rg1) = join(vzip1q_u32(p0, p1), vzip1q_u32(p2, p3));
+            let (b0, b1) = join(vzip2q_u32(p0, p1), vzip2q_u32(p2, p3));
+            let planes = [
+                vzip1q_u64(rg0, rg1),
+                vzip2q_u64(rg0, rg1),
+                vzip1q_u64(b0, b1),
+            ]
+            .map(|v| vreinterpretq_u8_u64(v));
+            let sums = planes.map(|v| vaddlvq_u8(v) as i16);
+            let (darkest, brightest) = (vminvq_u8(planes[1]), vmaxvq_u8(planes[1]));
+            let [r, g, b] = planes.map(|v| vqtbl1q_u8(v, by_quarter));
+            let difference = |a, b| {
+                [
+                    vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(a), vget_low_u8(b))),
+                    vreinterpretq_s16_u16(vsubl_high_u8(a, b)),
+                ]
+            };
+            let stats = diff_stats([difference(r, g), difference(g, b), difference(r, b)]);
+            let [max_d, min_d, quarter_mid] = stats.map(|v| first_three(v));
+            block = Facts {
+                small: [sums, max_d, min_d, quarter_mid],
+                solid: None,
+                green_range: brightest - darkest,
+            };
+            *slot = block;
+        }
+    }
+}
+
 /// Whether every pixel and every whole 16x16 block of a frame of whole rows
 /// stays close to `tint`.
 ///
@@ -779,6 +884,115 @@ unsafe fn conv1x1_neon_dotprod_block<
             }
         }
     }
+}
+
+/// One row of a pointwise 1x1 projection with ReLU through shifted
+/// `i8 x i8` dotprod.
+#[allow(clippy::too_many_arguments, clippy::incompatible_msrv)]
+pub(super) unsafe fn conv_relu_i8<
+    const CHUNKS_IN4: usize,
+    const CHUNKS_OUT4: usize,
+    const PIX: usize,
+>(
+    input: &[f32],
+    bias: &[f32],
+    repeats: u64,
+    quant: QuantRefs<'_>,
+    out: &mut [f32],
+) -> bool {
+    let c_in = CHUNKS_IN4 * 4;
+    let c_out = CHUNKS_OUT4 * 4;
+    let n_pixels = out.len() / c_out;
+    if n_pixels == 0 {
+        return true;
+    }
+    let n_elems = n_pixels * c_in;
+    if n_elems > Q_STACK_CAP {
+        return false;
+    }
+    let input = &input[..n_elems];
+    let in_ptr = input.as_ptr();
+    let first = unsafe { vld1q_f32(in_ptr) };
+    let (mut vmin0, mut vmax0, mut vmin1, mut vmax1) = (first, first, first, first);
+    let mut i = 0usize;
+    while i + 8 <= n_elems {
+        unsafe {
+            let x0 = vld1q_f32(in_ptr.add(i));
+            let x1 = vld1q_f32(in_ptr.add(i + 4));
+            vmin0 = vminq_f32(vmin0, x0);
+            vmax0 = vmaxq_f32(vmax0, x0);
+            vmin1 = vminq_f32(vmin1, x1);
+            vmax1 = vmaxq_f32(vmax1, x1);
+        }
+        i += 8;
+    }
+    let x_min = unsafe { vminvq_f32(vminq_f32(vmin0, vmin1)) };
+    let x_max = unsafe { vmaxvq_f32(vmaxq_f32(vmax0, vmax1)) };
+    let range = x_max - x_min;
+    if !x_min.is_finite() || !x_max.is_finite() || !range.is_finite() {
+        return false;
+    }
+    let x_scale = range * (1.0 / 255.0);
+    let inv_scale = 255.0 / range;
+    if range <= 0.0 || !inv_scale.is_finite() || x_scale == 0.0 {
+        let vxmin = unsafe { vdupq_n_f32(x_min) };
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut c_val = [zero; CHUNKS_OUT4];
+        for (j, slot) in c_val.iter_mut().enumerate() {
+            unsafe {
+                let b = vld1q_f32(bias.as_ptr().add(j * 4));
+                let cs = vld1q_f32(quant.w_col_sum_scaled.as_ptr().add(j * 4));
+                *slot = vmaxnmq_f32(vfmaq_f32(b, vxmin, cs), zero);
+            }
+        }
+        let out_ptr = out.as_mut_ptr();
+        for p in 0..n_pixels {
+            let base = p * c_out;
+            for (j, &val) in c_val.iter().enumerate() {
+                unsafe { vst1q_f32(out_ptr.add(base + j * 4), val) };
+            }
+        }
+        return true;
+    }
+    let off = (-f64::from(x_min) * f64::from(inv_scale)) as f32;
+    if !off.is_finite() || off.abs() >= QUANT_OFF_SAFE_MAX {
+        return false;
+    }
+    let mut q_stack = std::mem::MaybeUninit::<[i8; Q_STACK_CAP]>::uninit();
+    let q_ptr = q_stack.as_mut_ptr().cast::<i8>();
+    let q_buf: &[i8] = unsafe {
+        quantize_row_i8(input, n_elems, inv_scale, off, q_ptr);
+        std::slice::from_raw_parts(q_ptr, n_elems)
+    };
+    let x_scale_v = unsafe { vdupq_n_f32(x_scale) };
+    let x_bias_v = unsafe { vdupq_n_f32(x_min + 128.0 * x_scale) };
+    let mut eff_scale = [0.0f32; 48];
+    let mut eff_bias = [0.0f32; 48];
+    for j in 0..CHUNKS_OUT4 {
+        unsafe {
+            let ws = vld1q_f32(quant.w_scale.as_ptr().add(j * 4));
+            let cs = vld1q_f32(quant.w_col_sum_scaled.as_ptr().add(j * 4));
+            let b = vld1q_f32(bias.as_ptr().add(j * 4));
+            vst1q_f32(eff_scale.as_mut_ptr().add(j * 4), vmulq_f32(x_scale_v, ws));
+            vst1q_f32(eff_bias.as_mut_ptr().add(j * 4), vfmaq_f32(b, x_bias_v, cs));
+        }
+    }
+    let mut columns = Columns::new(n_pixels, repeats);
+    while let Some(at) = columns.next::<PIX>() {
+        unsafe {
+            conv1x1_neon_dotprod_block::<CHUNKS_IN4, CHUNKS_OUT4, PIX, false>(
+                q_buf,
+                &[],
+                at,
+                quant.w_packed,
+                &eff_scale,
+                &eff_bias,
+                &[],
+                out,
+            );
+        }
+    }
+    true
 }
 
 /// One row of a residual 1x1 conv through shifted `i8 x i8` dotprod.

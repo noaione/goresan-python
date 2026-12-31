@@ -120,6 +120,42 @@ pub(crate) fn conv_relu_residual_i8(
     false
 }
 
+/// `out = relu(bias + quant(input) * q)` over one row, for rectangular
+/// pointwise projections.  Returns `false` when no INT8 kernel handled it.
+pub(crate) fn conv_relu_i8(
+    input: &[f32],
+    bias: &[f32],
+    repeats: u64,
+    quant: &QuantI8,
+    out: &mut [f32],
+) -> bool {
+    let c_out = bias.len();
+    let c_in = quant.w_packed.len() / c_out;
+    assert!(c_out > 0 && c_out.is_multiple_of(8) && c_in.is_multiple_of(8));
+    assert_eq!(out.len() % c_out, 0);
+    let count = out.len() / c_out;
+    assert_eq!(input.len(), count * c_in);
+    let refs = QuantRefs {
+        w_packed: &quant.w_packed,
+        w_scale: &quant.w_scale,
+        w_col_sum_scaled: &quant.w_col_sum_scaled,
+    };
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: dotprod was detected and slice lengths were checked above.
+        return unsafe {
+            match (c_in, c_out) {
+                (16, 24) => super::neon::conv_relu_i8::<4, 6, 4>(input, bias, repeats, refs, out),
+                (24, 32) => super::neon::conv_relu_i8::<6, 8, 3>(input, bias, repeats, refs, out),
+                (32, 48) => super::neon::conv_relu_i8::<8, 12, 2>(input, bias, repeats, refs, out),
+                _ => return false,
+            }
+        };
+    }
+    let _ = refs;
+    false
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct QuantRefs<'a> {
     pub w_packed: &'a [i8],

@@ -14,7 +14,7 @@ mod avx2;
 mod neon;
 
 pub(super) use quant::{
-    Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantRefs, conv_relu_residual_i8,
+    Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantRefs, conv_relu_i8, conv_relu_residual_i8,
 };
 
 use crate::math::{dense_transposed, relu_in_place};
@@ -71,6 +71,97 @@ pub(super) fn stem_row(
             struct_stem,
         );
         out.set(i, &block);
+    }
+}
+
+/// Reduce a row of 4x4 blocks into integer facts only, without the float
+/// stem projections.  On targets without an optimized integer-only path the
+/// caller should keep using the full [`stem_row`].
+#[cfg(target_arch = "aarch64")]
+pub(super) fn stem_ints_row(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    out: &mut [super::backbones::Facts],
+) {
+    if channels == 3 || channels == 4 {
+        // SAFETY: `Page::padded` guarantees each block is in bounds and NEON is
+        // part of aarch64.
+        unsafe {
+            neon::stem_ints_row(pixels, width, channels, x, y, out);
+        }
+        return;
+    }
+    stem_ints_row_scalar(pixels, width, channels, x, y, out);
+}
+
+/// Scalar fallback for integer-only stem reduction.
+fn stem_ints_row_scalar(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    out: &mut [super::backbones::Facts],
+) {
+    for (col, out) in out.iter_mut().enumerate() {
+        let x = x + col * 4;
+        let mut block = [[0u8; 3]; 16];
+        for (dy, row) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let start = ((y + dy) * width + x) * channels;
+            for (dst, px) in row
+                .iter_mut()
+                .zip(pixels[start..][..4 * channels].chunks_exact(channels))
+            {
+                *dst = [px[0], px[1], px[2]];
+            }
+        }
+        let first = block[0];
+        if block.iter().all(|&px| px == first) {
+            let [r, g, b] = first.map(i16::from);
+            let d = [r - g, g - b, r - b];
+            *out = super::backbones::Facts {
+                small: [[r * 16, g * 16, b * 16], d, d, d.map(|v| (v * 2).abs())],
+                solid: Some(first),
+                green_range: 0,
+            };
+            continue;
+        }
+        let difference = |px: [u8; 3]| {
+            let [r, g, b] = px.map(i16::from);
+            [r - g, g - b, r - b]
+        };
+        let mut sums = [0i16; 3];
+        let mut green = (u8::MAX, u8::MIN);
+        let mut quarters = [[(i16::MIN, i16::MAX); 3]; 4];
+        let (mut max_d, mut min_d, mut quarter_mid) = ([i16::MIN; 3], [i16::MAX; 3], [0; 3]);
+        for (index, &px) in block.iter().enumerate() {
+            let quarter = &mut quarters[index / 8 * 2 + index % 4 / 2];
+            for ((sum, value), ((hi, lo), d)) in sums
+                .iter_mut()
+                .zip(px)
+                .zip(quarter.iter_mut().zip(difference(px)))
+            {
+                *sum += i16::from(value);
+                *hi = (*hi).max(d);
+                *lo = (*lo).min(d);
+            }
+            green = (green.0.min(px[1]), green.1.max(px[1]));
+        }
+        for quarter in quarters {
+            for (i, (hi, lo)) in quarter.into_iter().enumerate() {
+                max_d[i] = max_d[i].max(hi);
+                min_d[i] = min_d[i].min(lo);
+                quarter_mid[i] = quarter_mid[i].max((hi + lo).abs());
+            }
+        }
+        *out = super::backbones::Facts {
+            small: [sums, max_d, min_d, quarter_mid],
+            solid: None,
+            green_range: green.1 - green.0,
+        };
     }
 }
 

@@ -126,6 +126,11 @@ impl Blocks {
         self.struct_max.resize(count, [0.0; 8]);
     }
 
+    /// Integer facts only, for a row that skips the float stem projections.
+    pub(super) fn facts_row_mut(&mut self, range: Range<usize>) -> &mut [Facts] {
+        &mut self.facts[range]
+    }
+
     /// Blocks to fill in with [`BlockRowMut::set`].
     pub(super) fn row_mut(&mut self, range: Range<usize>) -> BlockRowMut<'_> {
         BlockRowMut {
@@ -1094,13 +1099,18 @@ impl Turbo {
 #[derive(Debug, Clone)]
 struct Stage {
     project: Dense,
+    project_i8: Option<simd::QuantI8>,
     residual: ResBlock,
 }
 
 impl Stage {
     fn read(reader: &mut Reader, inputs: usize, outputs: usize) -> Result<Self> {
+        let project = Dense::read(reader, inputs, outputs)?;
+        let project_i8 = (inputs.is_multiple_of(8) && outputs.is_multiple_of(8))
+            .then(|| simd::QuantI8::from_weight_io(&project.weight, inputs, outputs));
         Ok(Self {
-            project: Dense::read(reader, inputs, outputs)?,
+            project,
+            project_i8,
             residual: ResBlock::read(reader, outputs)?,
         })
     }
@@ -1138,9 +1148,15 @@ impl Stage {
     }
 
     /// Project a row of an earlier stage's pooled `map`.
-    fn project_row<const C: usize>(&self, map: &[f32], y: usize, out: &mut [f32]) {
+    fn project_row<const C: usize>(&self, map: &[f32], y: usize, out: &mut [f32], mode: Mode) {
         let row_len = out.len() / self.project.outputs * self.project.inputs;
         let row = &map[y * row_len..][..row_len];
+        if mode == Mode::Fast
+            && let Some(quant) = &self.project_i8
+            && simd::conv_relu_i8(row, &self.project.bias, 0, quant, out)
+        {
+            return;
+        }
         self.project
             .conv_relu_with_bias::<C>(row, &self.project.bias, 0, out);
     }
@@ -1210,6 +1226,7 @@ impl StructV2 {
                 weight: folded.into_boxed_slice(),
                 bias: bias.into_boxed_slice(),
             },
+            project_i8: None,
             residual: ResBlock::read(reader, 16)?,
         };
         Ok(Self {
@@ -1275,7 +1292,7 @@ impl StructV2 {
         let stage2: [[f32; 24]; 2] = second.eval(
             32,
             |y, row| {
-                second.project_row::<24>(even, y, row);
+                second.project_row::<24>(even, y, row, mode);
                 0
             },
             rings,
@@ -1286,7 +1303,7 @@ impl StructV2 {
         let mut stage3: [[f32; 32]; 2] = third.eval(
             16,
             |y, row| {
-                third.project_row::<32>(odd, y, row);
+                third.project_row::<32>(odd, y, row, mode);
                 0
             },
             rings,
@@ -1297,7 +1314,7 @@ impl StructV2 {
         let stage4: [[f32; 48]; 2] = fourth.eval(
             8,
             |y, row| {
-                fourth.project_row::<48>(even, y, row);
+                fourth.project_row::<48>(even, y, row, mode);
                 0
             },
             rings,

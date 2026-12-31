@@ -455,3 +455,105 @@ fn stem_block_matches_scalar() {
         assert_close(&got.struct_max, &want.struct_max, "struct_max");
     }
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn stem_ints_row_matches_full_facts() {
+    let mut rng = Stream(0x9988_7766_5544_3322);
+    let mut bytes = Vec::new();
+    for _ in 0..32 {
+        bytes.extend_from_slice(&rng.next().to_le_bytes());
+    }
+    let stem_a = Stem::read(&mut crate::weights::Reader::new("a", &bytes)).expect("a");
+    let mut bytes = Vec::new();
+    for _ in 0..32 {
+        bytes.extend_from_slice(&rng.next().to_le_bytes());
+    }
+    let stem_b = Stem::read(&mut crate::weights::Reader::new("b", &bytes)).expect("b");
+    for channels in [3usize, 4] {
+        let width = 32usize;
+        let mut frame = vec![0u8; width * 8 * channels];
+        for (i, px) in frame.chunks_exact_mut(channels).enumerate() {
+            let x = (i % width) as u8;
+            let y = (i / width) as u8;
+            if x < 8 {
+                px[..3].copy_from_slice(&[190, 80, 100]);
+            } else if x < 16 {
+                let v = 40 + (x + y) * 3;
+                px[..3].copy_from_slice(&[v, v, v]);
+            } else {
+                px[..3].copy_from_slice(&[
+                    x.wrapping_mul(17) ^ y,
+                    x.wrapping_mul(3).wrapping_add(y.wrapping_mul(5)),
+                    255u8.wrapping_sub(x.wrapping_mul(7)),
+                ]);
+            }
+            if channels == 4 {
+                px[3] = (i % 251) as u8;
+            }
+        }
+        let count = 8;
+        let mut facts = vec![Facts::default(); count];
+        super::stem_ints_row(&frame, width, channels, 0, 0, &mut facts);
+        for (i, facts) in facts.into_iter().enumerate() {
+            let want = stem_block_scalar(&frame, width, channels, i * 4, 0, &stem_a, &stem_b);
+            assert_eq!(facts, want.facts, "channels={channels} block={i}");
+        }
+    }
+}
+
+#[test]
+fn conv_relu_i8_matches_i8_reference() {
+    let mut rng = Stream(0x1618_0339_8874_9895);
+    for (c_in, c_out) in [(16usize, 24usize), (24, 32), (32, 48)] {
+        for pixels in [1usize, 2, 3, 4, 5, 7, 8, 13, 24] {
+            let x = rng.vec(pixels * c_in);
+            let w = rng.vec(c_in * c_out);
+            let b = rng.vec(c_out);
+            let quant = QuantI8::from_weight_io(&w, c_in, c_out);
+            let mut got = vec![0.0; pixels * c_out];
+            let repeats = if pixels >= 7 {
+                (1u64 << 2) | (1u64 << 4)
+            } else {
+                0
+            };
+            if !conv_relu_i8(&x, &b, repeats, &quant, &mut got) {
+                continue;
+            }
+            let x_min = x.iter().copied().fold(f32::INFINITY, f32::min);
+            let x_max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let range = x_max - x_min;
+            let x_scale = range / 255.0;
+            let inv = 255.0 / range;
+            let off = (-f64::from(x_min) * f64::from(inv)) as f32;
+            let q: Vec<i32> = x
+                .iter()
+                .map(|&v| (v.mul_add(inv, off).round_ties_even() as i32 - 128).clamp(-128, 127))
+                .collect();
+            for p in 0..pixels {
+                if p > 0 && repeats >> p & 1 == 1 {
+                    got.copy_within((p - 1) * c_out..p * c_out, p * c_out);
+                    continue;
+                }
+                for co in 0..c_out {
+                    let mut acc = 0i32;
+                    for k in 0..c_in {
+                        let wq = quant.w_packed
+                            [((k / 4 * (c_out / 4) + co / 4) * 4 + co % 4) * 4 + k % 4]
+                            as i32;
+                        acc += q[p * c_in + k] * wq;
+                    }
+                    let pre = b[co]
+                        + (x_min + 128.0 * x_scale) * quant.w_col_sum_scaled[co]
+                        + acc as f32 * (x_scale * quant.w_scale[co]);
+                    let want = pre.max(0.0);
+                    assert!(
+                        (want - got[p * c_out + co]).abs() < 1e-3,
+                        "c_in={c_in} c_out={c_out} px={pixels} p={p} co={co} got={} want={want}",
+                        got[p * c_out + co]
+                    );
+                }
+            }
+        }
+    }
+}

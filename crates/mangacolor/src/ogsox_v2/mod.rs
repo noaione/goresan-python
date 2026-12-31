@@ -299,12 +299,20 @@ fn fill_direct_tile<'a>(
     page: &Page,
     x: usize,
     y: usize,
+    ints_only: bool,
     tile: &'a mut Blocks,
 ) -> Tile<'a> {
     tile.resize(TILE_CELLS);
     for dy in 0..TILE_BLOCKS {
         let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
-        stem_row(model, page, (x, y + dy * BLOCK), tile, slots);
+        let from = (x, y + dy * BLOCK);
+        #[cfg(target_arch = "aarch64")]
+        if ints_only {
+            stem_ints_row(page, from, tile.facts_row_mut(slots));
+            continue;
+        }
+        let _ = ints_only;
+        stem_row(model, page, from, tile, slots);
     }
     std::array::from_fn(|dy| tile.row(dy * TILE_BLOCKS))
 }
@@ -433,7 +441,7 @@ fn try_hi_res_budget(
                 }),
                 None => {
                     let mut out = [0.0f32; VECTOR];
-                    let view = fill_direct_tile(model, page, tx, ty, tile);
+                    let view = fill_direct_tile(model, page, tx, ty, true, tile);
                     tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
                     out
                 }
@@ -479,7 +487,7 @@ fn try_hi_res_budget(
                     }
                 }
                 None => {
-                    let view = fill_direct_tile(model, page, tx, ty, tile);
+                    let view = fill_direct_tile(model, page, tx, ty, false, tile);
                     tile_vector_with(
                         model,
                         &view,
@@ -529,7 +537,7 @@ fn try_hi_res_budget(
                     }
                 }
                 None => {
-                    let view = fill_direct_tile(model, page, tx, ty, tile);
+                    let view = fill_direct_tile(model, page, tx, ty, false, tile);
                     tile_vector_with(model, &view, &mut None, Mode::Fast, None, scratch)
                 }
             };
@@ -740,6 +748,7 @@ fn visit_tiles<R>(
     above: &mut Blocks,
     below: &mut Blocks,
     shared: &mut Vec<Option<SharedRows>>,
+    ints_only: bool,
     mut visit: impl FnMut(&Tile<'_>, Option<[u8; 3]>, &mut Option<SharedRows>) -> R,
 ) -> Vec<R> {
     let (rows, columns) = (
@@ -781,6 +790,11 @@ fn visit_tiles<R>(
                     out.copy_within(end - before - left..end - before, at);
                 }
                 let from = (x + left * BLOCK, y + block_y * BLOCK);
+                #[cfg(target_arch = "aarch64")]
+                if ints_only {
+                    stem_ints_row(page, from, out.facts_row_mut(at + left..end));
+                    continue;
+                }
                 stem_row(model, page, from, out, at + left..end);
             }
             let view: Tile<'_> = std::array::from_fn(|block_y| {
@@ -826,6 +840,7 @@ fn tile_vectors_with(
         above,
         below,
         shared,
+        false,
         |view, solid, slot| {
             let reuse = reuse_turbo.map(|vectors| &vectors[index]);
             index += 1;
@@ -901,6 +916,7 @@ fn tile_turbo_vectors_config(
             above,
             below,
             shared,
+            true,
             |view, solid, slot| {
                 let (vector, chroma) = match solid {
                     Some(color) => {
@@ -1016,6 +1032,11 @@ fn stem_row(
         &model.struct_v2.stem,
         out.row_mut(slots),
     );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn stem_ints_row(page: &Page, (x, y): (usize, usize), out: &mut [backbones::Facts]) {
+    simd::stem_ints_row(&page.pixels, page.width, page.channels, x, y, out);
 }
 
 #[cfg(test)]
