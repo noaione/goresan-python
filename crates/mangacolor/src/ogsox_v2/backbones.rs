@@ -621,30 +621,84 @@ impl StructV2 {
         }
         let mean = mean.map(|sum| sum * CELL_WEIGHT);
 
-        // How far each block sits from its 3x3 neighbourhood; the edges
-        // average only the neighbours that exist.
+        // How far each block sits from its 3x3 neighbourhood; split the 62x62
+        // interior (constant 1/9 weight) from the 1-pixel border.
         let mut mean_high_pass = [0.0f32; 3];
         let mut variance = [0.0f32; 3];
+        const INV_9: f32 = 1.0 / 9.0;
         let around = |at: usize| at.saturating_sub(1)..(at + 2).min(TILE_BLOCKS);
-        for (index, high_pass) in high_pass.iter_mut().enumerate() {
-            let (rows, columns) = (around(index / TILE_BLOCKS), around(index % TILE_BLOCKS));
-            let weight = 1.0 / (rows.len() * columns.len()) as f32;
-            let mut sum = [0.0f32; 3];
-            for y in rows {
-                for d in &d[y * TILE_BLOCKS..][columns.clone()] {
+        for y in 0..TILE_BLOCKS {
+            let row_off = y * TILE_BLOCKS;
+            if (1..TILE_BLOCKS - 1).contains(&y) {
+                for x in [0, TILE_BLOCKS - 1] {
+                    let index = row_off + x;
+                    let (rows, columns) = (around(y), around(x));
+                    let weight = 1.0 / (rows.len() * columns.len()) as f32;
+                    let mut sum = [0.0f32; 3];
+                    for ny in rows {
+                        for nd in &d[ny * TILE_BLOCKS..][columns.clone()] {
+                            for (s, &v) in sum.iter_mut().zip(nd) {
+                                *s += v;
+                            }
+                        }
+                    }
                     for i in 0..3 {
-                        sum[i] += d[i];
+                        let centered = d[index][i] - mean[i];
+                        variance[i] += centered * centered;
+                        let hp = (d[index][i] - sum[i] * weight).abs();
+                        high_pass[index][i] = hp;
+                        mean_high_pass[i] += hp;
+                    }
+                }
+                let r0 = &d[(y - 1) * TILE_BLOCKS..][..TILE_BLOCKS];
+                let r1 = &d[row_off..][..TILE_BLOCKS];
+                let r2 = &d[(y + 1) * TILE_BLOCKS..][..TILE_BLOCKS];
+                for x in 1..TILE_BLOCKS - 1 {
+                    let index = row_off + x;
+                    let cur = r1[x];
+                    for i in 0..3 {
+                        let sum = r0[x - 1][i]
+                            + r0[x][i]
+                            + r0[x + 1][i]
+                            + r1[x - 1][i]
+                            + cur[i]
+                            + r1[x + 1][i]
+                            + r2[x - 1][i]
+                            + r2[x][i]
+                            + r2[x + 1][i];
+                        let centered = cur[i] - mean[i];
+                        variance[i] += centered * centered;
+                        let hp = (cur[i] - sum * INV_9).abs();
+                        high_pass[index][i] = hp;
+                        mean_high_pass[i] += hp;
+                    }
+                }
+            } else {
+                let rows = around(y);
+                for x in 0..TILE_BLOCKS {
+                    let index = row_off + x;
+                    let columns = around(x);
+                    let weight = 1.0 / (rows.len() * columns.len()) as f32;
+                    let mut sum = [0.0f32; 3];
+                    for ny in rows.clone() {
+                        for nd in &d[ny * TILE_BLOCKS..][columns.clone()] {
+                            for (s, &v) in sum.iter_mut().zip(nd) {
+                                *s += v;
+                            }
+                        }
+                    }
+                    for i in 0..3 {
+                        let centered = d[index][i] - mean[i];
+                        variance[i] += centered * centered;
+                        let hp = (d[index][i] - sum[i] * weight).abs();
+                        high_pass[index][i] = hp;
+                        mean_high_pass[i] += hp;
                     }
                 }
             }
-            for i in 0..3 {
-                let centered = d[index][i] - mean[i];
-                variance[i] += centered * centered;
-                high_pass[i] = (d[index][i] - sum[i] * weight).abs();
-                mean_high_pass[i] += high_pass[i];
-            }
         }
         let mean_high_pass = mean_high_pass.map(|sum| sum * CELL_WEIGHT);
+        let inv_mhp = mean_high_pass.map(|m| 1.0 / (m + 0.008));
 
         for (index, input) in input.as_chunks_mut::<49>().0.iter_mut().enumerate() {
             let block = &tile[index];
@@ -662,7 +716,7 @@ impl StructV2 {
                 input[18 + i] = d * luma;
                 input[21 + i] = d * (1.0 - luma);
                 input[24 + i] = high_pass[index][i];
-                input[27 + i] = soft_clamp(d / (mean_high_pass[i] + 0.008), 15.0);
+                input[27 + i] = soft_clamp(d * inv_mhp[i], 15.0);
                 input[30 + i] = d - mean[i];
             }
             input[33..41].copy_from_slice(&block.struct_max);
