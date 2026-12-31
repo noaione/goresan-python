@@ -69,17 +69,16 @@ pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usiz
     let pixel = |x: usize, y: usize| &pixels[(y * width + x) * channels..][..3];
 
     let mut counts = [[[0u32; 511]; BINS]; 2];
-    let mut totals = [0u32; BINS];
     for y in (0..h).step_by(SAMPLE_STEP) {
         for x in (0..w).step_by(SAMPLE_STEP) {
             let pixel = pixel(x, y);
             let bin = luma_bin(pixel);
-            totals[bin] += 1;
             for (counts, cast) in counts.iter_mut().zip(cast(pixel)) {
                 counts[bin][(cast + 255) as usize] += 1;
             }
         }
     }
+    let totals = counts[0].map(|casts| casts.iter().sum::<u32>());
     let samples: u32 = totals.iter().sum();
 
     let mut tint = [[0i32; BINS]; 2];
@@ -244,8 +243,13 @@ mod tests {
         // Too wide for the vector tables, so this one runs the fallback.
         let mut rare = tint;
         rare[0][15] = 200;
+        // So alike that most blocks are settled without their pixels' bins.
+        let narrow: [[i32; BINS]; 2] = [
+            std::array::from_fn(|bin| bin as i32 / 2),
+            std::array::from_fn(|bin| 3 - bin as i32 / 3),
+        ];
         let (width, height) = (53, 37);
-        for (channels, tint) in [(3, tint), (4, tint), (3, rare)] {
+        for (channels, tint) in [(3, tint), (4, tint), (3, rare), (3, narrow), (4, narrow)] {
             let page: Vec<u8> = (0..width * height)
                 .flat_map(|i| {
                     let g = (30 + i * 7 % 190) as i32;
@@ -271,7 +275,7 @@ mod tests {
             // whole blocks and never checked.
             for (x, y) in [(0, 0), (15, 15), (16, 3), (47, 31), (48, 0), (0, 32)] {
                 for side in [0, 2] {
-                    for step in 60..70 {
+                    for step in (60..70).chain(187..197) {
                         let mut page = page.clone();
                         let value = &mut page[(y * width + x) * channels + side];
                         *value = value.wrapping_add(step);
@@ -282,11 +286,14 @@ mod tests {
             assert!(verdicts.iter().all(|&count| count > 0), "{verdicts:?}");
             // One block around `TINT_BLOCK_LIMIT`.
             verdicts = [0; 2];
-            for step in 0..24 {
+            for step in 0..48u8 {
                 let mut page = page.clone();
                 for i in 0..BLOCK * BLOCK {
                     let at = ((16 + i / BLOCK) * width + 32 + i % BLOCK) * channels;
-                    page[at + 2] = page[at + 2].saturating_add(step);
+                    page[at + 2] = match step.checked_sub(24) {
+                        Some(step) => page[at + 2].saturating_sub(step),
+                        None => page[at + 2].saturating_add(step),
+                    };
                 }
                 verdicts[usize::from(check(&page))] += 1;
             }

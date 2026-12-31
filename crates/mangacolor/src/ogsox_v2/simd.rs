@@ -774,13 +774,17 @@ pub(super) fn blocks_match_tint(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
-        assert!(pixels.len() >= width * height * channels);
         // Bins too rare to be limited by `TINT_MAX` can hold any cast.
         let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
         if narrow.iter().flatten().all(Option::is_some) {
             let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
-            // SAFETY: AVX2 was detected and the buffer length checked above.
-            return unsafe { avx2::blocks_match_tint(pixels, width, height, channels, &narrow) };
+            // SAFETY: AVX2 was detected, and every chunk is sixteen whole rows.
+            return pixels[..width * height * channels]
+                .chunks_exact(width * channels * 16)
+                .all(|rows| unsafe {
+                    avx2::rows_surely_match_tint(rows, width, channels, &narrow)
+                        || avx2::blocks_match_tint(rows, width, 16, channels, &narrow)
+                });
         }
     }
     blocks_match_tint_scalar(pixels, width, height, channels, tint)
@@ -1842,6 +1846,59 @@ mod avx2 {
                 _mm_unpacklo_epi64(ba_lo, ba_hi),
             ]
         }
+    }
+
+    /// Whether sixteen rows match `tint` whichever bins their pixels are in,
+    /// which spares most blocks of a tinted page the luma of every pixel.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2, `channels` is 3 or 4 and `rows` covers
+    /// `width * 16 * channels`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn rows_surely_match_tint(
+        rows: &[u8],
+        width: usize,
+        channels: usize,
+        tint: &[[i8; 16]; 2],
+    ) -> bool {
+        let [low, high] = [i8::min, i8::max]
+            .map(|pick| tint.map(|side| i32::from(side.into_iter().reduce(pick).unwrap_or(0))));
+        let mut limits = [[_mm_setzero_si128(); 2]; 2];
+        for side in 0..2 {
+            for (limit, tint) in limits[side].iter_mut().zip([low[side], -high[side]]) {
+                let Ok(steps) = u8::try_from(TINT_PIXEL_MAX + tint) else {
+                    return false;
+                };
+                *limit = _mm_set1_epi8(steps as i8);
+            }
+        }
+        let zero = _mm_setzero_si128();
+        let mut sums = vec![[zero; 2]; width / 16];
+        let mut over = zero;
+        for row in rows.chunks_exact(width * channels) {
+            for (sums, block) in sums.iter_mut().zip(row.chunks_exact(16 * channels)) {
+                // SAFETY: `block` is sixteen pixels long.
+                let [r, g, b] = unsafe { planes_16(block.as_ptr(), channels) };
+                let green = _mm_sad_epu8(g, zero);
+                for ((sum, side), [above, below]) in sums.iter_mut().zip([r, b]).zip(limits) {
+                    let above = _mm_subs_epu8(_mm_subs_epu8(side, g), above);
+                    let below = _mm_subs_epu8(_mm_subs_epu8(g, side), below);
+                    over = _mm_or_si128(over, _mm_or_si128(above, below));
+                    let cast = _mm_sub_epi64(_mm_sad_epu8(side, zero), green);
+                    *sum = _mm_add_epi64(*sum, cast);
+                }
+            }
+        }
+        _mm_testz_si128(over, over) == 1
+            && sums.iter().all(|sums| {
+                (0..2).all(|side| {
+                    let sum = _mm_add_epi64(sums[side], _mm_unpackhi_epi64(sums[side], zero));
+                    let sum = _mm_cvtsi128_si32(sum);
+                    sum - 256 * low[side] <= TINT_BLOCK_LIMIT
+                        && sum - 256 * high[side] >= -TINT_BLOCK_LIMIT
+                })
+            })
     }
 
     /// # Safety
