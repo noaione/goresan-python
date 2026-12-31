@@ -1,7 +1,8 @@
 //! SIMD kernels for OGSOX v2 convolutions.
 //!
 //! Every kernel keeps exact ascending reduction order without fused
-//! multiply-add so outputs match the scalar loops bit for bit.
+//! multiply-add by default so outputs match the scalar loops bit for bit;
+//! enabling the `fma` feature switches `ogsox_v2` convs to fused multiply-add.
 
 use crate::math::{dense_transposed, relu_in_place};
 
@@ -388,6 +389,36 @@ mod neon {
     use super::super::backbones::{Stem, StemBlock};
     use super::is_low_chroma_scalar;
 
+    /// Multiply-accumulate matching scalar order by default, or fused when
+    /// the `fma` feature is enabled.
+    #[inline(always)]
+    unsafe fn mla(acc: float32x4_t, a: float32x4_t, b: float32x4_t) -> float32x4_t {
+        #[cfg(feature = "fma")]
+        unsafe {
+            vfmaq_f32(acc, a, b)
+        }
+        #[cfg(not(feature = "fma"))]
+        unsafe {
+            vaddq_f32(acc, vmulq_f32(a, b))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mla_laneq<const LANE: i32>(
+        acc: float32x4_t,
+        a: float32x4_t,
+        b: float32x4_t,
+    ) -> float32x4_t {
+        #[cfg(feature = "fma")]
+        unsafe {
+            vfmaq_laneq_f32::<LANE>(acc, a, b)
+        }
+        #[cfg(not(feature = "fma"))]
+        unsafe {
+            vaddq_f32(acc, vmulq_laneq_f32::<LANE>(a, b))
+        }
+    }
+
     /// Reduce a 2x2-quarter-grouped difference channel to `(max, min, quarter_mid)`.
     #[inline(always)]
     unsafe fn diff_stats(lo: int16x8_t, hi: int16x8_t, scale: f32) -> (f32, f32, f32) {
@@ -727,28 +758,28 @@ mod neon {
                     for g in 0..OUT_VECS {
                         let w0 = vld1q_f32(wp.add(g * 4));
                         for (row, &x) in acc.iter_mut().zip(&xv) {
-                            row[g] = vaddq_f32(row[g], vmulq_laneq_f32::<0>(w0, x));
+                            row[g] = mla_laneq::<0>(row[g], w0, x);
                         }
                     }
                     let wp = w_base.add((c + 1) * outputs);
                     for g in 0..OUT_VECS {
                         let w1 = vld1q_f32(wp.add(g * 4));
                         for (row, &x) in acc.iter_mut().zip(&xv) {
-                            row[g] = vaddq_f32(row[g], vmulq_laneq_f32::<1>(w1, x));
+                            row[g] = mla_laneq::<1>(row[g], w1, x);
                         }
                     }
                     let wp = w_base.add((c + 2) * outputs);
                     for g in 0..OUT_VECS {
                         let w2 = vld1q_f32(wp.add(g * 4));
                         for (row, &x) in acc.iter_mut().zip(&xv) {
-                            row[g] = vaddq_f32(row[g], vmulq_laneq_f32::<2>(w2, x));
+                            row[g] = mla_laneq::<2>(row[g], w2, x);
                         }
                     }
                     let wp = w_base.add((c + 3) * outputs);
                     for g in 0..OUT_VECS {
                         let w3 = vld1q_f32(wp.add(g * 4));
                         for (row, &x) in acc.iter_mut().zip(&xv) {
-                            row[g] = vaddq_f32(row[g], vmulq_laneq_f32::<3>(w3, x));
+                            row[g] = mla_laneq::<3>(row[g], w3, x);
                         }
                     }
                 }
@@ -764,7 +795,7 @@ mod neon {
                     for g in 0..OUT_VECS {
                         let wv = vld1q_f32(wp.add(g * 4));
                         for (row, &x) in acc.iter_mut().zip(&xv) {
-                            row[g] = vaddq_f32(row[g], vmulq_f32(wv, x));
+                            row[g] = mla(row[g], wv, x);
                         }
                     }
                 }
@@ -782,7 +813,7 @@ mod neon {
                         let relu = vbslq_f32(mask, zero, sum);
                         let result = if RESIDUAL {
                             let sk = vld1q_f32(sp.add(g * 4));
-                            vaddq_f32(sk, vmulq_f32(sc, relu))
+                            mla(sk, sc, relu)
                         } else {
                             relu
                         };
@@ -802,7 +833,7 @@ mod neon {
                     let wp = w_base.add(c * outputs);
                     for (g, a) in acc.iter_mut().enumerate() {
                         let wv = vld1q_f32(wp.add(g * 4));
-                        *a = vaddq_f32(*a, vmulq_f32(wv, xv));
+                        *a = mla(*a, wv, xv);
                     }
                 }
             }
@@ -815,7 +846,7 @@ mod neon {
                     let relu = vbslq_f32(mask, zero, sum);
                     let result = if RESIDUAL {
                         let sk = vld1q_f32(sp.add(g * 4));
-                        vaddq_f32(sk, vmulq_f32(sc, relu))
+                        mla(sk, sc, relu)
                     } else {
                         relu
                     };
@@ -848,7 +879,7 @@ mod neon {
                     unsafe {
                         let val = vld1q_f32(p_ptr.add(g * 4));
                         let wt = vld1q_f32(kw_ptr.add(g * 4));
-                        *a = vaddq_f32(*a, vmulq_f32(val, wt));
+                        *a = mla(*a, val, wt);
                     }
                 }
                 k += 1;
@@ -951,21 +982,21 @@ mod neon {
                         let p4 = vld1q_f32(r0_base.add(base + 4 * channels));
                         let p5 = vld1q_f32(r0_base.add(base + 5 * channels));
 
-                        let mut a0 = vaddq_f32(bv, vmulq_f32(p0, w0));
-                        a0 = vaddq_f32(a0, vmulq_f32(p1, w1));
-                        a0 = vaddq_f32(a0, vmulq_f32(p2, w2));
+                        let mut a0 = mla(bv, p0, w0);
+                        a0 = mla(a0, p1, w1);
+                        a0 = mla(a0, p2, w2);
 
-                        let mut a1 = vaddq_f32(bv, vmulq_f32(p1, w0));
-                        a1 = vaddq_f32(a1, vmulq_f32(p2, w1));
-                        a1 = vaddq_f32(a1, vmulq_f32(p3, w2));
+                        let mut a1 = mla(bv, p1, w0);
+                        a1 = mla(a1, p2, w1);
+                        a1 = mla(a1, p3, w2);
 
-                        let mut a2 = vaddq_f32(bv, vmulq_f32(p2, w0));
-                        a2 = vaddq_f32(a2, vmulq_f32(p3, w1));
-                        a2 = vaddq_f32(a2, vmulq_f32(p4, w2));
+                        let mut a2 = mla(bv, p2, w0);
+                        a2 = mla(a2, p3, w1);
+                        a2 = mla(a2, p4, w2);
 
-                        let mut a3 = vaddq_f32(bv, vmulq_f32(p3, w0));
-                        a3 = vaddq_f32(a3, vmulq_f32(p4, w1));
-                        a3 = vaddq_f32(a3, vmulq_f32(p5, w2));
+                        let mut a3 = mla(bv, p3, w0);
+                        a3 = mla(a3, p4, w1);
+                        a3 = mla(a3, p5, w2);
 
                         let p0 = vld1q_f32(r1_base.add(base));
                         let p1 = vld1q_f32(r1_base.add(base + channels));
@@ -974,21 +1005,21 @@ mod neon {
                         let p4 = vld1q_f32(r1_base.add(base + 4 * channels));
                         let p5 = vld1q_f32(r1_base.add(base + 5 * channels));
 
-                        a0 = vaddq_f32(a0, vmulq_f32(p0, w3));
-                        a0 = vaddq_f32(a0, vmulq_f32(p1, w4));
-                        a0 = vaddq_f32(a0, vmulq_f32(p2, w5));
+                        a0 = mla(a0, p0, w3);
+                        a0 = mla(a0, p1, w4);
+                        a0 = mla(a0, p2, w5);
 
-                        a1 = vaddq_f32(a1, vmulq_f32(p1, w3));
-                        a1 = vaddq_f32(a1, vmulq_f32(p2, w4));
-                        a1 = vaddq_f32(a1, vmulq_f32(p3, w5));
+                        a1 = mla(a1, p1, w3);
+                        a1 = mla(a1, p2, w4);
+                        a1 = mla(a1, p3, w5);
 
-                        a2 = vaddq_f32(a2, vmulq_f32(p2, w3));
-                        a2 = vaddq_f32(a2, vmulq_f32(p3, w4));
-                        a2 = vaddq_f32(a2, vmulq_f32(p4, w5));
+                        a2 = mla(a2, p2, w3);
+                        a2 = mla(a2, p3, w4);
+                        a2 = mla(a2, p4, w5);
 
-                        a3 = vaddq_f32(a3, vmulq_f32(p3, w3));
-                        a3 = vaddq_f32(a3, vmulq_f32(p4, w4));
-                        a3 = vaddq_f32(a3, vmulq_f32(p5, w5));
+                        a3 = mla(a3, p3, w3);
+                        a3 = mla(a3, p4, w4);
+                        a3 = mla(a3, p5, w5);
 
                         let p0 = vld1q_f32(r2_base.add(base));
                         let p1 = vld1q_f32(r2_base.add(base + channels));
@@ -997,21 +1028,21 @@ mod neon {
                         let p4 = vld1q_f32(r2_base.add(base + 4 * channels));
                         let p5 = vld1q_f32(r2_base.add(base + 5 * channels));
 
-                        a0 = vaddq_f32(a0, vmulq_f32(p0, w6));
-                        a0 = vaddq_f32(a0, vmulq_f32(p1, w7));
-                        a0 = vaddq_f32(a0, vmulq_f32(p2, w8));
+                        a0 = mla(a0, p0, w6);
+                        a0 = mla(a0, p1, w7);
+                        a0 = mla(a0, p2, w8);
 
-                        a1 = vaddq_f32(a1, vmulq_f32(p1, w6));
-                        a1 = vaddq_f32(a1, vmulq_f32(p2, w7));
-                        a1 = vaddq_f32(a1, vmulq_f32(p3, w8));
+                        a1 = mla(a1, p1, w6);
+                        a1 = mla(a1, p2, w7);
+                        a1 = mla(a1, p3, w8);
 
-                        a2 = vaddq_f32(a2, vmulq_f32(p2, w6));
-                        a2 = vaddq_f32(a2, vmulq_f32(p3, w7));
-                        a2 = vaddq_f32(a2, vmulq_f32(p4, w8));
+                        a2 = mla(a2, p2, w6);
+                        a2 = mla(a2, p3, w7);
+                        a2 = mla(a2, p4, w8);
 
-                        a3 = vaddq_f32(a3, vmulq_f32(p3, w6));
-                        a3 = vaddq_f32(a3, vmulq_f32(p4, w7));
-                        a3 = vaddq_f32(a3, vmulq_f32(p5, w8));
+                        a3 = mla(a3, p3, w6);
+                        a3 = mla(a3, p4, w7);
+                        a3 = mla(a3, p5, w8);
 
                         let op = row_out.add(x * channels + off);
                         vst1q_f32(op, a0);
@@ -1024,20 +1055,20 @@ mod neon {
                 while x < right_edge {
                     unsafe {
                         let base = (x - 1) * channels + off;
-                        let mut a = vaddq_f32(bv, vmulq_f32(vld1q_f32(r0_base.add(base)), w0));
-                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r0_base.add(base + channels)), w1));
+                        let mut a = mla(bv, vld1q_f32(r0_base.add(base)), w0);
+                        a = mla(a, vld1q_f32(r0_base.add(base + channels)), w1);
                         a = vaddq_f32(
                             a,
                             vmulq_f32(vld1q_f32(r0_base.add(base + 2 * channels)), w2),
                         );
-                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r1_base.add(base)), w3));
-                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r1_base.add(base + channels)), w4));
+                        a = mla(a, vld1q_f32(r1_base.add(base)), w3);
+                        a = mla(a, vld1q_f32(r1_base.add(base + channels)), w4);
                         a = vaddq_f32(
                             a,
                             vmulq_f32(vld1q_f32(r1_base.add(base + 2 * channels)), w5),
                         );
-                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r2_base.add(base)), w6));
-                        a = vaddq_f32(a, vmulq_f32(vld1q_f32(r2_base.add(base + channels)), w7));
+                        a = mla(a, vld1q_f32(r2_base.add(base)), w6);
+                        a = mla(a, vld1q_f32(r2_base.add(base + channels)), w7);
                         a = vaddq_f32(
                             a,
                             vmulq_f32(vld1q_f32(r2_base.add(base + 2 * channels)), w8),
@@ -1075,6 +1106,24 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_match(got: f32, want: f32, label: &str) {
+        #[cfg(feature = "fma")]
+        {
+            let tol = 1e-5 * want.abs().max(1.0);
+            assert!(
+                (got - want).abs() <= tol,
+                "{label}: got {got} want {want} (diff {})",
+                (got - want).abs()
+            );
+        }
+        #[cfg(not(feature = "fma"))]
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{label}: got {got} want {want}"
+        );
+    }
 
     struct Stream(u64);
 
@@ -1115,10 +1164,10 @@ mod tests {
                 conv_relu_scalar(&x, &w, outputs, inputs, &b, &mut want);
                 conv_relu(&x, &w, outputs, inputs, &b, &mut got);
                 for i in 0..want.len() {
-                    assert_eq!(
-                        got[i].to_bits(),
-                        want[i].to_bits(),
-                        "conv_relu {inputs}->{outputs} px={pixels} idx={i}"
+                    assert_match(
+                        got[i],
+                        want[i],
+                        &format!("conv_relu {inputs}->{outputs} px={pixels} idx={i}"),
                     );
                 }
             }
@@ -1140,10 +1189,10 @@ mod tests {
                 conv_relu_residual_scalar(&x, &w, channels, &b, &skip, &scale, &mut want);
                 conv_relu_residual(&x, &w, channels, &b, &skip, &scale, &mut got);
                 for i in 0..want.len() {
-                    assert_eq!(
-                        got[i].to_bits(),
-                        want[i].to_bits(),
-                        "conv_relu_residual c={channels} px={pixels} idx={i}"
+                    assert_match(
+                        got[i],
+                        want[i],
+                        &format!("conv_relu_residual c={channels} px={pixels} idx={i}"),
                     );
                 }
             }
@@ -1163,10 +1212,10 @@ mod tests {
                 depthwise_reflect_scalar(&x, side, &w, &b, &mut want);
                 depthwise_reflect(&x, side, &w, &b, &mut got);
                 for i in 0..want.len() {
-                    assert_eq!(
-                        got[i].to_bits(),
-                        want[i].to_bits(),
-                        "depthwise c={channels} side={side} idx={i}"
+                    assert_match(
+                        got[i],
+                        want[i],
+                        &format!("depthwise c={channels} side={side} idx={i}"),
                     );
                 }
             }

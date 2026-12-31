@@ -10,6 +10,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "CPU manga colour-page detection: OGSOV (colourfulness histogram + five MLPs) and OGSOX (512² tiling + five attention heads)"
 
+[features]
+# Allow fused multiply-add in OGSOX v2 SIMD kernels (faster, not bit-exact).
+fma = []
+
 [dependencies]
 lzma-rust2.workspace = true
 mangafilters.workspace = true

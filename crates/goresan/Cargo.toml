@@ -12,6 +12,7 @@ description = "A collection of library for processing manga pages"
 
 [features]
 vulkan = ["dep:goresan-vulkan"]
+fma = ["mangacolor/fma"]
 
 [dependencies]
 pyo3.workspace = true
