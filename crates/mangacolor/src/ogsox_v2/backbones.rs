@@ -64,7 +64,7 @@ impl Stem {
         std::array::from_fn(|o| self.bias[o] + r * wr[o] + g * wg[o] + b * wb[o])
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[inline]
     pub(super) fn weights(&self) -> (&[[f32; 8]; 3], &[f32; 8]) {
         (&self.weight, &self.bias)
@@ -196,6 +196,18 @@ fn avg_pool(input: &[f32], side: usize, size: usize, channels: usize, out: &mut 
 
 /// Per-channel maximum and mean over all pixels.
 fn max_mean<const C: usize>(data: &[f32]) -> [[f32; C]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(C, 16 | 24 | 32 | 48) {
+        let mut max = [0.0f32; C];
+        let mut mean = [0.0f32; C];
+        if simd::max_mean(data, &mut max, &mut mean) {
+            return [max, mean];
+        }
+    }
+    max_mean_scalar(data)
+}
+
+pub(super) fn max_mean_scalar<const C: usize>(data: &[f32]) -> [[f32; C]; 2] {
     let pixels = data.as_chunks::<C>().0;
     let mut max = [f32::NEG_INFINITY; C];
     let mut mean = [0.0; C];
@@ -210,6 +222,17 @@ fn max_mean<const C: usize>(data: &[f32]) -> [[f32; C]; 2] {
 
 /// Per-channel population standard deviation.
 fn deviation<const C: usize>(data: &[f32], mean: &[f32; C]) -> [f32; C] {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(C, 16 | 24 | 32 | 48) {
+        let mut out = [0.0f32; C];
+        if simd::deviation(data, mean, &mut out) {
+            return out;
+        }
+    }
+    deviation_scalar(data, mean)
+}
+
+pub(super) fn deviation_scalar<const C: usize>(data: &[f32], mean: &[f32; C]) -> [f32; C] {
     let pixels = data.as_chunks::<C>().0;
     let mut sum = [0.0; C];
     for pixel in pixels {

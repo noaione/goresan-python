@@ -25,6 +25,20 @@ pub(super) fn stem_block(
         // for `width` and `channels`, and NEON is part of aarch64.
         return unsafe { neon::stem_block(pixels, width, channels, x, y, avx8_stem, struct_stem) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        if is_x86_feature_detected!("fma") {
+            // SAFETY: `Page::padded` guarantees `(x..x+4, y..y+4)` is in bounds
+            // for `width` and `channels`, and AVX2+FMA were detected above.
+            return unsafe {
+                avx2::stem_block_fma(pixels, width, channels, x, y, avx8_stem, struct_stem)
+            };
+        }
+        // SAFETY: `Page::padded` guarantees `(x..x+4, y..y+4)` is in bounds
+        // for `width` and `channels`, and AVX2 was detected above.
+        return unsafe { avx2::stem_block(pixels, width, channels, x, y, avx8_stem, struct_stem) };
+    }
     stem_block_scalar(pixels, width, channels, x, y, avx8_stem, struct_stem)
 }
 
@@ -128,6 +142,12 @@ pub(super) fn is_low_chroma(
         // remaining chunk lengths before every load.
         return unsafe { neon::is_low_chroma(pixels, channels, max_delta, max_stray) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected above and the function checks remaining
+        // chunk lengths before every load.
+        return unsafe { avx2::is_low_chroma(pixels, channels, max_delta, max_stray) };
+    }
     is_low_chroma_scalar(pixels, channels, max_delta, max_stray)
 }
 
@@ -207,6 +227,119 @@ pub(super) fn conv_relu(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        let has_fma = is_x86_feature_detected!("fma");
+        // SAFETY: slice lengths were checked above and AVX2 (and FMA when
+        // dispatched) were detected.
+        unsafe {
+            match outputs {
+                16 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<2, 4, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            &[],
+                            &[],
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<2, 4, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        &[],
+                        &[],
+                        out,
+                    );
+                    return;
+                }
+                24 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<3, 4, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            &[],
+                            &[],
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<3, 4, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        &[],
+                        &[],
+                        out,
+                    );
+                    return;
+                }
+                32 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<4, 2, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            &[],
+                            &[],
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<4, 2, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        &[],
+                        &[],
+                        out,
+                    );
+                    return;
+                }
+                48 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<6, 2, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            &[],
+                            &[],
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<6, 2, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        &[],
+                        &[],
+                        out,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     conv_relu_scalar(input, weight, outputs, inputs, bias, out);
 }
 
@@ -266,7 +399,118 @@ pub(super) fn conv_relu_residual(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        let has_fma = is_x86_feature_detected!("fma");
+        // SAFETY: slice lengths were checked above and AVX2 (and FMA when
+        // dispatched) were detected.
+        unsafe {
+            match channels {
+                16 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<2, 4, true>(
+                            input, weight, inputs, bias, skip, scale, out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<2, 4, true>(
+                        input, weight, inputs, bias, skip, scale, out,
+                    );
+                    return;
+                }
+                24 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<3, 4, true>(
+                            input, weight, inputs, bias, skip, scale, out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<3, 4, true>(
+                        input, weight, inputs, bias, skip, scale, out,
+                    );
+                    return;
+                }
+                32 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<4, 2, true>(
+                            input, weight, inputs, bias, skip, scale, out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<4, 2, true>(
+                        input, weight, inputs, bias, skip, scale, out,
+                    );
+                    return;
+                }
+                48 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<6, 2, true>(
+                            input, weight, inputs, bias, skip, scale, out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<6, 2, true>(
+                        input, weight, inputs, bias, skip, scale, out,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     conv_relu_residual_scalar(input, weight, inputs, bias, skip, scale, out);
+}
+
+/// Per-channel maximum and mean over `data` when an AVX2 kernel covers `max.len()`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn max_mean(data: &[f32], max: &mut [f32], mean: &mut [f32]) -> bool {
+    let channels = max.len();
+    if mean.len() != channels || !data.len().is_multiple_of(channels) || data.is_empty() {
+        return false;
+    }
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: slice lengths were verified above and AVX2 was detected.
+    unsafe {
+        match channels {
+            16 => avx2::max_mean::<2>(data, max, mean),
+            24 => avx2::max_mean::<3>(data, max, mean),
+            32 => avx2::max_mean::<4>(data, max, mean),
+            48 => avx2::max_mean::<6>(data, max, mean),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Per-channel population standard deviation over `data` when an AVX2 kernel covers `mean.len()`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn deviation(data: &[f32], mean: &[f32], out: &mut [f32]) -> bool {
+    let channels = mean.len();
+    if out.len() != channels || !data.len().is_multiple_of(channels) || data.is_empty() {
+        return false;
+    }
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: slice lengths were verified above and AVX2 was detected.
+    unsafe {
+        match channels {
+            16 => avx2::deviation::<2>(data, mean, out),
+            24 => avx2::deviation::<3>(data, mean, out),
+            32 => avx2::deviation::<4>(data, mean, out),
+            48 => avx2::deviation::<6>(data, mean, out),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// 3x3 depthwise convolution with reflected edges, for `side >= 2`.
@@ -305,6 +549,55 @@ pub(super) fn depthwise_reflect(
                 }
                 48 => {
                     neon::depthwise_reflect::<12>(input, side, weight, bias, out);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        let has_fma = is_x86_feature_detected!("fma");
+        // SAFETY: slice lengths and `side >= 2` were checked above, and AVX2
+        // (and FMA when dispatched) were detected.
+        unsafe {
+            match channels {
+                16 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_fma::<2>(input, side, weight, bias, out);
+                        return;
+                    }
+                    avx2::depthwise_reflect::<2>(input, side, weight, bias, out);
+                    return;
+                }
+                24 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_fma::<3>(input, side, weight, bias, out);
+                        return;
+                    }
+                    avx2::depthwise_reflect::<3>(input, side, weight, bias, out);
+                    return;
+                }
+                32 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_fma::<4>(input, side, weight, bias, out);
+                        return;
+                    }
+                    avx2::depthwise_reflect::<4>(input, side, weight, bias, out);
+                    return;
+                }
+                48 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_fma::<6>(input, side, weight, bias, out);
+                        return;
+                    }
+                    avx2::depthwise_reflect::<6>(input, side, weight, bias, out);
                     return;
                 }
                 _ => {}
@@ -1103,6 +1396,822 @@ mod neon {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    use super::super::backbones::{Stem, StemBlock};
+    use super::is_low_chroma_scalar;
+
+    /// The shuffle that gathers `channel` of sixteen RGB pixels in one 128-bit
+    /// lane from that lane's `chunk`-th 16 bytes; other bytes are zeroed.
+    const fn rgb_mask(channel: usize, chunk: usize) -> [u8; 16] {
+        let mut mask = [0x80u8; 16];
+        let mut pixel = 0;
+        while pixel < 16 {
+            let byte = pixel * 3 + channel;
+            if byte / 16 == chunk {
+                mask[pixel] = (byte % 16) as u8;
+            }
+            pixel += 1;
+        }
+        mask
+    }
+
+    const fn both_lanes(mask: [u8; 16]) -> [u8; 32] {
+        let mut wide = [0u8; 32];
+        let mut i = 0;
+        while i < 16 {
+            wide[i] = mask[i];
+            wide[i + 16] = mask[i];
+            i += 1;
+        }
+        wide
+    }
+
+    const RGB_MASKS: [[[u8; 32]; 3]; 3] = {
+        let mut masks = [[[0u8; 32]; 3]; 3];
+        let mut ch = 0;
+        while ch < 3 {
+            let mut chunk = 0;
+            while chunk < 3 {
+                masks[ch][chunk] = both_lanes(rgb_mask(ch, chunk));
+                chunk += 1;
+            }
+            ch += 1;
+        }
+        masks
+    };
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hmax_epi16_128(v: __m128i) -> i16 {
+        let v = _mm_max_epi16(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+        let v = _mm_max_epi16(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
+        let v = _mm_max_epi16(v, _mm_shufflelo_epi16::<0b01_00_11_10>(v));
+        let v = _mm_max_epi16(v, _mm_shufflelo_epi16::<0b10_11_00_01>(v));
+        _mm_extract_epi16::<0>(v) as i16
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hmin_epi16_128(v: __m128i) -> i16 {
+        let v = _mm_min_epi16(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+        let v = _mm_min_epi16(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
+        let v = _mm_min_epi16(v, _mm_shufflelo_epi16::<0b01_00_11_10>(v));
+        let v = _mm_min_epi16(v, _mm_shufflelo_epi16::<0b10_11_00_01>(v));
+        _mm_extract_epi16::<0>(v) as i16
+    }
+
+    const UNIT_LUT: [f32; 256] = {
+        let mut lut = [0.0f32; 256];
+        let mut i = 0;
+        while i < 256 {
+            lut[i] = (i as f32) * (1.0 / 255.0);
+            i += 1;
+        }
+        lut
+    };
+
+    /// Reduce a 2x2-quarter-grouped difference channel (16 pixels as i16) to
+    /// `(max, min, quarter_mid)`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn diff_stats(d: __m256i, scale: f32) -> (f32, f32, f32) {
+        // Each 2x2 quarter occupies four contiguous i16 lanes (one u64), so
+        // quarter max/min already reduce to four identical copies per quarter.
+        let qmax = _mm256_max_epi16(d, _mm256_shufflelo_epi16::<0b10_11_00_01>(d));
+        let qmax = _mm256_max_epi16(qmax, _mm256_shufflehi_epi16::<0b10_11_00_01>(qmax));
+        let qmax = _mm256_max_epi16(qmax, _mm256_shuffle_epi32::<0b10_11_00_01>(qmax));
+
+        let qmin = _mm256_min_epi16(d, _mm256_shufflelo_epi16::<0b10_11_00_01>(d));
+        let qmin = _mm256_min_epi16(qmin, _mm256_shufflehi_epi16::<0b10_11_00_01>(qmin));
+        let qmin = _mm256_min_epi16(qmin, _mm256_shuffle_epi32::<0b10_11_00_01>(qmin));
+
+        let qmax_4 = _mm_max_epi16(
+            _mm256_castsi256_si128(qmax),
+            _mm256_extracti128_si256::<1>(qmax),
+        );
+        let qmin_4 = _mm_min_epi16(
+            _mm256_castsi256_si128(qmin),
+            _mm256_extracti128_si256::<1>(qmin),
+        );
+        let max_d = f32::from(unsafe {
+            hmax_epi16_128(_mm_max_epi16(
+                qmax_4,
+                _mm_shuffle_epi32::<0b01_00_11_10>(qmax_4),
+            ))
+        }) * scale;
+        let min_d = f32::from(unsafe {
+            hmin_epi16_128(_mm_min_epi16(
+                qmin_4,
+                _mm_shuffle_epi32::<0b01_00_11_10>(qmin_4),
+            ))
+        }) * scale;
+
+        let mid = _mm256_abs_epi16(_mm256_add_epi16(qmax, qmin));
+        let mid_4 = _mm_max_epi16(
+            _mm256_castsi256_si128(mid),
+            _mm256_extracti128_si256::<1>(mid),
+        );
+        let quarter_mid = f32::from(unsafe { hmax_epi16_128(mid_4) }) * scale;
+        (max_d, min_d, quarter_mid)
+    }
+
+    macro_rules! define_stem_block {
+        ($name:ident, $features:literal, $mla:expr, $split_sum:expr) => {
+            /// Reduce one 4x4 block of interleaved RGB or RGBA pixels.
+            ///
+            /// Evaluates both 3->8 stems output-parallel (all 8 channels in
+            /// one `__m256`) so zero horizontal reductions are needed and
+            /// `avx8_mean` follows ascending row-major pixel order.
+            ///
+            /// # Safety
+            ///
+            /// Caller guarantees the required x86 features, `(x..x+4, y..y+4)`
+            /// is inside `pixels` with row width `width`, and `channels` is 3
+            /// or 4.
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $name(
+                pixels: &[u8],
+                width: usize,
+                channels: usize,
+                x: usize,
+                y: usize,
+                avx8_stem: &Stem,
+                struct_stem: &Stem,
+            ) -> StemBlock {
+                const INV_255: f32 = 1.0 / 255.0;
+                const INV_4080: f32 = 1.0 / (16.0 * 255.0);
+
+                // Load in 2x2-quarter order for `diff_stats`:
+                // [q0 (0,0)(0,1)(1,0)(1,1), q1 (0,2)(0,3)(1,2)(1,3), q2 ..., q3 ...].
+                let mut r = [0u8; 16];
+                let mut g = [0u8; 16];
+                let mut b = [0u8; 16];
+                let row_bytes = width * channels;
+                let base = unsafe { pixels.as_ptr().add(y * row_bytes + x * channels) };
+                let dst = [(0usize, 4usize), (2, 6), (8, 12), (10, 14)];
+                for (dy, (q_left, q_right)) in dst.into_iter().enumerate() {
+                    let row = unsafe { base.add(dy * row_bytes) };
+                    for dx in 0..2 {
+                        let p = unsafe { row.add(dx * channels) };
+                        r[q_left + dx] = unsafe { *p };
+                        g[q_left + dx] = unsafe { *p.add(1) };
+                        b[q_left + dx] = unsafe { *p.add(2) };
+                    }
+                    for dx in 0..2 {
+                        let p = unsafe { row.add((dx + 2) * channels) };
+                        r[q_right + dx] = unsafe { *p };
+                        g[q_right + dx] = unsafe { *p.add(1) };
+                        b[q_right + dx] = unsafe { *p.add(2) };
+                    }
+                }
+
+                unsafe {
+                    let rv = _mm_loadu_si128(r.as_ptr() as *const __m128i);
+                    let gv = _mm_loadu_si128(g.as_ptr() as *const __m128i);
+                    let bv = _mm_loadu_si128(b.as_ptr() as *const __m128i);
+
+                    let eq = _mm_and_si128(
+                        _mm_and_si128(
+                            _mm_cmpeq_epi8(rv, _mm_set1_epi8(r[0] as i8)),
+                            _mm_cmpeq_epi8(gv, _mm_set1_epi8(g[0] as i8)),
+                        ),
+                        _mm_cmpeq_epi8(bv, _mm_set1_epi8(b[0] as i8)),
+                    );
+                    if _mm_movemask_epi8(eq) == 0xffff {
+                        let first = [r[0], g[0], b[0]];
+                        let unit = first.map(|value| f32::from(value) * INV_255);
+                        let d = [unit[0] - unit[1], unit[1] - unit[2], unit[0] - unit[2]];
+                        let avx8 = avx8_stem.eval(unit).map(f32::abs);
+                        let struct_max = struct_stem.eval(unit).map(f32::abs);
+                        return StemBlock {
+                            mean_rgb: unit,
+                            max_d: d,
+                            min_d: d,
+                            green_range: 0.0,
+                            quarter_mid: d.map(|v| (2.0 * v).abs()),
+                            avx8_max: avx8,
+                            avx8_mean: avx8,
+                            struct_max,
+                            solid: Some(first),
+                        };
+                    }
+
+                    let zero = _mm_setzero_si128();
+                    let sum_u8 = |v: __m128i| -> u32 {
+                        let s = _mm_sad_epu8(v, zero);
+                        (_mm_extract_epi64::<0>(s) + _mm_extract_epi64::<1>(s)) as u32
+                    };
+                    let sum_r = sum_u8(rv);
+                    let sum_g = sum_u8(gv);
+                    let sum_b = sum_u8(bv);
+
+                    let mut gmin = _mm_min_epu8(gv, _mm_shuffle_epi32::<0b01_00_11_10>(gv));
+                    gmin = _mm_min_epu8(gmin, _mm_shuffle_epi32::<0b10_11_00_01>(gmin));
+                    gmin = _mm_min_epu8(gmin, _mm_srli_epi32::<16>(gmin));
+                    gmin = _mm_min_epu8(gmin, _mm_srli_epi16::<8>(gmin));
+
+                    let mut gmax = _mm_max_epu8(gv, _mm_shuffle_epi32::<0b01_00_11_10>(gv));
+                    gmax = _mm_max_epu8(gmax, _mm_shuffle_epi32::<0b10_11_00_01>(gmax));
+                    gmax = _mm_max_epu8(gmax, _mm_srli_epi32::<16>(gmax));
+                    gmax = _mm_max_epu8(gmax, _mm_srli_epi16::<8>(gmax));
+                    let g_range = (_mm_extract_epi8::<0>(gmax) - _mm_extract_epi8::<0>(gmin)) as u8;
+
+                    let r16 = _mm256_cvtepu8_epi16(rv);
+                    let g16 = _mm256_cvtepu8_epi16(gv);
+                    let b16 = _mm256_cvtepu8_epi16(bv);
+                    let (mx0, mn0, qm0) = diff_stats(_mm256_sub_epi16(r16, g16), INV_255);
+                    let (mx1, mn1, qm1) = diff_stats(_mm256_sub_epi16(g16, b16), INV_255);
+                    let (mx2, mn2, qm2) = diff_stats(_mm256_sub_epi16(r16, b16), INV_255);
+
+                    let mla = $mla;
+                    let ([a_wr, a_wg, a_wb], a_bias) = avx8_stem.weights();
+                    let ([s_wr, s_wg, s_wb], s_bias) = struct_stem.weights();
+                    let a_wr = _mm256_loadu_ps(a_wr.as_ptr());
+                    let a_wg = _mm256_loadu_ps(a_wg.as_ptr());
+                    let a_wb = _mm256_loadu_ps(a_wb.as_ptr());
+                    let a_bv = _mm256_loadu_ps(a_bias.as_ptr());
+                    let s_wr = _mm256_loadu_ps(s_wr.as_ptr());
+                    let s_wg = _mm256_loadu_ps(s_wg.as_ptr());
+                    let s_wb = _mm256_loadu_ps(s_wb.as_ptr());
+                    let s_bv = _mm256_loadu_ps(s_bias.as_ptr());
+
+                    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+                    let mut a_max = _mm256_setzero_ps();
+                    let mut a_sum0 = _mm256_setzero_ps();
+                    let mut a_sum1 = _mm256_setzero_ps();
+                    let mut s_max = _mm256_setzero_ps();
+
+                    // Row-major order matches `stem_block_scalar` bit for bit
+                    // when `fma` is disabled. With `fma` enabled, two
+                    // independent sum chains hide the add latency.
+                    const ROW_ORDER: [usize; 16] =
+                        [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+                    for (step, idx) in ROW_ORDER.into_iter().enumerate() {
+                        let rf = _mm256_broadcast_ss(&UNIT_LUT[usize::from(r[idx])]);
+                        let gf = _mm256_broadcast_ss(&UNIT_LUT[usize::from(g[idx])]);
+                        let bf = _mm256_broadcast_ss(&UNIT_LUT[usize::from(b[idx])]);
+                        let av = _mm256_and_ps(
+                            mla(mla(mla(a_bv, rf, a_wr), gf, a_wg), bf, a_wb),
+                            abs_mask,
+                        );
+                        let sv = _mm256_and_ps(
+                            mla(mla(mla(s_bv, rf, s_wr), gf, s_wg), bf, s_wb),
+                            abs_mask,
+                        );
+                        a_max = _mm256_max_ps(a_max, av);
+                        if $split_sum && (step & 1) == 1 {
+                            a_sum1 = _mm256_add_ps(a_sum1, av);
+                        } else {
+                            a_sum0 = _mm256_add_ps(a_sum0, av);
+                        }
+                        s_max = _mm256_max_ps(s_max, sv);
+                    }
+                    let a_sum = if $split_sum {
+                        _mm256_add_ps(a_sum0, a_sum1)
+                    } else {
+                        a_sum0
+                    };
+
+                    let mut avx8_max = [0.0f32; 8];
+                    let mut avx8_mean = [0.0f32; 8];
+                    let mut struct_max = [0.0f32; 8];
+                    _mm256_storeu_ps(avx8_max.as_mut_ptr(), a_max);
+                    _mm256_storeu_ps(
+                        avx8_mean.as_mut_ptr(),
+                        _mm256_mul_ps(a_sum, _mm256_set1_ps(1.0 / 16.0)),
+                    );
+                    _mm256_storeu_ps(struct_max.as_mut_ptr(), s_max);
+
+                    StemBlock {
+                        mean_rgb: [
+                            sum_r as f32 * INV_4080,
+                            sum_g as f32 * INV_4080,
+                            sum_b as f32 * INV_4080,
+                        ],
+                        max_d: [mx0, mx1, mx2],
+                        min_d: [mn0, mn1, mn2],
+                        green_range: f32::from(g_range) * INV_255,
+                        quarter_mid: [qm0, qm1, qm2],
+                        avx8_max,
+                        avx8_mean,
+                        struct_max,
+                        solid: None,
+                    }
+                }
+            }
+        };
+    }
+
+    define_stem_block!(
+        stem_block,
+        "avx2",
+        |acc, a, b| _mm256_add_ps(acc, _mm256_mul_ps(a, b)),
+        false
+    );
+    #[cfg(feature = "fma")]
+    define_stem_block!(
+        stem_block_fma,
+        "avx2,fma",
+        |acc, a, b| _mm256_fmadd_ps(a, b, acc),
+        true
+    );
+
+    /// Check 32 pixels per iteration; only count lanes when a violation occurs.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2 and `channels` is 3 or 4.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn is_low_chroma(
+        pixels: &[u8],
+        channels: usize,
+        max_delta: u8,
+        max_stray: usize,
+    ) -> bool {
+        unsafe {
+            let threshold = _mm256_set1_epi8(max_delta as i8);
+            let zero = _mm256_setzero_si256();
+            let chunk_bytes = 32 * channels;
+            let mut ptr = pixels.as_ptr();
+            let mut remaining = pixels.len();
+            let mut strays = 0usize;
+
+            if channels == 4 {
+                let mask_b = _mm256_set1_epi32(0xff);
+                let thresh_d = _mm256_set1_epi32(i32::from(max_delta));
+                while remaining >= chunk_bytes {
+                    let mut any = zero;
+                    let mut exceeds = [zero; 4];
+                    for (i, slot) in exceeds.iter_mut().enumerate() {
+                        let v = _mm256_loadu_si256(ptr.add(i * 32) as *const __m256i);
+                        let r = _mm256_and_si256(v, mask_b);
+                        let g = _mm256_and_si256(_mm256_srli_epi32::<8>(v), mask_b);
+                        let b = _mm256_and_si256(_mm256_srli_epi32::<16>(v), mask_b);
+                        let drg = _mm256_or_si256(_mm256_subs_epu8(r, g), _mm256_subs_epu8(g, r));
+                        let dbg = _mm256_or_si256(_mm256_subs_epu8(b, g), _mm256_subs_epu8(g, b));
+                        let ex = _mm256_subs_epu8(_mm256_max_epu8(drg, dbg), thresh_d);
+                        *slot = ex;
+                        any = _mm256_or_si256(any, ex);
+                    }
+                    if _mm256_testz_si256(any, any) == 0 {
+                        let mut count = 0usize;
+                        for ex in exceeds {
+                            let eq0 = _mm256_cmpeq_epi8(ex, zero);
+                            let mask = !(_mm256_movemask_epi8(eq0) as u32) & 0x1111_1111;
+                            count += mask.count_ones() as usize;
+                        }
+                        strays = strays.saturating_add(count);
+                        if strays > max_stray {
+                            return false;
+                        }
+                    }
+                    ptr = ptr.add(chunk_bytes);
+                    remaining -= chunk_bytes;
+                }
+            } else {
+                let load_m = |ch: usize, chunk: usize| {
+                    _mm256_loadu_si256(RGB_MASKS[ch][chunk].as_ptr() as *const __m256i)
+                };
+                let (r0, r1, r2) = (load_m(0, 0), load_m(0, 1), load_m(0, 2));
+                let (g0, g1, g2) = (load_m(1, 0), load_m(1, 1), load_m(1, 2));
+                let (b0, b1, b2) = (load_m(2, 0), load_m(2, 1), load_m(2, 2));
+                let pair = |lo: *const u8, hi: *const u8| {
+                    _mm256_set_m128i(
+                        _mm_loadu_si128(hi as *const __m128i),
+                        _mm_loadu_si128(lo as *const __m128i),
+                    )
+                };
+                let gather = |c0, c1, c2, m0, m1, m2| {
+                    _mm256_or_si256(
+                        _mm256_or_si256(_mm256_shuffle_epi8(c0, m0), _mm256_shuffle_epi8(c1, m1)),
+                        _mm256_shuffle_epi8(c2, m2),
+                    )
+                };
+                while remaining >= chunk_bytes {
+                    let c0 = pair(ptr, ptr.add(48));
+                    let c1 = pair(ptr.add(16), ptr.add(64));
+                    let c2 = pair(ptr.add(32), ptr.add(80));
+                    let r = gather(c0, c1, c2, r0, r1, r2);
+                    let g = gather(c0, c1, c2, g0, g1, g2);
+                    let b = gather(c0, c1, c2, b0, b1, b2);
+                    let drg = _mm256_or_si256(_mm256_subs_epu8(r, g), _mm256_subs_epu8(g, r));
+                    let dbg = _mm256_or_si256(_mm256_subs_epu8(b, g), _mm256_subs_epu8(g, b));
+                    let ex = _mm256_subs_epu8(_mm256_max_epu8(drg, dbg), threshold);
+                    if _mm256_testz_si256(ex, ex) == 0 {
+                        let eq0 = _mm256_cmpeq_epi8(ex, zero);
+                        let count = (!(_mm256_movemask_epi8(eq0) as u32)).count_ones() as usize;
+                        strays = strays.saturating_add(count);
+                        if strays > max_stray {
+                            return false;
+                        }
+                    }
+                    ptr = ptr.add(chunk_bytes);
+                    remaining -= chunk_bytes;
+                }
+            }
+
+            let tail = std::slice::from_raw_parts(ptr, remaining);
+            is_low_chroma_scalar(tail, channels, max_delta, max_stray - strays)
+        }
+    }
+
+    macro_rules! define_conv_relu_batched {
+        ($name:ident, $features:literal, $mla:expr) => {
+            /// Compute `PIXELS` positions and `OUT_VECS * 8` output channels
+            /// per step, keeping `PIXELS * OUT_VECS` accumulators in registers.
+            ///
+            /// # Safety
+            ///
+            /// Caller guarantees the required x86 features, and:
+            /// - `weight.len() == inputs * OUT_VECS * 8`
+            /// - `bias.len() == OUT_VECS * 8`
+            /// - `input.len() == count * inputs`, `out.len() == count * OUT_VECS * 8`
+            /// - if `RESIDUAL`, `skip.len() == out.len()` and `scale.len() == OUT_VECS * 8`.
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $name<
+                const OUT_VECS: usize,
+                const PIXELS: usize,
+                const RESIDUAL: bool,
+            >(
+                input: &[f32],
+                weight: &[f32],
+                inputs: usize,
+                bias: &[f32],
+                skip: &[f32],
+                scale: &[f32],
+                out: &mut [f32],
+            ) {
+                unsafe {
+                    let outputs = OUT_VECS * 8;
+                    let count = out.len() / outputs;
+                    let mla = $mla;
+
+                    let mut p = 0usize;
+                    let w_base = weight.as_ptr();
+                    let in_base = input.as_ptr();
+                    let out_base = out.as_mut_ptr();
+                    let skip_base = skip.as_ptr();
+
+                    while p + PIXELS <= count {
+                        let mut acc = [[_mm256_setzero_ps(); OUT_VECS]; PIXELS];
+                        for c in 0..inputs {
+                            let wp = w_base.add(c * outputs);
+                            for g in 0..OUT_VECS {
+                                // Keep one weight vector live at a time so
+                                // `OUT_VECS = 3, PIXELS = 4` (12 acc + 1 w +
+                                // 1 x = 14 regs) never spills on AVX2.
+                                let wv = _mm256_loadu_ps(wp.add(g * 8));
+                                for (px, row) in acc.iter_mut().enumerate() {
+                                    let xv =
+                                        _mm256_broadcast_ss(&*in_base.add((p + px) * inputs + c));
+                                    row[g] = mla(row[g], wv, xv);
+                                }
+                            }
+                        }
+                        let zero = _mm256_setzero_ps();
+                        for (px, row) in acc.into_iter().enumerate() {
+                            let op = out_base.add((p + px) * outputs);
+                            let sp = skip_base.add((p + px) * outputs);
+                            for (g, a) in row.into_iter().enumerate() {
+                                let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                                let sum = _mm256_add_ps(a, b);
+                                // Matches scalar `if value < 0.0 { 0.0 } else { value }`
+                                // bit for bit, including -0.0 and NaN.
+                                let mask = _mm256_cmp_ps::<_CMP_LT_OQ>(sum, zero);
+                                let relu = _mm256_blendv_ps(sum, zero, mask);
+                                let result = if RESIDUAL {
+                                    let sk = _mm256_loadu_ps(sp.add(g * 8));
+                                    let sc = _mm256_loadu_ps(scale.as_ptr().add(g * 8));
+                                    mla(sk, sc, relu)
+                                } else {
+                                    relu
+                                };
+                                _mm256_storeu_ps(op.add(g * 8), result);
+                            }
+                        }
+                        p += PIXELS;
+                    }
+
+                    // Remaining pixels (< PIXELS).
+                    while p < count {
+                        let mut acc = [_mm256_setzero_ps(); OUT_VECS];
+                        for c in 0..inputs {
+                            let xv = _mm256_broadcast_ss(&*in_base.add(p * inputs + c));
+                            let wp = w_base.add(c * outputs);
+                            for (g, a) in acc.iter_mut().enumerate() {
+                                let wv = _mm256_loadu_ps(wp.add(g * 8));
+                                *a = mla(*a, wv, xv);
+                            }
+                        }
+                        let zero = _mm256_setzero_ps();
+                        let op = out_base.add(p * outputs);
+                        let sp = skip_base.add(p * outputs);
+                        for (g, a) in acc.into_iter().enumerate() {
+                            let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                            let sum = _mm256_add_ps(a, b);
+                            let mask = _mm256_cmp_ps::<_CMP_LT_OQ>(sum, zero);
+                            let relu = _mm256_blendv_ps(sum, zero, mask);
+                            let result = if RESIDUAL {
+                                let sk = _mm256_loadu_ps(sp.add(g * 8));
+                                let sc = _mm256_loadu_ps(scale.as_ptr().add(g * 8));
+                                mla(sk, sc, relu)
+                            } else {
+                                relu
+                            };
+                            _mm256_storeu_ps(op.add(g * 8), result);
+                        }
+                        p += 1;
+                    }
+                }
+            }
+        };
+    }
+
+    define_conv_relu_batched!(conv_relu_batched, "avx2", |acc, a, b| {
+        _mm256_add_ps(acc, _mm256_mul_ps(a, b))
+    });
+    #[cfg(feature = "fma")]
+    define_conv_relu_batched!(conv_relu_batched_fma, "avx2,fma", |acc, a, b| {
+        _mm256_fmadd_ps(a, b, acc)
+    });
+
+    macro_rules! define_depthwise_reflect {
+        ($name:ident, $features:literal, $mla:expr) => {
+            /// 3x3 depthwise convolution with reflected edges, splitting the
+            /// interior from the 1-pixel border.
+            ///
+            /// Interior pixels are processed 4 horizontally at a time per
+            /// 8-channel vector so the 9 kernel weights stay in registers
+            /// across the row and each horizontal neighbor load is reused.
+            ///
+            /// # Safety
+            ///
+            /// Caller guarantees the required x86 features, `side >= 2`,
+            /// `weight.len() == 9 * VECS * 8`, `bias.len() == VECS * 8`, and
+            /// `input.len() == out.len() == side * side * VECS * 8`.
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $name<const VECS: usize>(
+                input: &[f32],
+                side: usize,
+                weight: &[f32],
+                bias: &[f32],
+                out: &mut [f32],
+            ) {
+                unsafe {
+                    let channels = VECS * 8;
+                    let zero = _mm256_setzero_ps();
+                    let mla = $mla;
+                    let mut bias_v = [zero; VECS];
+                    for (g, bv) in bias_v.iter_mut().enumerate() {
+                        *bv = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                    }
+                    let in_base = input.as_ptr();
+                    let w_base = weight.as_ptr();
+                    let out_base = out.as_mut_ptr();
+                    let row_stride = side * channels;
+
+                    let reflect = |at: usize| -> [usize; 3] {
+                        let before = if at == 0 { 1 } else { at - 1 };
+                        let after = if at + 1 == side { side - 2 } else { at + 1 };
+                        [before, at, after]
+                    };
+
+                    let pixel = |ys: [usize; 3], xs: [usize; 3], out_ptr: *mut f32| {
+                        let mut acc = bias_v;
+                        let mut k = 0usize;
+                        for y in ys {
+                            let row = y * side;
+                            for x in xs {
+                                let p_ptr = in_base.add((row + x) * channels);
+                                let kw_ptr = w_base.add(k * channels);
+                                for (g, a) in acc.iter_mut().enumerate() {
+                                    let val = _mm256_loadu_ps(p_ptr.add(g * 8));
+                                    let wt = _mm256_loadu_ps(kw_ptr.add(g * 8));
+                                    *a = mla(*a, val, wt);
+                                }
+                                k += 1;
+                            }
+                        }
+                        for (g, a) in acc.into_iter().enumerate() {
+                            _mm256_storeu_ps(out_ptr.add(g * 8), a);
+                        }
+                    };
+
+                    // Top row.
+                    let ys = reflect(0);
+                    for x in 0..side {
+                        pixel(ys, reflect(x), out_base.add(x * channels));
+                    }
+
+                    // Interior rows: left border, 4px sliding-window interior, right border.
+                    for y in 1..side - 1 {
+                        let row_out = out_base.add(y * row_stride);
+                        pixel([y - 1, y, y + 1], reflect(0), row_out);
+
+                        let r0_base = in_base.add((y - 1) * row_stride);
+                        let r1_base = in_base.add(y * row_stride);
+                        let r2_base = in_base.add((y + 1) * row_stride);
+                        let right_edge = side - 1;
+
+                        for (g, &bv) in bias_v.iter().enumerate() {
+                            let off = g * 8;
+                            let w0 = _mm256_loadu_ps(w_base.add(off));
+                            let w1 = _mm256_loadu_ps(w_base.add(channels + off));
+                            let w2 = _mm256_loadu_ps(w_base.add(2 * channels + off));
+                            let w3 = _mm256_loadu_ps(w_base.add(3 * channels + off));
+                            let w4 = _mm256_loadu_ps(w_base.add(4 * channels + off));
+                            let w5 = _mm256_loadu_ps(w_base.add(5 * channels + off));
+                            let w6 = _mm256_loadu_ps(w_base.add(6 * channels + off));
+                            let w7 = _mm256_loadu_ps(w_base.add(7 * channels + off));
+                            let w8 = _mm256_loadu_ps(w_base.add(8 * channels + off));
+
+                            let mut x = 1usize;
+                            while x + 4 <= right_edge {
+                                // Stream one pixel load at a time so live
+                                // registers stay at 9w + 1b + 4acc + 1p = 15/16
+                                // (zero stack spills on AVX2).
+                                let base = (x - 1) * channels + off;
+
+                                let p = _mm256_loadu_ps(r0_base.add(base));
+                                let mut a0 = mla(bv, p, w0);
+                                let p = _mm256_loadu_ps(r0_base.add(base + channels));
+                                a0 = mla(a0, p, w1);
+                                let mut a1 = mla(bv, p, w0);
+                                let p = _mm256_loadu_ps(r0_base.add(base + 2 * channels));
+                                a0 = mla(a0, p, w2);
+                                a1 = mla(a1, p, w1);
+                                let mut a2 = mla(bv, p, w0);
+                                let p = _mm256_loadu_ps(r0_base.add(base + 3 * channels));
+                                a1 = mla(a1, p, w2);
+                                a2 = mla(a2, p, w1);
+                                let mut a3 = mla(bv, p, w0);
+                                let p = _mm256_loadu_ps(r0_base.add(base + 4 * channels));
+                                a2 = mla(a2, p, w2);
+                                a3 = mla(a3, p, w1);
+                                let p = _mm256_loadu_ps(r0_base.add(base + 5 * channels));
+                                a3 = mla(a3, p, w2);
+
+                                let p = _mm256_loadu_ps(r1_base.add(base));
+                                a0 = mla(a0, p, w3);
+                                let p = _mm256_loadu_ps(r1_base.add(base + channels));
+                                a0 = mla(a0, p, w4);
+                                a1 = mla(a1, p, w3);
+                                let p = _mm256_loadu_ps(r1_base.add(base + 2 * channels));
+                                a0 = mla(a0, p, w5);
+                                a1 = mla(a1, p, w4);
+                                a2 = mla(a2, p, w3);
+                                let p = _mm256_loadu_ps(r1_base.add(base + 3 * channels));
+                                a1 = mla(a1, p, w5);
+                                a2 = mla(a2, p, w4);
+                                a3 = mla(a3, p, w3);
+                                let p = _mm256_loadu_ps(r1_base.add(base + 4 * channels));
+                                a2 = mla(a2, p, w5);
+                                a3 = mla(a3, p, w4);
+                                let p = _mm256_loadu_ps(r1_base.add(base + 5 * channels));
+                                a3 = mla(a3, p, w5);
+
+                                let p = _mm256_loadu_ps(r2_base.add(base));
+                                a0 = mla(a0, p, w6);
+                                let p = _mm256_loadu_ps(r2_base.add(base + channels));
+                                a0 = mla(a0, p, w7);
+                                a1 = mla(a1, p, w6);
+                                let p = _mm256_loadu_ps(r2_base.add(base + 2 * channels));
+                                a0 = mla(a0, p, w8);
+                                a1 = mla(a1, p, w7);
+                                a2 = mla(a2, p, w6);
+                                let p = _mm256_loadu_ps(r2_base.add(base + 3 * channels));
+                                a1 = mla(a1, p, w8);
+                                a2 = mla(a2, p, w7);
+                                a3 = mla(a3, p, w6);
+                                let p = _mm256_loadu_ps(r2_base.add(base + 4 * channels));
+                                a2 = mla(a2, p, w8);
+                                a3 = mla(a3, p, w7);
+                                let p = _mm256_loadu_ps(r2_base.add(base + 5 * channels));
+                                a3 = mla(a3, p, w8);
+
+                                let op = row_out.add(x * channels + off);
+                                _mm256_storeu_ps(op, a0);
+                                _mm256_storeu_ps(op.add(channels), a1);
+                                _mm256_storeu_ps(op.add(2 * channels), a2);
+                                _mm256_storeu_ps(op.add(3 * channels), a3);
+                                x += 4;
+                            }
+                            while x < right_edge {
+                                let base = (x - 1) * channels + off;
+                                let mut a = mla(bv, _mm256_loadu_ps(r0_base.add(base)), w0);
+                                a = mla(a, _mm256_loadu_ps(r0_base.add(base + channels)), w1);
+                                a = mla(a, _mm256_loadu_ps(r0_base.add(base + 2 * channels)), w2);
+                                a = mla(a, _mm256_loadu_ps(r1_base.add(base)), w3);
+                                a = mla(a, _mm256_loadu_ps(r1_base.add(base + channels)), w4);
+                                a = mla(a, _mm256_loadu_ps(r1_base.add(base + 2 * channels)), w5);
+                                a = mla(a, _mm256_loadu_ps(r2_base.add(base)), w6);
+                                a = mla(a, _mm256_loadu_ps(r2_base.add(base + channels)), w7);
+                                a = mla(a, _mm256_loadu_ps(r2_base.add(base + 2 * channels)), w8);
+                                _mm256_storeu_ps(row_out.add(x * channels + off), a);
+                                x += 1;
+                            }
+                        }
+
+                        pixel(
+                            [y - 1, y, y + 1],
+                            reflect(right_edge),
+                            row_out.add(right_edge * channels),
+                        );
+                    }
+
+                    // Bottom row.
+                    let ys = reflect(side - 1);
+                    let row_out = out_base.add((side - 1) * row_stride);
+                    for x in 0..side {
+                        pixel(ys, reflect(x), row_out.add(x * channels));
+                    }
+                }
+            }
+        };
+    }
+
+    define_depthwise_reflect!(depthwise_reflect, "avx2", |acc, a, b| {
+        _mm256_add_ps(acc, _mm256_mul_ps(a, b))
+    });
+    #[cfg(feature = "fma")]
+    define_depthwise_reflect!(depthwise_reflect_fma, "avx2,fma", |acc, a, b| {
+        _mm256_fmadd_ps(a, b, acc)
+    });
+
+    /// Per-channel maximum and mean over `data` in ascending pixel order.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2, `max.len() == mean.len() == VECS * 8`,
+    /// `data.len() > 0`, and `data.len()` is a multiple of `VECS * 8`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn max_mean<const VECS: usize>(
+        data: &[f32],
+        max: &mut [f32],
+        mean: &mut [f32],
+    ) {
+        let channels = VECS * 8;
+        let pixels = data.len() / channels;
+        let mut max_v = [_mm256_set1_ps(f32::NEG_INFINITY); VECS];
+        let mut sum_v = [_mm256_setzero_ps(); VECS];
+        let mut ptr = data.as_ptr();
+        for _ in 0..pixels {
+            for g in 0..VECS {
+                // SAFETY: caller verified `data.len() == pixels * channels`.
+                let v = unsafe { _mm256_loadu_ps(ptr.add(g * 8)) };
+                // Matches `max_v[g].max(v)` for finite values while preserving
+                // exact ascending sum order in `sum_v`.
+                max_v[g] = _mm256_max_ps(v, max_v[g]);
+                sum_v[g] = _mm256_add_ps(sum_v[g], v);
+            }
+            ptr = unsafe { ptr.add(channels) };
+        }
+        let count_v = _mm256_set1_ps(pixels as f32);
+        for g in 0..VECS {
+            unsafe {
+                _mm256_storeu_ps(max.as_mut_ptr().add(g * 8), max_v[g]);
+                _mm256_storeu_ps(
+                    mean.as_mut_ptr().add(g * 8),
+                    _mm256_div_ps(sum_v[g], count_v),
+                );
+            }
+        }
+    }
+
+    /// Per-channel population standard deviation over `data` in ascending pixel order.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2, `mean.len() == out.len() == VECS * 8`,
+    /// `data.len() > 0`, and `data.len()` is a multiple of `VECS * 8`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn deviation<const VECS: usize>(data: &[f32], mean: &[f32], out: &mut [f32]) {
+        let channels = VECS * 8;
+        let pixels = data.len() / channels;
+        let mut mean_v = [_mm256_setzero_ps(); VECS];
+        for (g, mv) in mean_v.iter_mut().enumerate() {
+            *mv = unsafe { _mm256_loadu_ps(mean.as_ptr().add(g * 8)) };
+        }
+        let mut sum_v = [_mm256_setzero_ps(); VECS];
+        let mut ptr = data.as_ptr();
+        for _ in 0..pixels {
+            for g in 0..VECS {
+                let d = _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(g * 8)) }, mean_v[g]);
+                sum_v[g] = _mm256_add_ps(sum_v[g], _mm256_mul_ps(d, d));
+            }
+            ptr = unsafe { ptr.add(channels) };
+        }
+        let count_v = _mm256_set1_ps(pixels as f32);
+        for (g, &sum) in sum_v.iter().enumerate() {
+            let std = _mm256_sqrt_ps(_mm256_div_ps(sum, count_v));
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(g * 8), std) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,6 +2329,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn max_mean_and_deviation_match_scalar_bit_for_bit() {
+        use super::super::backbones::{deviation_scalar, max_mean_scalar};
+
+        let mut rng = Stream(0x5a5a_a5a5_1234_5678);
+        macro_rules! check_c {
+            ($c:literal) => {{
+                for pixels in [1usize, 3, 7, 16, 64] {
+                    let data = rng.vec(pixels * $c);
+                    let [want_max, want_mean] = max_mean_scalar::<$c>(&data);
+                    let mut got_max = [0.0f32; $c];
+                    let mut got_mean = [0.0f32; $c];
+                    assert!(max_mean(&data, &mut got_max, &mut got_mean));
+                    for i in 0..$c {
+                        assert_eq!(
+                            got_max[i].to_bits(),
+                            want_max[i].to_bits(),
+                            "max c={} px={pixels} i={i}",
+                            $c
+                        );
+                        assert_eq!(
+                            got_mean[i].to_bits(),
+                            want_mean[i].to_bits(),
+                            "mean c={} px={pixels} i={i}",
+                            $c
+                        );
+                    }
+                    let want_dev = deviation_scalar::<$c>(&data, &want_mean);
+                    let mut got_dev = [0.0f32; $c];
+                    assert!(deviation(&data, &want_mean, &mut got_dev));
+                    for i in 0..$c {
+                        assert_eq!(
+                            got_dev[i].to_bits(),
+                            want_dev[i].to_bits(),
+                            "dev c={} px={pixels} i={i}",
+                            $c
+                        );
+                    }
+                }
+            }};
+        }
+        check_c!(16);
+        check_c!(24);
+        check_c!(32);
+        check_c!(48);
     }
 
     #[test]
