@@ -1110,6 +1110,75 @@ pub(super) unsafe fn conv_relu_i16<
     true
 }
 
+/// Contiguous-pixel variant of [`conv1x1_neon_dotprod_block`].
+#[target_feature(enable = "neon,dotprod")]
+#[allow(clippy::too_many_arguments, clippy::incompatible_msrv)]
+unsafe fn conv1x1_neon_dotprod_block_contig<
+    const CHUNKS_IN4: usize,
+    const CHUNKS_OUT4: usize,
+    const PIX: usize,
+    const RES_ADD: bool,
+>(
+    q_in: &[i8],
+    skip: &[f32],
+    p_start: usize,
+    w_packed: &[i8],
+    eff_scale: &[f32],
+    eff_bias: &[f32],
+    scale: &[f32],
+    out: &mut [f32],
+) {
+    let c_in = CHUNKS_IN4 * 4;
+    let c_out = CHUNKS_OUT4 * 4;
+    let q_base = unsafe { q_in.as_ptr().add(p_start * c_in) };
+    let mut w_ptr = w_packed.as_ptr();
+    let skip_ptr = skip.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut acc = [[vdupq_n_s32(0); CHUNKS_OUT4]; PIX];
+    for k4 in 0..CHUNKS_IN4 {
+        let mut a_vec = [vdupq_n_s8(0); PIX];
+        for (q, av) in a_vec.iter_mut().enumerate() {
+            let a4 =
+                unsafe { std::ptr::read_unaligned(q_base.add(q * c_in + k4 * 4).cast::<i32>()) };
+            *av = vreinterpretq_s8_s32(vdupq_n_s32(a4));
+        }
+        for j in 0..CHUNKS_OUT4 {
+            let wj = unsafe { vld1q_s8(w_ptr.add(j * 16)) };
+            for (acc_q, &aq) in acc.iter_mut().zip(&a_vec) {
+                acc_q[j] = vdotq_s32(acc_q[j], aq, wj);
+            }
+        }
+        w_ptr = unsafe { w_ptr.add(CHUNKS_OUT4 * 16) };
+    }
+    let zero = vdupq_n_f32(0.0);
+    for j in 0..CHUNKS_OUT4 {
+        let (es, eb, sc) = unsafe {
+            (
+                vld1q_f32(eff_scale.as_ptr().add(j * 4)),
+                vld1q_f32(eff_bias.as_ptr().add(j * 4)),
+                if RES_ADD {
+                    vld1q_f32(scale.as_ptr().add(j * 4))
+                } else {
+                    zero
+                },
+            )
+        };
+        for (q, acc_q) in acc.iter().enumerate() {
+            let base = (p_start + q) * c_out + j * 4;
+            let pre = vfmaq_f32(eb, vcvtq_f32_s32(acc_q[j]), es);
+            let relu = vmaxnmq_f32(pre, zero);
+            unsafe {
+                if RES_ADD {
+                    let sk = vld1q_f32(skip_ptr.add(base));
+                    vst1q_f32(out_ptr.add(base), vfmaq_f32(sk, sc, relu));
+                } else {
+                    vst1q_f32(out_ptr.add(base), relu);
+                }
+            }
+        }
+    }
+}
+
 /// One row of a stem projection with fixed-point `i16` activations and
 /// pre-scaled weights.
 #[allow(clippy::too_many_arguments)]
@@ -1287,19 +1356,53 @@ pub(super) unsafe fn conv_relu_i8<
             vst1q_f32(eff_bias.as_mut_ptr().add(j * 4), vfmaq_f32(b, x_bias_v, cs));
         }
     }
-    let mut columns = Columns::new(n_pixels, repeats);
-    while let Some(at) = columns.next::<PIX>() {
-        unsafe {
-            conv1x1_neon_dotprod_block::<CHUNKS_IN4, CHUNKS_OUT4, PIX, false>(
-                q_buf,
-                &[],
-                at,
-                quant.w_packed,
-                &eff_scale,
-                &eff_bias,
-                &[],
-                out,
-            );
+    if repeats == 0 {
+        let mut p = 0usize;
+        while p + PIX <= n_pixels {
+            unsafe {
+                conv1x1_neon_dotprod_block_contig::<CHUNKS_IN4, CHUNKS_OUT4, PIX, false>(
+                    q_buf,
+                    &[],
+                    p,
+                    quant.w_packed,
+                    &eff_scale,
+                    &eff_bias,
+                    &[],
+                    out,
+                );
+            }
+            p += PIX;
+        }
+        while p < n_pixels {
+            unsafe {
+                conv1x1_neon_dotprod_block_contig::<CHUNKS_IN4, CHUNKS_OUT4, 1, false>(
+                    q_buf,
+                    &[],
+                    p,
+                    quant.w_packed,
+                    &eff_scale,
+                    &eff_bias,
+                    &[],
+                    out,
+                );
+            }
+            p += 1;
+        }
+    } else {
+        let mut columns = Columns::new(n_pixels, repeats);
+        while let Some(at) = columns.next::<PIX>() {
+            unsafe {
+                conv1x1_neon_dotprod_block::<CHUNKS_IN4, CHUNKS_OUT4, PIX, false>(
+                    q_buf,
+                    &[],
+                    at,
+                    quant.w_packed,
+                    &eff_scale,
+                    &eff_bias,
+                    &[],
+                    out,
+                );
+            }
         }
     }
     true
@@ -1399,19 +1502,53 @@ pub(super) unsafe fn conv_relu_residual_i8<const CHUNKS4: usize, const PIX: usiz
             vst1q_f32(eff_bias.as_mut_ptr().add(j * 4), vfmaq_f32(b, x_bias_v, cs));
         }
     }
-    let mut columns = Columns::new(n_pixels, repeats);
-    while let Some(at) = columns.next::<PIX>() {
-        unsafe {
-            conv1x1_neon_dotprod_block::<CHUNKS4, CHUNKS4, PIX, true>(
-                q_buf,
-                skip,
-                at,
-                quant.w_packed,
-                &eff_scale,
-                &eff_bias,
-                scale,
-                out,
-            );
+    if repeats == 0 {
+        let mut p = 0usize;
+        while p + PIX <= n_pixels {
+            unsafe {
+                conv1x1_neon_dotprod_block_contig::<CHUNKS4, CHUNKS4, PIX, true>(
+                    q_buf,
+                    skip,
+                    p,
+                    quant.w_packed,
+                    &eff_scale,
+                    &eff_bias,
+                    scale,
+                    out,
+                );
+            }
+            p += PIX;
+        }
+        while p < n_pixels {
+            unsafe {
+                conv1x1_neon_dotprod_block_contig::<CHUNKS4, CHUNKS4, 1, true>(
+                    q_buf,
+                    skip,
+                    p,
+                    quant.w_packed,
+                    &eff_scale,
+                    &eff_bias,
+                    scale,
+                    out,
+                );
+            }
+            p += 1;
+        }
+    } else {
+        let mut columns = Columns::new(n_pixels, repeats);
+        while let Some(at) = columns.next::<PIX>() {
+            unsafe {
+                conv1x1_neon_dotprod_block::<CHUNKS4, CHUNKS4, PIX, true>(
+                    q_buf,
+                    skip,
+                    at,
+                    quant.w_packed,
+                    &eff_scale,
+                    &eff_bias,
+                    scale,
+                    out,
+                );
+            }
         }
     }
     true
