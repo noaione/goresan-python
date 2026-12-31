@@ -1045,6 +1045,35 @@ pub(super) unsafe fn max_mean<const VECS: usize>(
     true
 }
 
+/// Per-channel mean of the `K` largest values.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, `out.len()` a multiple of 8 and `data.len()` a
+/// multiple of `out.len()`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn top_mean<const K: usize>(data: &[f32], out: &mut [f32]) {
+    let channels = out.len();
+    for (g, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut top = [_mm256_set1_ps(f32::NEG_INFINITY); K];
+        for pixel in data.chunks_exact(channels) {
+            // SAFETY: `g` is one of the pixel's groups of eight channels.
+            let mut value = unsafe { _mm256_loadu_ps(pixel.as_ptr().add(g * 8)) };
+            for rank in &mut top {
+                let held = *rank;
+                *rank = _mm256_max_ps(value, held);
+                value = _mm256_min_ps(value, held);
+            }
+        }
+        let sum = top[1..]
+            .iter()
+            .fold(top[0], |sum, &v| _mm256_add_ps(sum, v));
+        let mean = _mm256_div_ps(sum, _mm256_set1_ps(K as f32));
+        // SAFETY: `out` is as wide as the vector.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), mean) };
+    }
+}
+
 /// Per-channel population standard deviation over `data` in ascending pixel order.
 ///
 /// # Safety

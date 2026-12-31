@@ -1003,6 +1003,20 @@ pub(super) fn top_mean(data: &[f32], channels: usize, k: usize, out: &mut [f32])
             }
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2")
+        && out.len() == channels
+        && data.len().is_multiple_of(channels)
+    {
+        // SAFETY: AVX2 was detected and lengths were checked above.
+        unsafe {
+            match k {
+                4 => avx2::top_mean::<4>(data, out),
+                _ => avx2::top_mean::<8>(data, out),
+            }
+        }
+        return true;
+    }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (data, out);
     #[allow(unreachable_code)]
