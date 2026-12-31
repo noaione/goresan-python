@@ -420,7 +420,8 @@ struct ResBlock {
     depthwise_bias: Box<[f32]>,
     pointwise: Dense,
     pointwise_bias_folded: Box<[f32]>,
-    pointwise_i8: simd::QuantI8,
+    /// `None` keeps the block in float32 in fast mode too.
+    pointwise_i8: Option<simd::QuantI8>,
 }
 
 /// Sum the row on its own first: thousands of values added to one running
@@ -571,7 +572,7 @@ impl ResBlock {
             depthwise_bias,
             pointwise,
             pointwise_bias_folded: folded.into_boxed_slice(),
-            pointwise_i8,
+            pointwise_i8: Some(pointwise_i8),
         })
     }
 
@@ -585,7 +586,9 @@ impl ResBlock {
         dw_row: &mut [f32],
         out_row: &mut [f32],
     ) {
-        if mode == Mode::Fast {
+        if mode == Mode::Fast
+            && let Some(quant) = &self.pointwise_i8
+        {
             let bounds = simd::depthwise_reflect_3rows_no_bias_range(
                 rows,
                 dw_row.len() / C,
@@ -603,7 +606,7 @@ impl ResBlock {
                 rows[1],
                 &self.scale,
                 repeats,
-                &self.pointwise_i8,
+                quant,
                 bounds,
                 out_row,
             ) {
@@ -1084,15 +1087,22 @@ impl Turbo {
             quant_i16: None,
         };
         let stem_fixed_i16 = simd::QuantI16::from_weight_io(&scaled, 10, 24);
+        let mut blocks = [
+            ResBlock::read(reader, 24)?,
+            ResBlock::read(reader, 24)?,
+            ResBlock::read(reader, 24)?,
+        ];
+        // Of all layers, quantizing this one moves the scores the most: without
+        // it the largest error nearly halves, for 2% more time.  Not measured on
+        // aarch64, whose INT8 kernels differ.
+        if cfg!(target_arch = "x86_64") {
+            blocks[2].pointwise_i8 = None;
+        }
         Ok(Self {
             stem,
             stem_fixed_i16,
             stem_mean_d,
-            blocks: [
-                ResBlock::read(reader, 24)?,
-                ResBlock::read(reader, 24)?,
-                ResBlock::read(reader, 24)?,
-            ],
+            blocks,
             global: Dense::read(reader, 12, 16)?,
             global_norm: LayerNorm::read(reader, 16)?,
             spatial_norm: LayerNorm::read(reader, 264)?,
@@ -1920,7 +1930,7 @@ mod tests {
                     quant_i16: None,
                 },
                 pointwise_bias_folded: floats(C),
-                pointwise_i8,
+                pointwise_i8: Some(pointwise_i8),
             }
         });
         for side in [2, 5, 16, 64] {
