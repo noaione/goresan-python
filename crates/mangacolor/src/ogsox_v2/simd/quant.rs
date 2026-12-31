@@ -238,6 +238,7 @@ const STEM_Q13_MAX_ABS_SUM: f32 = 3.5;
 /// Packed 16-channel `Q2.13` fixed-point weights for evaluating the two
 /// `3 -> 8` stems over a textured block in NEON `i16`.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) struct JointStemQ13 {
     pub(crate) w_r: [i16; 16],
     pub(crate) w_g: [i16; 16],
@@ -313,6 +314,8 @@ pub(crate) fn conv_relu_i16(
             }
         };
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = repeats;
     #[allow(unreachable_code)]
     false
 }

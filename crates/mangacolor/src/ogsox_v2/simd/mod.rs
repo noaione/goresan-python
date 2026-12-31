@@ -13,9 +13,11 @@ pub(super) mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
+#[cfg(target_arch = "aarch64")]
+use quant::I16_QMAX;
 pub(super) use quant::{
-    I16_QMAX, JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantI16, QuantRefs,
-    conv_relu_i8, conv_relu_i16, conv_relu_i16_prequant, conv_relu_residual_i8_with_bounds,
+    JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantI16, QuantRefs, conv_relu_i8,
+    conv_relu_i16, conv_relu_i16_prequant, conv_relu_residual_i8_with_bounds,
     fast_mode_is_quantized,
 };
 
@@ -938,6 +940,8 @@ pub(super) fn top_mean(data: &[f32], channels: usize, k: usize, out: &mut [f32])
             }
         };
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (data, out);
     #[allow(unreachable_code)]
     false
 }
