@@ -1049,7 +1049,8 @@ mod neon {
     }
 
     /// Reduce a row of 4x4 blocks of interleaved RGB or RGBA pixels, taking the
-    /// same shortcuts as the AVX2 kernel.
+    /// same shortcuts as the AVX2 kernel and repeating any block, not only a
+    /// solid one, that equals the one before it.
     ///
     /// # Safety
     ///
@@ -1087,7 +1088,9 @@ mod neon {
             let avx8 = StemVectors::load(avx8_stem);
             let struct_v2 = StemVectors::load(struct_stem);
             let zero = vdupq_n_f32(0.0);
-            let mut solid = StemBlock::default();
+            // The last block and its rows, which no pixels equal at first.
+            let mut block = StemBlock::default();
+            let mut before = [vdupq_n_u8(X); 4];
 
             for col in 0..out.len() {
                 // Four rows of `rrrr gggg bbbb`, transposed into one vector per
@@ -1106,20 +1109,27 @@ mod neon {
                     };
                     vqtbl1q_u8(pixels, by_channel)
                 });
+                let differ = |others: [uint8x16_t; 4]| {
+                    let [a, b, c, d]: [uint8x16_t; 4] =
+                        std::array::from_fn(|i| veorq_u8(rows[i], others[i]));
+                    let any = vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
+                    vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0
+                };
+                // Margins, flat fills and smooth paper run on.
+                if !differ(before) {
+                    out.set(col, &block);
+                    continue;
+                }
+                before = rows;
                 let flat = vqtbl1q_u8(rows[0], first);
-                let [c0, c1, c2, c3] = rows.map(|row| veorq_u8(row, flat));
-                let changed = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
-                if vmaxvq_u32(vreinterpretq_u32_u8(changed)) == 0 {
+                if !differ([flat; 4]) {
                     let color = [
                         vgetq_lane_u8::<0>(flat),
                         vgetq_lane_u8::<4>(flat),
                         vgetq_lane_u8::<8>(flat),
                     ];
-                    // Margins and flat fills run on.
-                    if solid.facts.solid != Some(color) {
-                        solid = StemBlock::solid(avx8_stem, struct_stem, color);
-                    }
-                    out.set(col, &solid);
+                    block = StemBlock::solid(avx8_stem, struct_stem, color);
+                    out.set(col, &block);
                     continue;
                 }
                 let [p0, p1, p2, p3] = rows.map(|row| vreinterpretq_u32_u8(row));
@@ -1192,10 +1202,8 @@ mod neon {
                         let a_mean = avx8.eval::<2>(colors);
                         let (s0, s1) = (struct_v2.eval::<0>(colors), struct_v2.eval::<1>(colors));
                         let a_abs_mean = a_mean.map(|v| vabsq_f32(v));
-                        out.set(
-                            col,
-                            &finish(larger(a0, a1), a_abs_mean, a_mean, larger(s0, s1)),
-                        );
+                        block = finish(larger(a0, a1), a_abs_mean, a_mean, larger(s0, s1));
+                        out.set(col, &block);
                         continue;
                     }
                 }
@@ -1228,7 +1236,8 @@ mod neon {
                 }
                 let a_mean = avx8.eval::<0>(mean.map(|value| vdupq_n_f32(value)));
                 let a_abs_mean = a_sum.map(|sum| vmulq_n_f32(sum, 1.0 / 16.0));
-                out.set(col, &finish(a_max, a_abs_mean, a_mean, s_max));
+                block = finish(a_max, a_abs_mean, a_mean, s_max);
+                out.set(col, &block);
             }
         }
     }
@@ -2915,6 +2924,31 @@ mod tests {
                     assert_close(&got.avx8, &want.avx8, "run avx8");
                     assert_close(&got.struct_max, &want.struct_max, "run struct_max");
                 }
+            }
+
+            // A run of one textured block, broken by an odd pixel, next to one
+            // with the same pixels in another order.
+            let texture = |x: usize, y: usize| ((x % 4 * 5 + y * 3) * 11 % 97) as u8;
+            let width = 6 * 4;
+            let mut frame = vec![0u8; width * 4 * channels];
+            for (i, p) in frame.chunks_exact_mut(channels).enumerate() {
+                let (x, y) = (i % width, i / width);
+                let value = texture(x, if x < 16 { y } else { 3 - y });
+                p[..3].copy_from_slice(&[value, value / 2, 200 - value]);
+                p[3..].fill(i as u8);
+            }
+            frame[(2 * width + 9) * channels + 1] ^= 1;
+            let mut row = super::super::backbones::Blocks::default();
+            row.resize(6);
+            let out = row.row_mut(0..6);
+            stem_row(&frame, width, channels, 0, 0, &stem_a, &stem_b, out);
+            for i in 0..6 {
+                let want = stem_block_scalar(&frame, width, channels, i * 4, 0, &stem_a, &stem_b);
+                let got = row.block(i);
+                assert_eq!(got.facts, want.facts, "textured block {i}");
+                assert_close(&got.avx8, &want.avx8, "texture avx8");
+                assert_close(&got.avx8_mean, &want.avx8_mean, "texture avx8_mean");
+                assert_close(&got.struct_max, &want.struct_max, "texture struct_max");
             }
 
             // Gray and tinted blocks, over greens where the stems keep their
