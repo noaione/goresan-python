@@ -708,7 +708,7 @@ pub fn detect(
 
     let score = average_folds(&folds);
     let needs_overlap = page.width > TILE + STRIDE || page.height > TILE + STRIDE;
-    let quantized = cfg!(target_arch = "aarch64");
+    let quantized = simd::fast_mode_is_quantized();
     let seam_band = (SEAM_RECHECK_MIN..=SEAM_RECHECK_MAX).contains(&score);
     let tint_band = (TINT_RECHECK_MIN..=TINT_RECHECK_MAX).contains(&score);
     let recheck = if seam_band || tint_band {
