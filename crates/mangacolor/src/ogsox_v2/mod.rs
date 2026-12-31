@@ -619,11 +619,10 @@ fn page_seam_exceeds(page: &Page, stride: usize, limit: u8) -> bool {
     let channels = page.channels;
     let row_bytes = page.width * channels;
     let exceeds = |x0: usize, x1: usize, y0: usize, y1: usize| -> bool {
-        let start = y0 * row_bytes + x0 * channels;
-        let end = (y1 - 1) * row_bytes + x1 * channels;
-        let slice = &page.pixels[start..end];
         let row_len = (x1 - x0) * channels;
-        for row in slice.chunks(row_len) {
+        for y in y0..y1 {
+            let start = y * row_bytes + x0 * channels;
+            let row = &page.pixels[start..start + row_len];
             for px in row.chunks_exact(channels) {
                 let (r, g, b) = (px[0], px[1], px[2]);
                 if r.abs_diff(g) > limit || g.abs_diff(b) > limit || r.abs_diff(b) > limit {
@@ -1295,6 +1294,60 @@ mod tests {
         assert_eq!(tile_starts(700, STRIDE), [0, 208, 416, 444]);
         assert_eq!(tile_starts(464, STRIDE_FAST), [0, 208]);
         assert_eq!(tile_starts(700, STRIDE_FAST), [0, 256, 444]);
+    }
+
+    #[test]
+    fn seam_scan_only_flags_chroma_near_a_non_overlapping_seam() {
+        let raw = page(512, 300, |_, _| [120; 3]);
+        let mut quiet = Page::padded(&raw, 512, 300, 3).expect("page");
+        assert!(!page_seam_exceeds(
+            &quiet,
+            STRIDE_FAST,
+            SEAM_CHROMA_MIN as u8
+        ));
+        // A coloured pixel away from the x = 256 seam is ignored.
+        quiet.pixels.to_mut()[100 * 512 * 3..][..3].copy_from_slice(&[250, 10, 10]);
+        assert!(!page_seam_exceeds(
+            &quiet,
+            STRIDE_FAST,
+            SEAM_CHROMA_MIN as u8
+        ));
+        // One inside the 16 px seam band triggers the overlapping re-check.
+        quiet.pixels.to_mut()[(100 * 512 + 250) * 3..][..3].copy_from_slice(&[250, 10, 10]);
+        assert!(page_seam_exceeds(
+            &quiet,
+            STRIDE_FAST,
+            SEAM_CHROMA_MIN as u8
+        ));
+        let _ = &mut quiet;
+    }
+
+    #[test]
+    fn reusing_identical_tile_vectors_preserves_features() {
+        let model = arbitrary_model();
+        let pixels = page(700, 300, |x, y| {
+            [(x * 3 + y) as u8, (y * 5) as u8, (x ^ y) as u8]
+        });
+        let page = Page::padded(&pixels, 700, 300, 3).expect("page");
+        let baseline = tile_vectors_config(&model, &page, STRIDE_FAST, Mode::Fast);
+        let ys = tile_starts(page.height, STRIDE_FAST);
+        let xs = tile_starts(page.width, STRIDE_FAST);
+        let mut reuse = HashMap::new();
+        for (iy, &y) in ys.iter().enumerate() {
+            for (ix, &x) in xs.iter().enumerate() {
+                reuse.insert((x, y), baseline[iy * xs.len() + ix]);
+            }
+        }
+        let reused = tile_vectors_config_reuse_full(
+            &model,
+            &page,
+            STRIDE_FAST,
+            Mode::Fast,
+            None,
+            Some(&reuse),
+            None,
+        );
+        assert_eq!(reused, baseline);
     }
 
     #[test]
