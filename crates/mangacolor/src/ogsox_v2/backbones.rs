@@ -196,6 +196,18 @@ pub(super) struct BlockRow<'a> {
     struct_max: &'a [[f32; 8]],
 }
 
+impl BlockRow<'_> {
+    /// Whether the networks cannot tell block `x` from the one to its left.
+    fn repeats_left(&self, x: usize) -> bool {
+        let (left, here) = (&self.facts[x - 1], &self.facts[x]);
+        // A colour decides everything else about a solid block.
+        here == left
+            && (here.solid.is_some()
+                || self.avx8[(x - 1) * 16..x * 16] == self.avx8[x * 16..(x + 1) * 16]
+                    && self.struct_max[x - 1] == self.struct_max[x])
+    }
+}
+
 /// 64 borrowed rows of 64 blocks each.
 pub(super) type Tile<'a> = [BlockRow<'a>; TILE_BLOCKS];
 
@@ -207,8 +219,8 @@ pub(super) struct Moments {
     var_d: [f32; 3],
     /// Mean of `max_d - min_d`.
     range_d: [f32; 3],
-    /// Per row, a bit for each block of the same single colour as the one to
-    /// its left.  The networks need not compute such a column again.
+    /// Per row, a bit for each block the same as the one to its left.  The
+    /// networks need not compute such a column again.
     repeats: [u64; TILE_BLOCKS],
 }
 
@@ -249,9 +261,8 @@ impl Moments {
             mean_d: std::array::from_fn(|i| mean(i + 3)),
             var_d: std::array::from_fn(|i| variance(i + 3)),
             repeats: tile.each_ref().map(|row| {
-                let solid = |x: usize| row.facts[x].solid;
                 (1..TILE_BLOCKS)
-                    .filter(|&x| solid(x).is_some() && solid(x) == solid(x - 1))
+                    .filter(|&x| row.repeats_left(x))
                     .fold(0, |bits, x| bits | 1 << x)
             }),
             range_d: ranges.map(|sum| sum as f32 * (INV_255 * CELL_WEIGHT)),
@@ -1455,6 +1466,19 @@ mod tests {
         assert_eq!(max, [0.1; 16]);
         assert!((naive - want).abs() > 1e-2, "{naive}");
         assert!(sum.iter().all(|sum| (sum - want).abs() < 2e-3), "{sum:?}");
+    }
+
+    #[test]
+    fn blocks_repeat_only_if_every_network_input_does() {
+        let mut blocks = Blocks::default();
+        blocks.resize(TILE_BLOCKS);
+        // Not solid, so equal facts alone decide nothing.
+        blocks.facts[2].green_range = 1;
+        blocks.avx8[5][3] = 1.0;
+        blocks.struct_max[9][7] = 1.0;
+        let row = blocks.row(0);
+        let fresh: Vec<_> = (1..TILE_BLOCKS).filter(|&x| !row.repeats_left(x)).collect();
+        assert_eq!(fresh, [2, 3, 5, 6, 9, 10]);
     }
 
     /// Two chained blocks over a map with runs of equal columns must not depend
