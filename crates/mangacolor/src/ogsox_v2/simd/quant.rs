@@ -247,6 +247,44 @@ pub(crate) fn conv_relu_i16(
     false
 }
 
+/// `out = relu(bias + q * packed_weights)` over one row, where `q` already
+/// holds fixed-point `i16` activations and the weights were pre-scaled to
+/// match their per-input divisors.  No per-row activation scan or
+/// quantization is needed.
+pub(crate) fn conv_relu_i16_prequant(
+    q_in: &[i16],
+    bias: &[f32],
+    repeats: u64,
+    quant: &QuantI16,
+    out: &mut [f32],
+) -> bool {
+    let c_out = bias.len();
+    assert!(c_out > 0 && c_out.is_multiple_of(8));
+    let c_in = quant.w.len() / c_out;
+    assert!(c_in > 0);
+    assert_eq!(quant.w_scale.len(), c_out);
+    assert_eq!(out.len() % c_out, 0);
+    let count = out.len() / c_out;
+    assert_eq!(q_in.len(), count * c_in);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64 and slice lengths were checked above.
+        return unsafe {
+            match (c_in, c_out) {
+                (10, 24) => {
+                    super::neon::conv_relu_i16_prequant::<10, 3, 3>(q_in, bias, repeats, quant, out)
+                }
+                (29, 16) => {
+                    super::neon::conv_relu_i16_prequant::<29, 2, 4>(q_in, bias, repeats, quant, out)
+                }
+                _ => return false,
+            }
+        };
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// `out = relu(bias + quant(input) * q)` over one row, for rectangular
 /// pointwise projections.  Returns `false` when no INT8 kernel handled it.
 pub(crate) fn conv_relu_i8(

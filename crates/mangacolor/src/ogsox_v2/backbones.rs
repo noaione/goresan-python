@@ -526,6 +526,22 @@ fn fill_repeated_columns(row: &mut [f32], channels: usize, repeats: u64) {
     }
 }
 
+/// Copy repeated columns for a row of `channels`-wide `i16` pixels.
+fn fill_repeated_columns_i16(row: &mut [i16], channels: usize, repeats: u64) {
+    let mut left = repeats;
+    while left != 0 {
+        let x = left.trailing_zeros() as usize;
+        let (head, tail) = row.split_at_mut(x * channels);
+        tail[..channels].copy_from_slice(&head[(x - 1) * channels..x * channels]);
+        left &= left - 1;
+    }
+}
+
+#[inline]
+fn round_to_i16(value: f32) -> i16 {
+    value.round().clamp(-32_767.0, 32_767.0) as i16
+}
+
 impl ResBlock {
     fn read(reader: &mut Reader, channels: usize) -> Result<Self> {
         let scale = reader.floats(channels)?;
@@ -1013,6 +1029,8 @@ impl Avx8 {
 pub(super) struct Turbo {
     /// Folded `22 -> 24` stem over `(mean_rgb, max_d, min_d, green_range)`.
     stem: Dense,
+    /// Pre-scaled weights matching the fixed-point integer stem inputs.
+    stem_fixed_i16: simd::QuantI16,
     /// Original weights of the centred `d - mean_d` inputs, folded into the
     /// per-tile bias once per tile.
     stem_mean_d: [[f32; 24]; 3],
@@ -1045,15 +1063,18 @@ impl Turbo {
             folded[9 * 24 + o] = raw_w[o * 22 + 21];
         }
         let folded = folded.into_boxed_slice();
+        let scaled: Vec<f32> = folded.iter().map(|v| v / 8160.0).collect();
         let stem = Dense {
             inputs: 10,
             outputs: 24,
-            weight: folded.clone(),
+            weight: folded,
             bias: raw_b,
-            quant_i16: Some(simd::QuantI16::from_weight_io(&folded, 10, 24)),
+            quant_i16: None,
         };
+        let stem_fixed_i16 = simd::QuantI16::from_weight_io(&scaled, 10, 24);
         Ok(Self {
             stem,
+            stem_fixed_i16,
             stem_mean_d,
             blocks: [
                 ResBlock::read(reader, 24)?,
@@ -1095,6 +1116,8 @@ impl Turbo {
         }
 
         let mut in_row = [0.0f32; TILE_BLOCKS * 10];
+        let mut in_row_i16 = [0i16; TILE_BLOCKS * 10];
+        let fixed = (mode == Mode::Fast).then_some(&self.stem_fixed_i16);
         let mut max0 = [f32::NEG_INFINITY; 24];
         // The deviation needs the mean first, so take both per row and combine
         // the rows, instead of keeping the whole map for a second pass.
@@ -1109,6 +1132,26 @@ impl Turbo {
             0..0,
             |y, row| {
                 let repeats = moments.repeats[y];
+                if let Some(quant) = fixed {
+                    for x in fresh(repeats, TILE_BLOCKS) {
+                        let facts = &tile[y].facts[x];
+                        let [[sr, sg, sb], max_d, min_d, _] = facts.small;
+                        let input = &mut in_row_i16[x * 10..][..10];
+                        input[0] = sr << 1;
+                        input[1] = sg << 1;
+                        input[2] = sb << 1;
+                        for i in 0..3 {
+                            input[3 + i] = max_d[i] << 5;
+                            input[6 + i] = min_d[i] << 5;
+                        }
+                        input[9] = i16::from(facts.green_range) << 5;
+                    }
+                    fill_repeated_columns_i16(&mut in_row_i16, 10, repeats);
+                    if simd::conv_relu_i16_prequant(&in_row_i16, &tile_bias, repeats, quant, row) {
+                        fill_repeats::<24>(row, repeats);
+                        return repeats;
+                    }
+                }
                 for x in fresh(repeats, TILE_BLOCKS) {
                     let (facts, input) = (&tile[y].facts[x], &mut in_row[x * 10..][..10]);
                     input[..9].copy_from_slice(&facts.scaled()[..9]);
@@ -1237,6 +1280,8 @@ impl Stage {
 #[derive(Debug, Clone)]
 pub(super) struct StructV2 {
     pub stem: Stem,
+    /// Pre-scaled Stage-1 weights matching fixed-point integer stem inputs.
+    stem_fixed_i16: Option<simd::QuantI16>,
     /// Original weights of the centred `d - mean_d` inputs in stage 1, folded
     /// into the per-tile bias once per tile.
     stage1_mean_d: [[f32; 16]; 3],
@@ -1291,7 +1336,53 @@ impl StructV2 {
             }
             bias[o] = (f64::from(raw_b[o]) + sbias) as f32;
         }
+        let ([wr, wg, wb], stem_bias) = stem.weights();
+        let mut bound = 0.0f32;
+        for c in 0..8 {
+            bound = bound.max(stem_bias[c].abs() + wr[c].abs() + wg[c].abs() + wb[c].abs());
+        }
         let folded = folded.into_boxed_slice();
+        let stem_fixed_i16 = (bound.is_finite() && bound <= 2.0).then(|| {
+            const DIVISORS: [f32; 29] = [
+                4080.0,
+                4080.0,
+                4080.0,
+                4080.0,
+                4080.0,
+                4080.0,
+                4080.0,
+                4080.0,
+                4080.0,
+                2040.0,
+                2040.0,
+                2040.0,
+                4096.0,
+                4096.0,
+                4096.0,
+                2048.0,
+                2048.0,
+                2048.0,
+                4096.0 / 15.0,
+                4096.0 / 15.0,
+                4096.0 / 15.0,
+                2048.0,
+                2048.0,
+                2048.0,
+                2048.0,
+                2048.0,
+                2048.0,
+                2048.0,
+                2048.0,
+            ];
+            let mut scaled = vec![0.0f32; folded.len()];
+            for ci in 0..29 {
+                let inv = 1.0 / DIVISORS[ci];
+                for co in 0..16 {
+                    scaled[ci * 16 + co] = folded[ci * 16 + co] * inv;
+                }
+            }
+            simd::QuantI16::from_weight_io(&scaled, 29, 16)
+        });
         let stage1 = Stage {
             project: Dense {
                 inputs: 29,
@@ -1305,6 +1396,7 @@ impl StructV2 {
         };
         Ok(Self {
             stem,
+            stem_fixed_i16,
             stage1_mean_d,
             stages: [
                 stage1,
@@ -1345,6 +1437,10 @@ impl StructV2 {
 
         let [first, second, third, fourth] = &self.stages;
         let mut in_row = [0.0f32; TILE_BLOCKS * 29];
+        let mut in_row_i16 = [0i16; TILE_BLOCKS * 29];
+        let fixed = (mode == Mode::Fast)
+            .then_some(self.stem_fixed_i16.as_ref())
+            .flatten();
         let mut stage1: [[f32; 16]; 2] = first.eval(
             64,
             |y, row| {
@@ -1352,6 +1448,21 @@ impl StructV2 {
                 let around = y.saturating_sub(1)..=(y + 1).min(TILE_BLOCKS - 1);
                 let same = around.fold(!0, |all, y| all & moments.repeats[y]);
                 let repeats = blur_repeats(same, TILE_BLOCKS);
+                if let Some(quant) = fixed {
+                    stem_ints_row_fixed(
+                        &tile[y],
+                        &context,
+                        y,
+                        d,
+                        high_pass,
+                        repeats,
+                        &mut in_row_i16,
+                    );
+                    if simd::conv_relu_i16_prequant(&in_row_i16, &tile_bias, repeats, quant, row) {
+                        fill_repeats::<16>(row, repeats);
+                        return repeats;
+                    }
+                }
                 stem_input_row(&tile[y], &context, y, d, high_pass, repeats, &mut in_row);
                 fill_repeated_columns(&mut in_row, 29, repeats);
                 first
@@ -1493,6 +1604,48 @@ fn high_pass_context(
     context[6..9].copy_from_slice(&mean_high_pass);
     context[9..].copy_from_slice(&moments.range_d);
     context
+}
+
+/// Fill the packed fixed-point Stage-1 inputs for `struct_v2`.
+fn stem_ints_row_fixed(
+    row: &BlockRow<'_>,
+    context: &[f32; 12],
+    y: usize,
+    d: &[i32],
+    high_pass: &[i32],
+    repeats: u64,
+    input: &mut [i16],
+) {
+    let d = &d[(y + 1) * D_ROW + 3..][..TILE_BLOCKS * 3];
+    let high_pass = &high_pass[y * TILE_BLOCKS * 3..][..TILE_BLOCKS * 3];
+    let mean_hp = [context[6], context[7], context[8]];
+    for x in fresh(repeats, TILE_BLOCKS) {
+        let facts = &row.facts[x];
+        let [[sr, sg, sb], max_d, min_d, quarter_mid] = facts.small;
+        let mean = [sr, sg, sb].map(|v| f32::from(v) * INV_4080);
+        let luma = 0.299 * mean[0] + 0.587 * mean[1] + 0.114 * mean[2];
+        let out = &mut input[x * 29..][..29];
+        out[0] = sr;
+        out[1] = sg;
+        out[2] = sb;
+        for i in 0..3 {
+            out[3 + i] = max_d[i] << 4;
+            out[6 + i] = min_d[i] << 4;
+            out[9 + i] = quarter_mid[i] << 3;
+        }
+        let d_row = &d[x * 3..x * 3 + 3];
+        for i in 0..3 {
+            let d_norm = d_row[i] as f32 * INV_4080;
+            out[12 + i] = round_to_i16(d_norm * luma * 4096.0);
+            out[15 + i] = round_to_i16(high_pass[x * 3 + i] as f32 * HIGH_PASS_UNIT * 2048.0);
+            let k = 15.0 * (mean_hp[i] + 0.008);
+            out[18 + i] = round_to_i16(4096.0 * d_norm / (d_norm.abs() + k));
+        }
+        for i in 0..8 {
+            out[21 + i] = round_to_i16(row.struct_max[x][i] * 2048.0);
+        }
+    }
+    fill_repeated_columns_i16(input, 29, repeats);
 }
 
 /// Fill the folded 29 input channels of `struct_v2` for the blocks of one row

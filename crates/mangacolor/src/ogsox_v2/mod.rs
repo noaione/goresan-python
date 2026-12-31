@@ -361,52 +361,42 @@ fn try_hi_res_budget(
     }
 
     let mut tile_solid = vec![None; n_patches];
+    let mut tile_chroma = vec![0u8; n_patches];
     let mut non_solid_indices = Vec::new();
     let mut solid_indices = Vec::new();
+    let mut page_max_chroma = 0u16;
+    let mut colorful_tiles = 0usize;
+    let mut ranked_chroma = Vec::new();
+    let mut colorful_solid = Vec::new();
     for (iy, &ty) in ys.iter().enumerate() {
         for (ix, &tx) in xs.iter().enumerate() {
             let idx = iy * nx + ix;
-            match scan::is_tile_solid_rgb(&page.pixels, page.width, page.channels, tx, ty) {
-                Some(color) => {
-                    tile_solid[idx] = Some(color);
+            let info = scan::tile_scan(&page.pixels, page.width, page.channels, tx, ty);
+            tile_solid[idx] = info.solid;
+            tile_chroma[idx] = info.max_chroma;
+            let c = info.max_chroma;
+            page_max_chroma = page_max_chroma.max(u16::from(c));
+            if c > HI_RES_COLOR_CHROMA_MIN {
+                colorful_tiles += 1;
+            }
+            match info.solid {
+                Some(_) => {
                     solid_indices.push(idx);
+                    if c > HI_RES_RANK_CHROMA_MIN {
+                        colorful_solid.push(RankedTile { chroma: c, idx });
+                    }
                 }
-                None => non_solid_indices.push(idx),
+                None => {
+                    non_solid_indices.push(idx);
+                    if c > HI_RES_RANK_CHROMA_MIN {
+                        ranked_chroma.push(RankedTile { chroma: c, idx });
+                    }
+                }
             }
         }
     }
     if non_solid_indices.len() <= HI_RES_NON_SOLID_BUDGET {
         return None;
-    }
-
-    let mut tile_chroma = vec![0u8; n_patches];
-    let mut page_max_chroma = 0u16;
-    let mut colorful_tiles = 0usize;
-    let mut ranked_chroma = Vec::new();
-    let mut colorful_solid = Vec::new();
-    for &idx in &solid_indices {
-        let color = tile_solid[idx].expect("solid index has a colour");
-        let c = chroma_of_color(color) as u8;
-        tile_chroma[idx] = c;
-        page_max_chroma = page_max_chroma.max(u16::from(c));
-        if c > HI_RES_COLOR_CHROMA_MIN {
-            colorful_tiles += 1;
-        }
-        if c > HI_RES_RANK_CHROMA_MIN {
-            colorful_solid.push(RankedTile { chroma: c, idx });
-        }
-    }
-    for &idx in &non_solid_indices {
-        let (iy, ix) = (idx / nx, idx % nx);
-        let c = scan::tile_max_chroma_rgb(&page.pixels, page.width, page.channels, xs[ix], ys[iy]);
-        tile_chroma[idx] = c;
-        page_max_chroma = page_max_chroma.max(u16::from(c));
-        if c > HI_RES_COLOR_CHROMA_MIN {
-            colorful_tiles += 1;
-        }
-        if c > HI_RES_RANK_CHROMA_MIN {
-            ranked_chroma.push(RankedTile { chroma: c, idx });
-        }
     }
 
     let BudgetSelection {

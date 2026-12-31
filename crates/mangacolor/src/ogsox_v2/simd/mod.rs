@@ -15,7 +15,7 @@ mod neon;
 
 pub(super) use quant::{
     I16_QMAX, JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantI16, QuantRefs,
-    conv_relu_i8, conv_relu_i16, conv_relu_residual_i8,
+    conv_relu_i8, conv_relu_i16, conv_relu_i16_prequant, conv_relu_residual_i8,
 };
 
 use crate::math::{dense_transposed, relu_in_place};

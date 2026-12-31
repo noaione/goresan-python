@@ -1110,6 +1110,39 @@ pub(super) unsafe fn conv_relu_i16<
     true
 }
 
+/// One row of a stem projection with fixed-point `i16` activations and
+/// pre-scaled weights.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn conv_relu_i16_prequant<
+    const INPUTS: usize,
+    const CHUNKS_OUT8: usize,
+    const PIX: usize,
+>(
+    q_in: &[i16],
+    bias: &[f32],
+    repeats: u64,
+    quant: &QuantI16,
+    out: &mut [f32],
+) -> bool {
+    let c_out = CHUNKS_OUT8 * 8;
+    let n_pixels = out.len() / c_out;
+    if n_pixels == 0 {
+        return true;
+    }
+    assert_eq!(q_in.len(), n_pixels * INPUTS);
+    let mut eff_scale = [0.0f32; 48];
+    eff_scale[..c_out].copy_from_slice(&quant.w_scale[..c_out]);
+    let mut columns = Columns::new(n_pixels, repeats);
+    while let Some(at) = columns.next::<PIX>() {
+        unsafe {
+            conv_relu_i16_block::<INPUTS, CHUNKS_OUT8, PIX>(
+                q_in, at, bias, &eff_scale, &quant.w, out,
+            );
+        }
+    }
+    true
+}
+
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn conv_relu_i16_block<const INPUTS: usize, const CHUNKS_OUT8: usize, const PIX: usize>(
