@@ -23,8 +23,8 @@ mod gray;
 mod simd;
 
 use backbones::{
-    Avx8, Blocks, Head, Moments, Scratch, SharedRows, StructV2, TILE_BLOCKS, TILE_CELLS, Tile,
-    Turbo,
+    Avx8, Blocks, Head, Mode, Moments, Scratch, SharedRows, StructV2, TILE_BLOCKS, TILE_CELLS,
+    Tile, Turbo,
 };
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
@@ -253,16 +253,21 @@ thread_local! {
 }
 
 fn tile_vectors(model: &OgsoxV2Model, page: &Page) -> Vec<[f32; VECTOR]> {
+    tile_vectors_mode(model, page, Mode::Fp32)
+}
+
+fn tile_vectors_mode(model: &OgsoxV2Model, page: &Page, mode: Mode) -> Vec<[f32; VECTOR]> {
     SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(Session::new);
-        tile_vectors_with(model, page, session)
+        tile_vectors_with(model, page, mode, session)
     })
 }
 
 fn tile_vectors_with(
     model: &OgsoxV2Model,
     page: &Page,
+    mode: Mode,
     session: &mut Session,
 ) -> Vec<[f32; VECTOR]> {
     let (rows, columns) = (tile_starts(page.height), tile_starts(page.width));
@@ -337,9 +342,9 @@ fn tile_vectors_with(
                     *shared = None;
                     *solids
                         .entry(color)
-                        .or_insert_with(|| tile_vector(model, &tile, &mut None, scratch))
+                        .or_insert_with(|| tile_vector_mode(model, &tile, &mut None, mode, scratch))
                 }
-                None => tile_vector(model, &tile, shared, scratch),
+                None => tile_vector_mode(model, &tile, shared, mode, scratch),
             };
             vectors.push(vector);
         }
@@ -372,10 +377,21 @@ fn solid_color(tile: &Tile<'_>) -> Option<[u8; 3]> {
     })
 }
 
+#[cfg(test)]
 fn tile_vector(
     model: &OgsoxV2Model,
     tile: &Tile<'_>,
     shared: &mut Option<SharedRows>,
+    scratch: &mut Scratch,
+) -> [f32; VECTOR] {
+    tile_vector_mode(model, tile, shared, Mode::Fp32, scratch)
+}
+
+fn tile_vector_mode(
+    model: &OgsoxV2Model,
+    tile: &Tile<'_>,
+    shared: &mut Option<SharedRows>,
+    mode: Mode,
     scratch: &mut Scratch,
 ) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
@@ -383,13 +399,13 @@ fn tile_vector(
     // `struct_v2` last: its buffers push the tile out of the L2 cache.
     model
         .avx8
-        .eval(tile, &moments, shared, scratch, &mut vector[98..]);
+        .eval(tile, &moments, mode, shared, scratch, &mut vector[98..]);
     model
         .turbo
-        .eval(tile, &moments, scratch, &mut vector[33..98]);
+        .eval(tile, &moments, mode, scratch, &mut vector[33..98]);
     model
         .struct_v2
-        .eval(tile, &moments, scratch, &mut vector[..33]);
+        .eval(tile, &moments, mode, scratch, &mut vector[..33]);
     // The graph's own guard between the backbones and the head.
     vector.map(|value| {
         if value.is_nan() {

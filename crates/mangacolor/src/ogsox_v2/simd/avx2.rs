@@ -1,0 +1,1003 @@
+use std::arch::x86_64::*;
+
+use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
+use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
+use super::{Columns, is_low_chroma_scalar};
+
+/// The shuffle that gathers `channel` of sixteen RGB pixels in one 128-bit
+/// lane from that lane's `chunk`-th 16 bytes; other bytes are zeroed.
+const fn rgb_mask(channel: usize, chunk: usize) -> [u8; 16] {
+    let mut mask = [0x80u8; 16];
+    let mut pixel = 0;
+    while pixel < 16 {
+        let byte = pixel * 3 + channel;
+        if byte / 16 == chunk {
+            mask[pixel] = (byte % 16) as u8;
+        }
+        pixel += 1;
+    }
+    mask
+}
+
+const fn both_lanes(mask: [u8; 16]) -> [u8; 32] {
+    let mut wide = [0u8; 32];
+    let mut i = 0;
+    while i < 16 {
+        wide[i] = mask[i];
+        wide[i + 16] = mask[i];
+        i += 1;
+    }
+    wide
+}
+
+const RGB_MASKS: [[[u8; 32]; 3]; 3] = {
+    let mut masks = [[[0u8; 32]; 3]; 3];
+    let mut ch = 0;
+    while ch < 3 {
+        let mut chunk = 0;
+        while chunk < 3 {
+            masks[ch][chunk] = both_lanes(rgb_mask(ch, chunk));
+            chunk += 1;
+        }
+        ch += 1;
+    }
+    masks
+};
+
+/// The largest, the smallest and the largest `|max + min|` of a 2x2 quarter
+/// for three differences of sixteen pixels, grouped by quarter.  Each comes
+/// in the low three lanes.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn diff_stats([a, b, c]: [__m256i; 3]) -> [__m128i; 3] {
+    // Interleave to one `a b c c` per pixel, so all three reduce at once:
+    // pixels 0-3 and 8-11 in `low`, the others in `high`.
+    let (ab, cc) = (_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(c, c));
+    let low = [_mm256_unpacklo_epi32(ab, cc), _mm256_unpackhi_epi32(ab, cc)];
+    let (ab, cc) = (_mm256_unpackhi_epi16(a, b), _mm256_unpackhi_epi16(c, c));
+    let high = [_mm256_unpacklo_epi32(ab, cc), _mm256_unpackhi_epi32(ab, cc)];
+
+    let quarters = |pick: fn(__m256i, __m256i) -> __m256i| {
+        let (low, high) = (pick(low[0], low[1]), pick(high[0], high[1]));
+        pick(
+            _mm256_unpacklo_epi64(low, high),
+            _mm256_unpackhi_epi64(low, high),
+        )
+    };
+    let most = quarters(|a, b| _mm256_max_epi16(a, b));
+    let least = quarters(|a, b| _mm256_min_epi16(a, b));
+    let middle = _mm256_abs_epi16(_mm256_add_epi16(most, least));
+
+    let reduce = |v: __m256i, pick: fn(__m128i, __m128i) -> __m128i| {
+        let v = pick(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        pick(v, _mm_unpackhi_epi64(v, v))
+    };
+    [
+        reduce(most, |a, b| _mm_max_epi16(a, b)),
+        reduce(least, |a, b| _mm_min_epi16(a, b)),
+        reduce(middle, |a, b| _mm_max_epi16(a, b)),
+    ]
+}
+
+/// The smallest of sixteen bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn hmin_epu8(v: __m128i) -> u8 {
+    let pairs = _mm_min_epu8(v, _mm_srli_epi16::<8>(v));
+    _mm_cvtsi128_si32(_mm_minpos_epu16(pairs)) as u8
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn first_three(v: __m128i) -> [i16; 3] {
+    let v = _mm_cvtsi128_si64(v);
+    [v as i16, (v >> 16) as i16, (v >> 32) as i16]
+}
+
+macro_rules! define_stem_row {
+    ($name:ident, $features:literal, $mla:expr, $split_sum:expr) => {
+        /// Reduce a row of 4x4 blocks of interleaved RGB or RGBA pixels.
+        ///
+        /// Hoists both 3->8 stem weight vectors outside the row loop,
+        /// caches consecutive identical solid blocks (common in manga
+        /// margins), and evaluates both stems output-parallel with zero
+        /// horizontal reductions.
+        ///
+        /// # Safety
+        ///
+        /// Caller guarantees the required x86 features, each block in
+        /// `out` is inside `pixels` with row width `width`, and `channels`
+        /// is 3 or 4.
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $name(
+            pixels: &[u8],
+            width: usize,
+            channels: usize,
+            x: usize,
+            y: usize,
+            avx8_stem: &Stem,
+            struct_stem: &Stem,
+            mut out: BlockRowMut<'_>,
+        ) {
+            let row_bytes = width * channels;
+            let row_base = unsafe { pixels.as_ptr().add(y * row_bytes + x * channels) };
+
+            unsafe {
+                let mla = $mla;
+                let ([a_wr, a_wg, a_wb], a_bias) = avx8_stem.weights();
+                let ([s_wr, s_wg, s_wb], s_bias) = struct_stem.weights();
+                let a_wr = _mm256_loadu_ps(a_wr.as_ptr());
+                let a_wg = _mm256_loadu_ps(a_wg.as_ptr());
+                let a_wb = _mm256_loadu_ps(a_wb.as_ptr());
+                let a_bv = _mm256_loadu_ps(a_bias.as_ptr());
+                let s_wr = _mm256_loadu_ps(s_wr.as_ptr());
+                let s_wg = _mm256_loadu_ps(s_wg.as_ptr());
+                let s_wb = _mm256_loadu_ps(s_wb.as_ptr());
+                let s_bv = _mm256_loadu_ps(s_bias.as_ptr());
+                let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+                let inv_16 = _mm256_set1_ps(1.0 / 16.0);
+                let zero = _mm_setzero_si128();
+                let by_channel = if channels == 3 {
+                    _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1, -1)
+                } else {
+                    _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1)
+                };
+                // Row-major pixels to the 2x2 quarters `diff_stats` reads.
+                let by_quarter =
+                    _mm_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15);
+                let unit = _mm256_set1_ps(INV_255);
+                // The last solid block, and a row of its pixels as loaded.
+                let mut solid = StemBlock::default();
+                let mut solid_row = zero;
+
+                for col in 0..out.len() {
+                    // Four rows of `rrrr gggg bbbb`, transposed into one
+                    // vector per channel.
+                    let base = row_base.add(col * 4 * channels);
+                    let [p0, p1, p2, p3]: [__m128i; 4] = std::array::from_fn(|dy| {
+                        let row = base.add(dy * row_bytes);
+                        // Four RGB pixels are 12 bytes, and the last ones
+                        // of the page have nothing readable after them.
+                        let pixels = if channels == 3 {
+                            _mm_insert_epi32::<2>(
+                                _mm_loadl_epi64(row.cast()),
+                                row.add(8).cast::<i32>().read_unaligned(),
+                            )
+                        } else {
+                            _mm_loadu_si128(row.cast())
+                        };
+                        _mm_shuffle_epi8(pixels, by_channel)
+                    });
+                    // Margins and flat fills run on, so try that first.
+                    let changed = [p0, p1, p2, p3]
+                        .map(|row| _mm_xor_si128(row, solid_row))
+                        .into_iter()
+                        .fold(zero, |a, b| _mm_or_si128(a, b));
+                    if _mm_testz_si128(changed, changed) == 1 && solid.facts.solid.is_some() {
+                        out.set(col, &solid);
+                        continue;
+                    }
+                    let (rg0, rg1) = (_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
+                    let rv = _mm_unpacklo_epi64(rg0, rg1);
+                    let gv = _mm_unpackhi_epi64(rg0, rg1);
+                    let bv =
+                        _mm_unpacklo_epi64(_mm_unpackhi_epi32(p0, p1), _mm_unpackhi_epi32(p2, p3));
+
+                    let first = [rv, gv, bv].map(|v| _mm_cvtsi128_si32(v) as u8);
+                    let eq = _mm_and_si128(
+                        _mm_and_si128(
+                            _mm_cmpeq_epi8(rv, _mm_set1_epi8(first[0] as i8)),
+                            _mm_cmpeq_epi8(gv, _mm_set1_epi8(first[1] as i8)),
+                        ),
+                        _mm_cmpeq_epi8(bv, _mm_set1_epi8(first[2] as i8)),
+                    );
+                    if _mm_movemask_epi8(eq) == 0xffff {
+                        solid = StemBlock::solid(avx8_stem, struct_stem, first);
+                        solid_row = p0;
+                        out.set(col, &solid);
+                        continue;
+                    }
+
+                    let sums = [rv, gv, bv].map(|v| {
+                        let halves = _mm_sad_epu8(v, zero);
+                        let sum = _mm_add_epi32(halves, _mm_unpackhi_epi64(halves, halves));
+                        _mm_cvtsi128_si32(sum) as i16
+                    });
+                    let darkest = hmin_epu8(gv);
+                    let brightest = !hmin_epu8(_mm_xor_si128(gv, _mm_set1_epi8(-1)));
+                    let [r16, g16, b16] =
+                        [rv, gv, bv].map(|v| _mm256_cvtepu8_epi16(_mm_shuffle_epi8(v, by_quarter)));
+                    let stats = diff_stats([
+                        _mm256_sub_epi16(r16, g16),
+                        _mm256_sub_epi16(g16, b16),
+                        _mm256_sub_epi16(r16, b16),
+                    ]);
+                    let [max_d, min_d, quarter_mid] = stats.map(|v| first_three(v));
+
+                    let a_eval =
+                        |[r, g, b]: [__m256; 3]| mla(mla(mla(a_bv, r, a_wr), g, a_wg), b, a_wb);
+                    let s_eval =
+                        |[r, g, b]: [__m256; 3]| mla(mla(mla(s_bv, r, s_wr), g, s_wg), b, s_wb);
+                    let a_mean = a_eval(sums.map(|sum| _mm256_set1_ps(f32::from(sum) * INV_4080)));
+                    let finish = |a_max, a_abs_mean, s_max| {
+                        let mut block = StemBlock {
+                            facts: Facts {
+                                small: [sums, max_d, min_d, quarter_mid],
+                                solid: None,
+                                green_range: brightest - darkest,
+                            },
+                            ..StemBlock::default()
+                        };
+                        _mm256_storeu_ps(block.avx8.as_mut_ptr(), a_max);
+                        _mm256_storeu_ps(block.avx8.as_mut_ptr().add(8), a_mean);
+                        _mm256_storeu_ps(block.avx8_mean.as_mut_ptr(), a_abs_mean);
+                        _mm256_storeu_ps(block.struct_max.as_mut_ptr(), s_max);
+                        block
+                    };
+
+                    // Gray pixels, plain or under one tint, lie on a line
+                    // through colour space.  A stem is linear, so its
+                    // largest absolute outputs are at the line's ends, and
+                    // where no output changes sign in between, the mean of
+                    // the absolute outputs is that of the mean colour.
+                    if max_d == min_d {
+                        let ends = [darkest, brightest].map(|green| {
+                            let green = i16::from(green);
+                            [green + max_d[0], green, green - max_d[1]]
+                                .map(|value| _mm256_set1_ps(f32::from(value) * INV_255))
+                        });
+                        let [a0, a1] = ends.map(|color| a_eval(color));
+                        if _mm256_movemask_ps(_mm256_xor_ps(a0, a1)) == 0 {
+                            let [s0, s1] = ends.map(|color| s_eval(color));
+                            let abs = |v| _mm256_and_ps(v, abs_mask);
+                            out.set(
+                                col,
+                                &finish(
+                                    _mm256_max_ps(abs(a0), abs(a1)),
+                                    abs(a_mean),
+                                    _mm256_max_ps(abs(s0), abs(s1)),
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+
+                    let mut a_max = _mm256_setzero_ps();
+                    let mut a_sum0 = _mm256_setzero_ps();
+                    let mut a_sum1 = _mm256_setzero_ps();
+                    let mut s_max = _mm256_setzero_ps();
+
+                    let mut units = [[0.0f32; 16]; 3];
+                    for (units, v) in units.iter_mut().zip([rv, gv, bv]) {
+                        for (half, v) in [v, _mm_srli_si128::<8>(v)].into_iter().enumerate() {
+                            let wide = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v));
+                            _mm256_storeu_ps(
+                                units.as_mut_ptr().add(half * 8),
+                                _mm256_mul_ps(wide, unit),
+                            );
+                        }
+                    }
+
+                    // Row-major order matches `stem_block_scalar` bit for
+                    // bit when `fma` is disabled. With `fma` enabled, two
+                    // independent sum chains hide the add latency.
+                    let [red, green, blue] = &units;
+                    for step in 0..16 {
+                        let color =
+                            [red, green, blue].map(|units| _mm256_broadcast_ss(&units[step]));
+                        let av = _mm256_and_ps(a_eval(color), abs_mask);
+                        let sv = _mm256_and_ps(s_eval(color), abs_mask);
+                        a_max = _mm256_max_ps(a_max, av);
+                        if $split_sum && (step & 1) == 1 {
+                            a_sum1 = _mm256_add_ps(a_sum1, av);
+                        } else {
+                            a_sum0 = _mm256_add_ps(a_sum0, av);
+                        }
+                        s_max = _mm256_max_ps(s_max, sv);
+                    }
+                    let a_sum = if $split_sum {
+                        _mm256_add_ps(a_sum0, a_sum1)
+                    } else {
+                        a_sum0
+                    };
+
+                    out.set(col, &finish(a_max, _mm256_mul_ps(a_sum, inv_16), s_max));
+                }
+            }
+        }
+    };
+}
+
+define_stem_row!(
+    stem_row,
+    "avx2",
+    |acc, a, b| _mm256_add_ps(acc, _mm256_mul_ps(a, b)),
+    false
+);
+#[cfg(feature = "fma")]
+define_stem_row!(
+    stem_row_fma,
+    "avx2,fma",
+    |acc, a, b| _mm256_fmadd_ps(a, b, acc),
+    true
+);
+
+/// Check 32 pixels per iteration; only count lanes when a violation occurs.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2 and `channels` is 3 or 4.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn is_low_chroma(
+    pixels: &[u8],
+    channels: usize,
+    max_delta: u8,
+    max_stray: usize,
+) -> bool {
+    unsafe {
+        let threshold = _mm256_set1_epi8(max_delta as i8);
+        let zero = _mm256_setzero_si256();
+        let chunk_bytes = 32 * channels;
+        let mut ptr = pixels.as_ptr();
+        let mut remaining = pixels.len();
+        let mut strays = 0usize;
+
+        if channels == 4 {
+            let mask_b = _mm256_set1_epi32(0xff);
+            let thresh_d = _mm256_set1_epi32(i32::from(max_delta));
+            while remaining >= chunk_bytes {
+                let mut any = zero;
+                let mut exceeds = [zero; 4];
+                for (i, slot) in exceeds.iter_mut().enumerate() {
+                    let v = _mm256_loadu_si256(ptr.add(i * 32) as *const __m256i);
+                    let r = _mm256_and_si256(v, mask_b);
+                    let g = _mm256_and_si256(_mm256_srli_epi32::<8>(v), mask_b);
+                    let b = _mm256_and_si256(_mm256_srli_epi32::<16>(v), mask_b);
+                    let drg = _mm256_or_si256(_mm256_subs_epu8(r, g), _mm256_subs_epu8(g, r));
+                    let dbg = _mm256_or_si256(_mm256_subs_epu8(b, g), _mm256_subs_epu8(g, b));
+                    let ex = _mm256_subs_epu8(_mm256_max_epu8(drg, dbg), thresh_d);
+                    *slot = ex;
+                    any = _mm256_or_si256(any, ex);
+                }
+                if _mm256_testz_si256(any, any) == 0 {
+                    let mut count = 0usize;
+                    for ex in exceeds {
+                        let eq0 = _mm256_cmpeq_epi8(ex, zero);
+                        let mask = !(_mm256_movemask_epi8(eq0) as u32) & 0x1111_1111;
+                        count += mask.count_ones() as usize;
+                    }
+                    strays = strays.saturating_add(count);
+                    if strays > max_stray {
+                        return false;
+                    }
+                }
+                ptr = ptr.add(chunk_bytes);
+                remaining -= chunk_bytes;
+            }
+        } else {
+            let load_m = |ch: usize, chunk: usize| {
+                _mm256_loadu_si256(RGB_MASKS[ch][chunk].as_ptr() as *const __m256i)
+            };
+            let (r0, r1, r2) = (load_m(0, 0), load_m(0, 1), load_m(0, 2));
+            let (g0, g1, g2) = (load_m(1, 0), load_m(1, 1), load_m(1, 2));
+            let (b0, b1, b2) = (load_m(2, 0), load_m(2, 1), load_m(2, 2));
+            let pair = |lo: *const u8, hi: *const u8| {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(hi as *const __m128i),
+                    _mm_loadu_si128(lo as *const __m128i),
+                )
+            };
+            let gather = |c0, c1, c2, m0, m1, m2| {
+                _mm256_or_si256(
+                    _mm256_or_si256(_mm256_shuffle_epi8(c0, m0), _mm256_shuffle_epi8(c1, m1)),
+                    _mm256_shuffle_epi8(c2, m2),
+                )
+            };
+            while remaining >= chunk_bytes {
+                let c0 = pair(ptr, ptr.add(48));
+                let c1 = pair(ptr.add(16), ptr.add(64));
+                let c2 = pair(ptr.add(32), ptr.add(80));
+                let r = gather(c0, c1, c2, r0, r1, r2);
+                let g = gather(c0, c1, c2, g0, g1, g2);
+                let b = gather(c0, c1, c2, b0, b1, b2);
+                let drg = _mm256_or_si256(_mm256_subs_epu8(r, g), _mm256_subs_epu8(g, r));
+                let dbg = _mm256_or_si256(_mm256_subs_epu8(b, g), _mm256_subs_epu8(g, b));
+                let ex = _mm256_subs_epu8(_mm256_max_epu8(drg, dbg), threshold);
+                if _mm256_testz_si256(ex, ex) == 0 {
+                    let eq0 = _mm256_cmpeq_epi8(ex, zero);
+                    let count = (!(_mm256_movemask_epi8(eq0) as u32)).count_ones() as usize;
+                    strays = strays.saturating_add(count);
+                    if strays > max_stray {
+                        return false;
+                    }
+                }
+                ptr = ptr.add(chunk_bytes);
+                remaining -= chunk_bytes;
+            }
+        }
+
+        let tail = std::slice::from_raw_parts(ptr, remaining);
+        is_low_chroma_scalar(tail, channels, max_delta, max_stray - strays)
+    }
+}
+
+/// Sixteen interleaved pixels as one vector per colour channel.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, `channels` is 3 or 4 and `16 * channels`
+/// readable bytes at `from`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn planes_16(from: *const u8, channels: usize) -> [__m128i; 3] {
+    // SAFETY: the caller guarantees the bytes; masks are 32 bytes long.
+    unsafe {
+        let load = |index: usize| _mm_loadu_si128(from.add(index * 16).cast());
+        if channels == 3 {
+            let chunks = [load(0), load(1), load(2)];
+            return RGB_MASKS.map(|masks| {
+                let [a, b, c]: [__m128i; 3] = std::array::from_fn(|i| {
+                    _mm_shuffle_epi8(chunks[i], _mm_loadu_si128(masks[i].as_ptr().cast()))
+                });
+                _mm_or_si128(_mm_or_si128(a, b), c)
+            });
+        }
+        let order = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let [a, b, c, d]: [__m128i; 4] = std::array::from_fn(|i| _mm_shuffle_epi8(load(i), order));
+        let (rg_lo, rg_hi) = (_mm_unpacklo_epi32(a, b), _mm_unpacklo_epi32(c, d));
+        let (ba_lo, ba_hi) = (_mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d));
+        [
+            _mm_unpacklo_epi64(rg_lo, rg_hi),
+            _mm_unpackhi_epi64(rg_lo, rg_hi),
+            _mm_unpacklo_epi64(ba_lo, ba_hi),
+        ]
+    }
+}
+
+/// Whether sixteen rows match `tint` whichever bins their pixels are in,
+/// which spares most blocks of a tinted page the luma of every pixel.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, `channels` is 3 or 4 and `rows` covers
+/// `width * 16 * channels`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn rows_surely_match_tint(
+    rows: &[u8],
+    width: usize,
+    channels: usize,
+    tint: &[[i8; 16]; 2],
+) -> bool {
+    let [low, high] = [i8::min, i8::max]
+        .map(|pick| tint.map(|side| i32::from(side.into_iter().reduce(pick).unwrap_or(0))));
+    let mut limits = [[_mm_setzero_si128(); 2]; 2];
+    for side in 0..2 {
+        for (limit, tint) in limits[side].iter_mut().zip([low[side], -high[side]]) {
+            let Ok(steps) = u8::try_from(TINT_PIXEL_MAX + tint) else {
+                return false;
+            };
+            *limit = _mm_set1_epi8(steps as i8);
+        }
+    }
+    let zero = _mm_setzero_si128();
+    let mut sums = vec![[zero; 2]; width / 16];
+    let mut over = zero;
+    for row in rows.chunks_exact(width * channels) {
+        for (sums, block) in sums.iter_mut().zip(row.chunks_exact(16 * channels)) {
+            // SAFETY: `block` is sixteen pixels long.
+            let [r, g, b] = unsafe { planes_16(block.as_ptr(), channels) };
+            let green = _mm_sad_epu8(g, zero);
+            for ((sum, side), [above, below]) in sums.iter_mut().zip([r, b]).zip(limits) {
+                let above = _mm_subs_epu8(_mm_subs_epu8(side, g), above);
+                let below = _mm_subs_epu8(_mm_subs_epu8(g, side), below);
+                over = _mm_or_si128(over, _mm_or_si128(above, below));
+                let cast = _mm_sub_epi64(_mm_sad_epu8(side, zero), green);
+                *sum = _mm_add_epi64(*sum, cast);
+            }
+        }
+    }
+    _mm_testz_si128(over, over) == 1
+        && sums.iter().all(|sums| {
+            (0..2).all(|side| {
+                let sum = _mm_add_epi64(sums[side], _mm_unpackhi_epi64(sums[side], zero));
+                let sum = _mm_cvtsi128_si32(sum);
+                sum - 256 * low[side] <= TINT_BLOCK_LIMIT
+                    && sum - 256 * high[side] >= -TINT_BLOCK_LIMIT
+            })
+        })
+}
+
+/// # Safety
+///
+/// Caller guarantees AVX2, `channels` is 3 or 4 and `pixels` covers
+/// `width * height * channels`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn blocks_match_tint(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    tint: &[[i8; 16]; 2],
+) -> bool {
+    // SAFETY: only whole blocks inside the frame are read.
+    unsafe {
+        let tint = tint.each_ref().map(|t| _mm_loadu_si128(t.as_ptr().cast()));
+        // `mangafilters::luma` in 16-bit factors: green's 46871 does not
+        // fit, so it is 65536 - 18665.
+        let red_green = _mm256_set1_epi32(((-18_665i32) << 16) | 13_933);
+        let blue = _mm256_set1_epi32(4_732);
+        let round = _mm256_set1_epi32(32_768);
+        let green_only = _mm256_set1_epi32(0xffff_0000_u32 as i32);
+        let zero = _mm256_setzero_si256();
+        let ones = _mm256_set1_epi16(1);
+        let limit = _mm256_set1_epi16(TINT_PIXEL_MAX as i16);
+        let mut sums = vec![[zero; 2]; width / 16];
+        for y in 0..height / 16 * 16 {
+            let row = pixels.as_ptr().add(y * width * channels);
+            let mut over = zero;
+            for (x, sums) in sums.iter_mut().enumerate() {
+                let [r, g, b] = planes_16(row.add(x * 16 * channels), channels)
+                    .map(|plane| _mm256_cvtepu8_epi16(plane));
+                let bin = |rg: __m256i, b: __m256i| {
+                    let sum = _mm256_add_epi32(
+                        _mm256_madd_epi16(rg, red_green),
+                        _mm256_and_si256(rg, green_only),
+                    );
+                    let sum = _mm256_add_epi32(sum, _mm256_madd_epi16(b, blue));
+                    _mm256_srli_epi32::<20>(_mm256_add_epi32(sum, round))
+                };
+                let bins = _mm256_packs_epi32(
+                    bin(_mm256_unpacklo_epi16(r, g), _mm256_unpacklo_epi16(b, zero)),
+                    bin(_mm256_unpackhi_epi16(r, g), _mm256_unpackhi_epi16(b, zero)),
+                );
+                let bins = _mm_packus_epi16(
+                    _mm256_castsi256_si128(bins),
+                    _mm256_extracti128_si256::<1>(bins),
+                );
+                for ((sum, tint), side) in sums.iter_mut().zip(tint).zip([r, b]) {
+                    let expected = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(tint, bins));
+                    let offset = _mm256_sub_epi16(_mm256_sub_epi16(side, g), expected);
+                    over =
+                        _mm256_or_si256(over, _mm256_cmpgt_epi16(_mm256_abs_epi16(offset), limit));
+                    *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(offset, ones));
+                }
+            }
+            if _mm256_testz_si256(over, over) == 0 {
+                return false;
+            }
+            if y % 16 == 15 {
+                for sum in sums.as_flattened_mut() {
+                    let mut lanes = [0i32; 8];
+                    _mm256_storeu_si256(lanes.as_mut_ptr().cast(), *sum);
+                    if lanes.iter().sum::<i32>().abs() > TINT_BLOCK_LIMIT {
+                        return false;
+                    }
+                    *sum = zero;
+                }
+            }
+        }
+        true
+    }
+}
+
+macro_rules! define_conv_relu_batched {
+    ($name:ident, $features:literal, $mla:expr) => {
+        /// Compute `PIXELS` positions and `OUT_VECS * 8` output channels
+        /// per step, keeping `PIXELS * OUT_VECS` accumulators in registers.
+        ///
+        /// # Safety
+        ///
+        /// Caller guarantees the required x86 features, and:
+        /// - `weight.len() == inputs * OUT_VECS * 8`
+        /// - `bias.len() == OUT_VECS * 8`
+        /// - `input.len() == count * inputs`, `out.len() == count * OUT_VECS * 8`
+        /// - if `RESIDUAL`, `skip.len() == out.len()` and `scale.len() == OUT_VECS * 8`.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $name<
+            const OUT_VECS: usize,
+            const PIXELS: usize,
+            const RESIDUAL: bool,
+        >(
+            input: &[f32],
+            weight: &[f32],
+            inputs: usize,
+            bias: &[f32],
+            [skip, scale]: [&[f32]; 2],
+            repeats: u64,
+            out: &mut [f32],
+        ) {
+            unsafe {
+                let outputs = OUT_VECS * 8;
+                let count = out.len() / outputs;
+                let mla = $mla;
+
+                let mut columns = Columns::new(count, repeats);
+                let w_base = weight.as_ptr();
+                let in_base = input.as_ptr();
+                let out_base = out.as_mut_ptr();
+                let skip_base = skip.as_ptr();
+
+                while let Some(at) = columns.next::<PIXELS>() {
+                    let mut acc = [[_mm256_setzero_ps(); OUT_VECS]; PIXELS];
+                    for c in 0..inputs {
+                        let wp = w_base.add(c * outputs);
+                        // Loading each value once keeps the loop bound by
+                        // its multiplies instead of its loads.  All of it
+                        // has to stay below sixteen registers: one spilled
+                        // sum costs more than a smaller step.
+                        let w: [__m256; OUT_VECS] =
+                            std::array::from_fn(|g| _mm256_loadu_ps(wp.add(g * 8)));
+                        for (px, row) in acc.iter_mut().enumerate() {
+                            let xv = _mm256_broadcast_ss(&*in_base.add(at[px] * inputs + c));
+                            for (sum, &wv) in row.iter_mut().zip(&w) {
+                                *sum = mla(*sum, wv, xv);
+                            }
+                        }
+                    }
+                    let zero = _mm256_setzero_ps();
+                    for (px, row) in acc.into_iter().enumerate() {
+                        let op = out_base.add(at[px] * outputs);
+                        let sp = skip_base.add(at[px] * outputs);
+                        for (g, a) in row.into_iter().enumerate() {
+                            let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                            let sum = _mm256_add_ps(a, b);
+                            // `max` keeps its second operand on ties and NaN, as
+                            // the scalar `if value < 0.0 { 0.0 } else { value }`.
+                            let relu = _mm256_max_ps(zero, sum);
+                            let result = if RESIDUAL {
+                                let sk = _mm256_loadu_ps(sp.add(g * 8));
+                                let sc = _mm256_loadu_ps(scale.as_ptr().add(g * 8));
+                                mla(sk, sc, relu)
+                            } else {
+                                relu
+                            };
+                            _mm256_storeu_ps(op.add(g * 8), result);
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+define_conv_relu_batched!(conv_relu_batched, "avx2", |acc, a, b| {
+    _mm256_add_ps(acc, _mm256_mul_ps(a, b))
+});
+#[cfg(feature = "fma")]
+define_conv_relu_batched!(conv_relu_batched_fma, "avx2,fma", |acc, a, b| {
+    _mm256_fmadd_ps(a, b, acc)
+});
+
+macro_rules! define_depthwise_reflect_3rows {
+    ($name:ident, $features:literal, $mla:expr) => {
+        /// One row of a 3x3 depthwise convolution from three independent
+        /// rows `(top, mid, bot)` with horizontally reflected edges.
+        ///
+        /// Processes interior pixels 4 horizontally at a time per 8-channel
+        /// vector, streaming one pixel load at a time so live registers
+        /// stay at 15/16 (zero stack spills on AVX2).
+        ///
+        /// # Safety
+        ///
+        /// Caller guarantees the required x86 features, `side >= 2`,
+        /// `weight.len() == 9 * VECS * 8`, `bias.len() == VECS * 8`, and
+        /// `top`, `mid`, `bot`, `out` all have length `side * VECS * 8`.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $name<const VECS: usize>(
+            [top, mid, bot]: [&[f32]; 3],
+            side: usize,
+            weight: &[f32],
+            bias: &[f32],
+            repeats: u64,
+            out: &mut [f32],
+        ) {
+            unsafe {
+                let channels = VECS * 8;
+                let zero = _mm256_setzero_ps();
+                let mla = $mla;
+                let mut bias_v = [zero; VECS];
+                for (g, bv) in bias_v.iter_mut().enumerate() {
+                    *bv = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                }
+                let r0_base = top.as_ptr();
+                let r1_base = mid.as_ptr();
+                let r2_base = bot.as_ptr();
+                let w_base = weight.as_ptr();
+                let row_out = out.as_mut_ptr();
+
+                let reflect = |at: usize| -> [usize; 3] {
+                    let before = if at == 0 { 1 } else { at - 1 };
+                    let after = if at + 1 == side { side - 2 } else { at + 1 };
+                    [before, at, after]
+                };
+
+                let rows = [r0_base, r1_base, r2_base];
+                let pixel = |xs: [usize; 3], out_ptr: *mut f32| {
+                    let mut acc = bias_v;
+                    let mut k = 0usize;
+                    for r_ptr in rows {
+                        for nx in xs {
+                            let p_ptr = r_ptr.add(nx * channels);
+                            let kw_ptr = w_base.add(k * channels);
+                            for (g, a) in acc.iter_mut().enumerate() {
+                                let val = _mm256_loadu_ps(p_ptr.add(g * 8));
+                                let wt = _mm256_loadu_ps(kw_ptr.add(g * 8));
+                                *a = mla(*a, val, wt);
+                            }
+                            k += 1;
+                        }
+                    }
+                    for (g, a) in acc.into_iter().enumerate() {
+                        _mm256_storeu_ps(out_ptr.add(g * 8), a);
+                    }
+                };
+
+                pixel(reflect(0), row_out);
+                let right_edge = side - 1;
+
+                for (g, &bv) in bias_v.iter().enumerate() {
+                    let off = g * 8;
+                    let w0 = _mm256_loadu_ps(w_base.add(off));
+                    let w1 = _mm256_loadu_ps(w_base.add(channels + off));
+                    let w2 = _mm256_loadu_ps(w_base.add(2 * channels + off));
+                    let w3 = _mm256_loadu_ps(w_base.add(3 * channels + off));
+                    let w4 = _mm256_loadu_ps(w_base.add(4 * channels + off));
+                    let w5 = _mm256_loadu_ps(w_base.add(5 * channels + off));
+                    let w6 = _mm256_loadu_ps(w_base.add(6 * channels + off));
+                    let w7 = _mm256_loadu_ps(w_base.add(7 * channels + off));
+                    let w8 = _mm256_loadu_ps(w_base.add(8 * channels + off));
+
+                    let mut x = 1usize;
+                    loop {
+                        // The next column to compute, or the end.
+                        x += (!repeats >> x).trailing_zeros() as usize;
+                        if x + 4 > right_edge {
+                            break;
+                        }
+                        let base = (x - 1) * channels + off;
+
+                        let p = _mm256_loadu_ps(r0_base.add(base));
+                        let mut a0 = mla(bv, p, w0);
+                        let p = _mm256_loadu_ps(r0_base.add(base + channels));
+                        a0 = mla(a0, p, w1);
+                        let mut a1 = mla(bv, p, w0);
+                        let p = _mm256_loadu_ps(r0_base.add(base + 2 * channels));
+                        a0 = mla(a0, p, w2);
+                        a1 = mla(a1, p, w1);
+                        let mut a2 = mla(bv, p, w0);
+                        let p = _mm256_loadu_ps(r0_base.add(base + 3 * channels));
+                        a1 = mla(a1, p, w2);
+                        a2 = mla(a2, p, w1);
+                        let mut a3 = mla(bv, p, w0);
+                        let p = _mm256_loadu_ps(r0_base.add(base + 4 * channels));
+                        a2 = mla(a2, p, w2);
+                        a3 = mla(a3, p, w1);
+                        let p = _mm256_loadu_ps(r0_base.add(base + 5 * channels));
+                        a3 = mla(a3, p, w2);
+
+                        let p = _mm256_loadu_ps(r1_base.add(base));
+                        a0 = mla(a0, p, w3);
+                        let p = _mm256_loadu_ps(r1_base.add(base + channels));
+                        a0 = mla(a0, p, w4);
+                        a1 = mla(a1, p, w3);
+                        let p = _mm256_loadu_ps(r1_base.add(base + 2 * channels));
+                        a0 = mla(a0, p, w5);
+                        a1 = mla(a1, p, w4);
+                        a2 = mla(a2, p, w3);
+                        let p = _mm256_loadu_ps(r1_base.add(base + 3 * channels));
+                        a1 = mla(a1, p, w5);
+                        a2 = mla(a2, p, w4);
+                        a3 = mla(a3, p, w3);
+                        let p = _mm256_loadu_ps(r1_base.add(base + 4 * channels));
+                        a2 = mla(a2, p, w5);
+                        a3 = mla(a3, p, w4);
+                        let p = _mm256_loadu_ps(r1_base.add(base + 5 * channels));
+                        a3 = mla(a3, p, w5);
+
+                        let p = _mm256_loadu_ps(r2_base.add(base));
+                        a0 = mla(a0, p, w6);
+                        let p = _mm256_loadu_ps(r2_base.add(base + channels));
+                        a0 = mla(a0, p, w7);
+                        a1 = mla(a1, p, w6);
+                        let p = _mm256_loadu_ps(r2_base.add(base + 2 * channels));
+                        a0 = mla(a0, p, w8);
+                        a1 = mla(a1, p, w7);
+                        a2 = mla(a2, p, w6);
+                        let p = _mm256_loadu_ps(r2_base.add(base + 3 * channels));
+                        a1 = mla(a1, p, w8);
+                        a2 = mla(a2, p, w7);
+                        a3 = mla(a3, p, w6);
+                        let p = _mm256_loadu_ps(r2_base.add(base + 4 * channels));
+                        a2 = mla(a2, p, w8);
+                        a3 = mla(a3, p, w7);
+                        let p = _mm256_loadu_ps(r2_base.add(base + 5 * channels));
+                        a3 = mla(a3, p, w8);
+
+                        let op = row_out.add(x * channels + off);
+                        _mm256_storeu_ps(op, a0);
+                        _mm256_storeu_ps(op.add(channels), a1);
+                        _mm256_storeu_ps(op.add(2 * channels), a2);
+                        _mm256_storeu_ps(op.add(3 * channels), a3);
+                        x += 4;
+                    }
+                    while x < right_edge {
+                        if repeats >> x & 1 == 1 {
+                            x += 1;
+                            continue;
+                        }
+                        let base = (x - 1) * channels + off;
+                        let mut a = mla(bv, _mm256_loadu_ps(r0_base.add(base)), w0);
+                        a = mla(a, _mm256_loadu_ps(r0_base.add(base + channels)), w1);
+                        a = mla(a, _mm256_loadu_ps(r0_base.add(base + 2 * channels)), w2);
+                        a = mla(a, _mm256_loadu_ps(r1_base.add(base)), w3);
+                        a = mla(a, _mm256_loadu_ps(r1_base.add(base + channels)), w4);
+                        a = mla(a, _mm256_loadu_ps(r1_base.add(base + 2 * channels)), w5);
+                        a = mla(a, _mm256_loadu_ps(r2_base.add(base)), w6);
+                        a = mla(a, _mm256_loadu_ps(r2_base.add(base + channels)), w7);
+                        a = mla(a, _mm256_loadu_ps(r2_base.add(base + 2 * channels)), w8);
+                        _mm256_storeu_ps(row_out.add(x * channels + off), a);
+                        x += 1;
+                    }
+                }
+
+                pixel(reflect(right_edge), row_out.add(right_edge * channels));
+            }
+        }
+    };
+}
+
+define_depthwise_reflect_3rows!(depthwise_reflect_3rows, "avx2", |acc, a, b| {
+    _mm256_add_ps(acc, _mm256_mul_ps(a, b))
+});
+#[cfg(feature = "fma")]
+define_depthwise_reflect_3rows!(depthwise_reflect_3rows_fma, "avx2,fma", |acc, a, b| {
+    _mm256_fmadd_ps(a, b, acc)
+});
+
+/// Per-channel maximum and mean over `data` in ascending pixel order.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, `max.len() == mean.len() == VECS * 8`,
+/// `data.len() > 0`, and `data.len()` is a multiple of `VECS * 8`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn max_mean<const VECS: usize>(data: &[f32], max: &mut [f32], mean: &mut [f32]) {
+    let channels = VECS * 8;
+    let pixels = data.len() / channels;
+    let mut max_v = [_mm256_set1_ps(f32::NEG_INFINITY); VECS];
+    let mut sum_v = [_mm256_setzero_ps(); VECS];
+    let mut ptr = data.as_ptr();
+    for _ in 0..pixels {
+        for g in 0..VECS {
+            // SAFETY: caller verified `data.len() == pixels * channels`.
+            let v = unsafe { _mm256_loadu_ps(ptr.add(g * 8)) };
+            // Matches `max_v[g].max(v)` for finite values while preserving
+            // exact ascending sum order in `sum_v`.
+            max_v[g] = _mm256_max_ps(v, max_v[g]);
+            sum_v[g] = _mm256_add_ps(sum_v[g], v);
+        }
+        ptr = unsafe { ptr.add(channels) };
+    }
+    let count_v = _mm256_set1_ps(pixels as f32);
+    for g in 0..VECS {
+        unsafe {
+            _mm256_storeu_ps(max.as_mut_ptr().add(g * 8), max_v[g]);
+            _mm256_storeu_ps(
+                mean.as_mut_ptr().add(g * 8),
+                _mm256_div_ps(sum_v[g], count_v),
+            );
+        }
+    }
+}
+
+/// Per-channel population standard deviation over `data` in ascending pixel order.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, `mean.len() == out.len() == VECS * 8`,
+/// `data.len() > 0`, and `data.len()` is a multiple of `VECS * 8`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn deviation<const VECS: usize>(data: &[f32], mean: &[f32], out: &mut [f32]) {
+    let channels = VECS * 8;
+    let pixels = data.len() / channels;
+    let mut mean_v = [_mm256_setzero_ps(); VECS];
+    for (g, mv) in mean_v.iter_mut().enumerate() {
+        *mv = unsafe { _mm256_loadu_ps(mean.as_ptr().add(g * 8)) };
+    }
+    let mut sum_v = [_mm256_setzero_ps(); VECS];
+    let mut ptr = data.as_ptr();
+    for _ in 0..pixels {
+        for g in 0..VECS {
+            let d = _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(g * 8)) }, mean_v[g]);
+            sum_v[g] = _mm256_add_ps(sum_v[g], _mm256_mul_ps(d, d));
+        }
+        ptr = unsafe { ptr.add(channels) };
+    }
+    let count_v = _mm256_set1_ps(pixels as f32);
+    for (g, &sum) in sum_v.iter().enumerate() {
+        let std = _mm256_sqrt_ps(_mm256_div_ps(sum, count_v));
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(g * 8), std) };
+    }
+}
+
+/// Update per-channel `max` and running `sum` over one freshly-written row
+/// while it is still hot in L1d, preserving ascending pixel order.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, `max.len() == sum.len() == VECS * 8`, and
+/// `row.len()` is a multiple of `VECS * 8`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn max_sum_row<const VECS: usize>(row: &[f32], max: &mut [f32], sum: &mut [f32]) {
+    let channels = VECS * 8;
+    let pixels = row.len() / channels;
+    let mut max_v = [_mm256_setzero_ps(); VECS];
+    let mut sum_v = [_mm256_setzero_ps(); VECS];
+    for g in 0..VECS {
+        unsafe {
+            max_v[g] = _mm256_loadu_ps(max.as_ptr().add(g * 8));
+            sum_v[g] = _mm256_loadu_ps(sum.as_ptr().add(g * 8));
+        }
+    }
+    let mut ptr = row.as_ptr();
+    for _ in 0..pixels {
+        for g in 0..VECS {
+            let v = unsafe { _mm256_loadu_ps(ptr.add(g * 8)) };
+            max_v[g] = _mm256_max_ps(v, max_v[g]);
+            sum_v[g] = _mm256_add_ps(sum_v[g], v);
+        }
+        ptr = unsafe { ptr.add(channels) };
+    }
+    for g in 0..VECS {
+        unsafe {
+            _mm256_storeu_ps(max.as_mut_ptr().add(g * 8), max_v[g]);
+            _mm256_storeu_ps(sum.as_mut_ptr().add(g * 8), sum_v[g]);
+        }
+    }
+}
+
+/// Vectorized `limit * (d * inv_mhp) / (|d * inv_mhp| + limit)` across a
+/// row of 3-channel differences (24 floats = 8 triples per step).
+///
+/// # Safety
+///
+/// Caller guarantees AVX2 and `d.len() == out.len()`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn soft_clamp_row(
+    d: &[[f32; 3]],
+    [m0, m1, m2]: [f32; 3],
+    limit: f32,
+    out: &mut [[f32; 3]],
+) {
+    let count = d.len() * 3;
+    let src = d.as_ptr() as *const f32;
+    let dst = out.as_mut_ptr() as *mut f32;
+    let lim_v = _mm256_set1_ps(limit);
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+    let k0 = _mm256_setr_ps(m0, m1, m2, m0, m1, m2, m0, m1);
+    let k1 = _mm256_setr_ps(m2, m0, m1, m2, m0, m1, m2, m0);
+    let k2 = _mm256_setr_ps(m1, m2, m0, m1, m2, m0, m1, m2);
+    let ks = [k0, k1, k2];
+
+    let mut i = 0usize;
+    while i + 24 <= count {
+        for (j, &k) in ks.iter().enumerate() {
+            unsafe {
+                let v = _mm256_mul_ps(_mm256_loadu_ps(src.add(i + j * 8)), k);
+                let denom = _mm256_add_ps(_mm256_and_ps(v, abs_mask), lim_v);
+                let res = _mm256_div_ps(_mm256_mul_ps(lim_v, v), denom);
+                _mm256_storeu_ps(dst.add(i + j * 8), res);
+            }
+        }
+        i += 24;
+    }
+    while i < count {
+        let m = [m0, m1, m2][i % 3];
+        unsafe {
+            let v = *src.add(i) * m;
+            *dst.add(i) = limit * v / (v.abs() + limit);
+        }
+        i += 1;
+    }
+}

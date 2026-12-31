@@ -13,6 +13,15 @@ use crate::weights::{Reader, transpose};
 
 use super::simd;
 
+/// Precision mode for the residual pointwise 1x1 convolutions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// Quantized per-row INT8 where the CPU has a dot-product instruction.
+    Fast,
+    /// Exact float32 kernels.
+    Fp32,
+}
+
 /// Tiles are 64x64 blocks of 4x4 pixels.
 pub(super) const TILE_BLOCKS: usize = 64;
 pub(super) const TILE_CELLS: usize = TILE_BLOCKS * TILE_BLOCKS;
@@ -375,6 +384,7 @@ struct ResBlock {
     depthwise: Box<[f32]>,
     depthwise_bias: Box<[f32]>,
     pointwise: Dense,
+    pointwise_i8: simd::QuantI8,
 }
 
 /// Sum the row on its own first: thousands of values added to one running
@@ -476,11 +486,17 @@ fn fill_repeats<const C: usize>(row: &mut [f32], repeats: u64) {
 
 impl ResBlock {
     fn read(reader: &mut Reader, channels: usize) -> Result<Self> {
+        let scale = reader.floats(channels)?;
+        let depthwise = transpose(&reader.floats(channels * 9)?, channels, 9);
+        let depthwise_bias = reader.floats(channels)?;
+        let pointwise = Dense::read(reader, channels, channels)?;
+        let pointwise_i8 = simd::QuantI8::from_weight_io(&pointwise.weight, channels, channels);
         Ok(Self {
-            scale: reader.floats(channels)?,
-            depthwise: transpose(&reader.floats(channels * 9)?, channels, 9),
-            depthwise_bias: reader.floats(channels)?,
-            pointwise: Dense::read(reader, channels, channels)?,
+            scale,
+            depthwise,
+            depthwise_bias,
+            pointwise,
+            pointwise_i8,
         })
     }
 
@@ -490,6 +506,7 @@ impl ResBlock {
         &self,
         rows: [&[f32]; 3],
         repeats: u64,
+        mode: Mode,
         dw_row: &mut [f32],
         out_row: &mut [f32],
     ) {
@@ -501,6 +518,21 @@ impl ResBlock {
             repeats,
             dw_row,
         );
+        if mode == Mode::Fast {
+            fill_repeats::<C>(dw_row, repeats);
+            if simd::conv_relu_residual_i8(
+                dw_row,
+                &self.pointwise.bias,
+                rows[1],
+                &self.scale,
+                repeats,
+                &self.pointwise_i8,
+                out_row,
+            ) {
+                fill_repeats::<C>(out_row, repeats);
+                return;
+            }
+        }
         simd::conv_relu_residual(
             dw_row,
             &self.pointwise.weight,
@@ -521,11 +553,13 @@ impl ResBlock {
 /// `rings` holds three rows of every block's input and one of the output, which
 /// is all that ever exists of the maps in between.  Output rows in `known` are
 /// not emitted, nor is anything computed that only they need.
+#[allow(clippy::too_many_arguments)]
 fn stream_blocks<const C: usize>(
     blocks: &[ResBlock],
     side: usize,
     rings: &mut [Vec<f32>],
     dw_row: &mut [f32],
+    mode: Mode,
     known: Range<usize>,
     mut fill: impl FnMut(usize, &mut [f32]) -> u64,
     emit: &mut dyn FnMut(usize, &[f32]),
@@ -541,6 +575,7 @@ fn stream_blocks<const C: usize>(
             rings,
             &mut repeats,
             &mut dw_row[..row_len],
+            mode,
             &known,
             y,
             emit,
@@ -554,11 +589,13 @@ fn needless(known: &Range<usize>, y: usize, later: usize) -> bool {
 }
 
 /// Run every row that became ready once row `y` of `rings[0]` was written.
+#[allow(clippy::too_many_arguments)]
 fn advance<const C: usize>(
     blocks: &[ResBlock],
     rings: &mut [Vec<f32>],
     repeats: &mut [[u64; 3]],
     dw_row: &mut [f32],
+    mode: Mode,
     known: &Range<usize>,
     y: usize,
     emit: &mut dyn FnMut(usize, &[f32]),
@@ -577,11 +614,11 @@ fn advance<const C: usize>(
         if !needless {
             let around = y.saturating_sub(1)..=(y + 1).min(side - 1);
             let same = blur_repeats(around.fold(!0, |all, y| all & same[y % 3]), side);
-            block.apply_row::<C>([top, mid, bot], same, dw_row, out);
+            block.apply_row::<C>([top, mid, bot], same, mode, dw_row, out);
             repeats[0][y % 3] = same;
         }
         if !later.is_empty() {
-            advance::<C>(later, rings, repeats, dw_row, known, y, emit);
+            advance::<C>(later, rings, repeats, dw_row, mode, known, y, emit);
         } else if !needless {
             emit(y, out);
         }
@@ -809,6 +846,7 @@ impl Avx8 {
         &self,
         tile: &Tile<'_>,
         moments: &Moments,
+        mode: Mode,
         shared: &mut Option<SharedRows>,
         scratch: &mut Scratch,
         out: &mut [f32],
@@ -847,6 +885,7 @@ impl Avx8 {
             TILE_BLOCKS,
             rings,
             dw_row,
+            mode,
             known,
             |y, row| {
                 row.copy_from_slice(tile[y].avx8);
@@ -958,6 +997,7 @@ impl Turbo {
         &self,
         tile: &Tile<'_>,
         moments: &Moments,
+        mode: Mode,
         scratch: &mut Scratch,
         out: &mut [f32],
     ) {
@@ -989,6 +1029,7 @@ impl Turbo {
             TILE_BLOCKS,
             rings,
             dw_row,
+            mode,
             0..0,
             |y, row| {
                 let repeats = moments.repeats[y];
@@ -1072,6 +1113,7 @@ impl Stage {
         fill: impl FnMut(usize, &mut [f32]) -> u64,
         rings: &mut [Vec<f32>],
         dw_row: &mut [f32],
+        mode: Mode,
         mut pooled: Option<&mut [f32]>,
     ) -> [[f32; C]; 2] {
         let mut max = [f32::NEG_INFINITY; C];
@@ -1081,6 +1123,7 @@ impl Stage {
             side,
             rings,
             dw_row,
+            mode,
             0..0,
             fill,
             &mut |y, row| {
@@ -1189,6 +1232,7 @@ impl StructV2 {
         &self,
         tile: &Tile<'_>,
         moments: &Moments,
+        mode: Mode,
         scratch: &mut Scratch,
         out: &mut [f32],
     ) {
@@ -1225,6 +1269,7 @@ impl StructV2 {
             },
             rings,
             dw_row,
+            mode,
             Some(even),
         );
         let stage2: [[f32; 24]; 2] = second.eval(
@@ -1235,6 +1280,7 @@ impl StructV2 {
             },
             rings,
             dw_row,
+            mode,
             Some(odd),
         );
         let mut stage3: [[f32; 32]; 2] = third.eval(
@@ -1245,6 +1291,7 @@ impl StructV2 {
             },
             rings,
             dw_row,
+            mode,
             Some(even),
         );
         let stage4: [[f32; 48]; 2] = fourth.eval(
@@ -1255,6 +1302,7 @@ impl StructV2 {
             },
             rings,
             dw_row,
+            mode,
             None,
         );
 
@@ -1496,16 +1544,21 @@ mod tests {
                 .map(|_| next() as f32 / (1 << 23) as f32 - 1.0)
                 .collect()
         };
-        let blocks: [ResBlock; 2] = std::array::from_fn(|_| ResBlock {
-            scale: floats(C),
-            depthwise: floats(9 * C),
-            depthwise_bias: floats(C),
-            pointwise: Dense {
-                inputs: C,
-                outputs: C,
-                weight: floats(C * C),
-                bias: floats(C),
-            },
+        let blocks: [ResBlock; 2] = std::array::from_fn(|_| {
+            let weight = floats(C * C);
+            let pointwise_i8 = simd::QuantI8::from_weight_io(&weight, C, C);
+            ResBlock {
+                scale: floats(C),
+                depthwise: floats(9 * C),
+                depthwise_bias: floats(C),
+                pointwise: Dense {
+                    inputs: C,
+                    outputs: C,
+                    weight,
+                    bias: floats(C),
+                },
+                pointwise_i8,
+            }
         });
         for side in [2, 5, 16, 64] {
             for run in [2, 7, 20, 64] {
@@ -1521,6 +1574,7 @@ mod tests {
                         side,
                         &mut rings,
                         &mut vec![0.0; side * C],
+                        Mode::Fp32,
                         0..0,
                         |y, row| {
                             for (x, pixel) in row.as_chunks_mut::<C>().0.iter_mut().enumerate() {

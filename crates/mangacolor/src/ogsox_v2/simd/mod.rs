@@ -1,0 +1,961 @@
+//! SIMD kernels for OGSOX v2 convolutions.
+//!
+//! Every kernel keeps exact ascending reduction order without fused
+//! multiply-add by default so outputs match the scalar loops bit for bit;
+//! enabling the `fma` feature switches `ogsox_v2` convs to fused multiply-add.
+
+mod quant;
+#[cfg(test)]
+mod tests;
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
+pub(super) use quant::{
+    Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantRefs, conv_relu_residual_i8,
+};
+
+use crate::math::{dense_transposed, relu_in_place};
+
+use super::backbones::{BlockRowMut, Facts, Stem, StemBlock};
+use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
+
+/// Reduce a row of 4x4 blocks of interleaved RGB/RGBA pixels, dispatching
+/// feature detection once per row instead of once per block.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stem_row(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    avx8_stem: &Stem,
+    struct_stem: &Stem,
+    mut out: BlockRowMut<'_>,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if channels == 3 || channels == 4 {
+        // SAFETY: `Page::padded` guarantees each block is in bounds and NEON is
+        // part of aarch64.
+        unsafe { neon::stem_row(pixels, width, channels, x, y, avx8_stem, struct_stem, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        if is_x86_feature_detected!("fma") {
+            // SAFETY: `Page::padded` guarantees each block is in bounds and
+            // AVX2+FMA were detected above.
+            unsafe {
+                avx2::stem_row_fma(pixels, width, channels, x, y, avx8_stem, struct_stem, out);
+            }
+            return;
+        }
+        // SAFETY: `Page::padded` guarantees each block is in bounds and AVX2
+        // was detected above.
+        unsafe {
+            avx2::stem_row(pixels, width, channels, x, y, avx8_stem, struct_stem, out);
+        }
+        return;
+    }
+    for i in 0..out.len() {
+        let block = stem_block_scalar(
+            pixels,
+            width,
+            channels,
+            x + i * 4,
+            y,
+            avx8_stem,
+            struct_stem,
+        );
+        out.set(i, &block);
+    }
+}
+
+/// Reduce one 4x4 block of interleaved RGB/RGBA pixels.
+#[cfg(test)]
+fn stem_block(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    avx8_stem: &Stem,
+    struct_stem: &Stem,
+) -> StemBlock {
+    let mut out = super::backbones::Blocks::default();
+    out.resize(1);
+    stem_row(
+        pixels,
+        width,
+        channels,
+        x,
+        y,
+        avx8_stem,
+        struct_stem,
+        out.row_mut(0..1),
+    );
+    out.block(0)
+}
+
+fn stem_block_scalar(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    avx8_stem: &Stem,
+    struct_stem: &Stem,
+) -> StemBlock {
+    let mut block_pixels = [[0u8; 3]; 16];
+    for (dy, row) in block_pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let start = ((y + dy) * width + x) * channels;
+        for (out, pixel) in row
+            .iter_mut()
+            .zip(pixels[start..][..4 * channels].chunks_exact(channels))
+        {
+            *out = [pixel[0], pixel[1], pixel[2]];
+        }
+    }
+    let unit = |pixel: [u8; 3]| pixel.map(|value| f32::from(value) * (1.0 / 255.0));
+    let absolute =
+        |stem: &Stem, pixel: [u8; 3]| -> [f32; 8] { stem.eval(unit(pixel)).map(f32::abs) };
+    let differences = |pixel: [u8; 3]| {
+        let [r, g, b] = [
+            i16::from(pixel[0]),
+            i16::from(pixel[1]),
+            i16::from(pixel[2]),
+        ];
+        [r - g, g - b, r - b]
+    };
+
+    let first = block_pixels[0];
+    if block_pixels.iter().all(|&pixel| pixel == first) {
+        return StemBlock::solid(avx8_stem, struct_stem, first);
+    }
+
+    let mut sums = [0i16; 3];
+    let mut green = (u8::MAX, u8::MIN);
+    let mut quarters = [[(i16::MIN, i16::MAX); 3]; 4];
+    let [mut avx8_max, mut avx8_sum, mut struct_max] = [[0.0f32; 8]; 3];
+    let (mut max_d, mut min_d, mut quarter_mid) = ([i16::MIN; 3], [i16::MAX; 3], [0; 3]);
+    for (index, &pixel) in block_pixels.iter().enumerate() {
+        let quarter = &mut quarters[index / 8 * 2 + index % 4 / 2];
+        for ((sum, value), ((max, min), d)) in sums
+            .iter_mut()
+            .zip(pixel)
+            .zip(quarter.iter_mut().zip(differences(pixel)))
+        {
+            *sum += i16::from(value);
+            *max = (*max).max(d);
+            *min = (*min).min(d);
+        }
+        green = (green.0.min(pixel[1]), green.1.max(pixel[1]));
+        let avx8 = absolute(avx8_stem, pixel);
+        let struct_v2 = absolute(struct_stem, pixel);
+        for i in 0..8 {
+            avx8_max[i] = avx8_max[i].max(avx8[i]);
+            avx8_sum[i] += avx8[i];
+            struct_max[i] = struct_max[i].max(struct_v2[i]);
+        }
+    }
+    for quarter in quarters {
+        for (i, (max, min)) in quarter.into_iter().enumerate() {
+            max_d[i] = max_d[i].max(max);
+            min_d[i] = min_d[i].min(min);
+            quarter_mid[i] = quarter_mid[i].max((max + min).abs());
+        }
+    }
+    let facts = Facts {
+        small: [sums, max_d, min_d, quarter_mid],
+        solid: None,
+        green_range: green.1 - green.0,
+    };
+    let avx8_mean = avx8_sum.map(|sum| sum * (1.0 / 16.0));
+    StemBlock::new(avx8_stem, avx8_max, avx8_mean, struct_max, facts)
+}
+
+/// Whether at most `max_stray` pixels have red or blue further than
+/// `max_delta` from green.
+pub(super) fn is_low_chroma(
+    pixels: &[u8],
+    channels: usize,
+    max_delta: u8,
+    max_stray: usize,
+) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if channels == 3 || channels == 4 {
+        // SAFETY: NEON is part of the aarch64 baseline and the function checks
+        // remaining chunk lengths before every load.
+        return unsafe { neon::is_low_chroma(pixels, channels, max_delta, max_stray) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected above and the function checks remaining
+        // chunk lengths before every load.
+        return unsafe { avx2::is_low_chroma(pixels, channels, max_delta, max_stray) };
+    }
+    is_low_chroma_scalar(pixels, channels, max_delta, max_stray)
+}
+
+/// The columns of a row still to compute, in ascending order.
+struct Columns(u64);
+
+impl Columns {
+    /// All of `count` columns but those in `repeats`.
+    fn new(count: usize, repeats: u64) -> Self {
+        assert!((1..=64).contains(&count));
+        Self(!repeats & (u64::MAX >> (64 - count)))
+    }
+
+    /// The next `N` columns.  The last ones may name a column again, which is
+    /// cheaper than a loop for the rest.
+    #[inline(always)]
+    fn next<const N: usize>(&mut self) -> Option<[usize; N]> {
+        if self.0 == 0 {
+            return None;
+        }
+        // Neighbours, the usual case, need no search for each.
+        let first = self.0.trailing_zeros() as usize;
+        let run = (1 << N) - 1;
+        if self.0 >> first & run == run {
+            self.0 &= !(run << first);
+            return Some(std::array::from_fn(|i| first + i));
+        }
+        let mut last = first;
+        Some(std::array::from_fn(|_| {
+            if self.0 != 0 {
+                last = self.0.trailing_zeros() as usize;
+                self.0 &= self.0 - 1;
+            }
+            last
+        }))
+    }
+}
+
+/// `out = relu(conv1x1(input, weight, bias))` over a row of at most 64 pixels.
+///
+/// `weight` is stored transposed as `(inputs, outputs)`.  Columns in `repeats`
+/// may be left as they were.
+pub(super) fn conv_relu(
+    input: &[f32],
+    weight: &[f32],
+    outputs: usize,
+    inputs: usize,
+    bias: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    assert_eq!(weight.len(), inputs * outputs);
+    assert_eq!(bias.len(), outputs);
+    let count = input.len() / inputs;
+    assert_eq!(input.len(), count * inputs);
+    assert_eq!(out.len(), count * outputs);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths were checked above and NEON is part of the
+        // aarch64 baseline.
+        unsafe {
+            match outputs {
+                16 => {
+                    neon::conv_relu_batched::<4, 4, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                24 => {
+                    neon::conv_relu_batched::<6, 4, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                32 => {
+                    neon::conv_relu_batched::<8, 2, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                48 => {
+                    neon::conv_relu_batched::<12, 2, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        let has_fma = is_x86_feature_detected!("fma");
+        // SAFETY: slice lengths were checked above and AVX2 (and FMA when
+        // dispatched) were detected.
+        unsafe {
+            match outputs {
+                16 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<2, 4, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            [&[]; 2],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<2, 4, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                24 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<3, 3, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            [&[]; 2],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<3, 3, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                32 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<4, 2, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            [&[]; 2],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<4, 2, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                48 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<6, 1, false>(
+                            input,
+                            weight,
+                            inputs,
+                            bias,
+                            [&[]; 2],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<6, 1, false>(
+                        input,
+                        weight,
+                        inputs,
+                        bias,
+                        [&[]; 2],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    conv_relu_scalar(input, weight, outputs, inputs, bias, repeats, out);
+}
+
+/// `out = skip + scale * relu(conv1x1(input, weight, bias))` over a row, as
+/// [`conv_relu`].
+///
+/// Fuses the residual add/scale so the tensor is written once instead of
+/// making a second pass over `input` and `out`.
+pub(super) fn conv_relu_residual(
+    input: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    skip: &[f32],
+    scale: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let channels = scale.len();
+    assert_eq!(weight.len(), channels * channels);
+    assert_eq!(bias.len(), channels);
+    assert_eq!(skip.len(), out.len());
+    let count = input.len() / channels;
+    assert_eq!(input.len(), count * channels);
+    assert_eq!(out.len(), count * channels);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths were checked above and NEON is part of the
+        // aarch64 baseline.
+        unsafe {
+            match channels {
+                16 => {
+                    neon::conv_relu_batched::<4, 4, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                24 => {
+                    neon::conv_relu_batched::<6, 4, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                32 => {
+                    neon::conv_relu_batched::<8, 2, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                48 => {
+                    neon::conv_relu_batched::<12, 2, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        let has_fma = is_x86_feature_detected!("fma");
+        // SAFETY: slice lengths were checked above and AVX2 (and FMA when
+        // dispatched) were detected.
+        unsafe {
+            match channels {
+                16 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<2, 4, true>(
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<2, 4, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                24 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<3, 3, true>(
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<3, 3, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                32 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<4, 2, true>(
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<4, 2, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                48 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::conv_relu_batched_fma::<6, 1, true>(
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
+                        );
+                        return;
+                    }
+                    avx2::conv_relu_batched::<6, 1, true>(
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    conv_relu_residual_scalar(input, weight, bias, skip, scale, repeats, out);
+}
+
+/// Per-channel maximum and mean over `data` when an AVX2 kernel covers `max.len()`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn max_mean(data: &[f32], max: &mut [f32], mean: &mut [f32]) -> bool {
+    let channels = max.len();
+    if mean.len() != channels || !data.len().is_multiple_of(channels) || data.is_empty() {
+        return false;
+    }
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: slice lengths were verified above and AVX2 was detected.
+    unsafe {
+        match channels {
+            16 => avx2::max_mean::<2>(data, max, mean),
+            24 => avx2::max_mean::<3>(data, max, mean),
+            32 => avx2::max_mean::<4>(data, max, mean),
+            48 => avx2::max_mean::<6>(data, max, mean),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Per-channel population standard deviation over `data` when an AVX2 kernel covers `mean.len()`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn deviation(data: &[f32], mean: &[f32], out: &mut [f32]) -> bool {
+    let channels = mean.len();
+    if out.len() != channels || !data.len().is_multiple_of(channels) || data.is_empty() {
+        return false;
+    }
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: slice lengths were verified above and AVX2 was detected.
+    unsafe {
+        match channels {
+            16 => avx2::deviation::<2>(data, mean, out),
+            24 => avx2::deviation::<3>(data, mean, out),
+            32 => avx2::deviation::<4>(data, mean, out),
+            48 => avx2::deviation::<6>(data, mean, out),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// One row of a 3x3 depthwise convolution from three caller-supplied rows
+/// `(top, mid, bot)` with horizontally reflected edges, for `side >= 2`.
+///
+/// Taking three independent row slices lets both single-row `ResBlock` and
+/// multi-block streaming pipelines (3-row L1d/L2 rings) share one kernel with
+/// zero full-tile intermediates.
+///
+/// `weight` is stored as `(9, channels)`.  Columns in `repeats` may be left as
+/// they were.
+pub(super) fn depthwise_reflect_3rows(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    bias: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let channels = bias.len();
+    let row_len = side * channels;
+    assert!(side >= 2);
+    assert_eq!(weight.len(), 9 * channels);
+    assert!(rows.iter().all(|row| row.len() == row_len));
+    assert_eq!(out.len(), row_len);
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        let has_fma = is_x86_feature_detected!("fma");
+        // SAFETY: slice lengths and `side >= 2` were checked above, and AVX2
+        // (and FMA when dispatched) were detected.
+        unsafe {
+            match channels {
+                16 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_3rows_fma::<2>(
+                            rows, side, weight, bias, repeats, out,
+                        );
+                        return;
+                    }
+                    avx2::depthwise_reflect_3rows::<2>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                24 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_3rows_fma::<3>(
+                            rows, side, weight, bias, repeats, out,
+                        );
+                        return;
+                    }
+                    avx2::depthwise_reflect_3rows::<3>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                32 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_3rows_fma::<4>(
+                            rows, side, weight, bias, repeats, out,
+                        );
+                        return;
+                    }
+                    avx2::depthwise_reflect_3rows::<4>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                48 => {
+                    #[cfg(feature = "fma")]
+                    if has_fma {
+                        avx2::depthwise_reflect_3rows_fma::<6>(
+                            rows, side, weight, bias, repeats, out,
+                        );
+                        return;
+                    }
+                    avx2::depthwise_reflect_3rows::<6>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths and `side >= 2` were checked above, and NEON
+        // is part of the aarch64 baseline.
+        unsafe {
+            match channels {
+                16 => {
+                    neon::depthwise_reflect_3rows::<4>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                24 => {
+                    neon::depthwise_reflect_3rows::<6>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                32 => {
+                    neon::depthwise_reflect_3rows::<8>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                48 => {
+                    neon::depthwise_reflect_3rows::<12>(rows, side, weight, bias, repeats, out);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    depthwise_reflect_3rows_scalar(rows, side, weight, bias, repeats, out);
+}
+
+/// Update per-channel `max` and running `sum` over one row in ascending order.
+pub(super) fn max_sum_row(row: &[f32], max: &mut [f32], sum: &mut [f32]) {
+    let channels = max.len();
+    assert_eq!(sum.len(), channels);
+    assert!(row.len().is_multiple_of(channels));
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: slice lengths were checked above and AVX2 was detected.
+        unsafe {
+            match channels {
+                16 => {
+                    avx2::max_sum_row::<2>(row, max, sum);
+                    return;
+                }
+                24 => {
+                    avx2::max_sum_row::<3>(row, max, sum);
+                    return;
+                }
+                32 => {
+                    avx2::max_sum_row::<4>(row, max, sum);
+                    return;
+                }
+                48 => {
+                    avx2::max_sum_row::<6>(row, max, sum);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths were checked above and NEON is part of the
+        // aarch64 baseline.
+        unsafe {
+            match channels {
+                16 => return neon::max_sum_row::<4>(row, max, sum),
+                24 => return neon::max_sum_row::<6>(row, max, sum),
+                32 => return neon::max_sum_row::<8>(row, max, sum),
+                48 => return neon::max_sum_row::<12>(row, max, sum),
+                _ => {}
+            }
+        }
+    }
+    for pixel in row.chunks_exact(channels) {
+        for c in 0..channels {
+            max[c] = max[c].max(pixel[c]);
+            sum[c] += pixel[c];
+        }
+    }
+}
+
+/// Compute `limit * (d * inv_mhp) / (|d * inv_mhp| + limit)` for a row of
+/// 3-channel differences.
+pub(super) fn soft_clamp_row(d: &[[f32; 3]], inv_mhp: [f32; 3], limit: f32, out: &mut [[f32; 3]]) {
+    assert_eq!(d.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: slice lengths were checked above and AVX2 was detected.
+        unsafe { avx2::soft_clamp_row(d, inv_mhp, limit, out) };
+        return;
+    }
+    for (src, dst) in d.iter().zip(out.iter_mut()) {
+        for i in 0..3 {
+            let v = src[i] * inv_mhp[i];
+            dst[i] = limit * v / (v.abs() + limit);
+        }
+    }
+}
+
+/// Whether every pixel and every whole 16x16 block stays close to `tint`, the
+/// expected cast per luma bin.
+pub(super) fn blocks_match_tint(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    tint: &[[i32; 16]; 2],
+) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if channels == 3 || channels == 4 {
+        // Bins too rare to be limited by `TINT_MAX` can hold any cast.
+        let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
+        if narrow.iter().flatten().all(Option::is_some) {
+            let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
+            let pixels = &pixels[..width * height * channels];
+            // SAFETY: the slice covers the frame and NEON is part of aarch64.
+            return unsafe { neon::blocks_match_tint(pixels, width, channels, &narrow) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        // Bins too rare to be limited by `TINT_MAX` can hold any cast.
+        let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
+        if narrow.iter().flatten().all(Option::is_some) {
+            let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
+            // SAFETY: AVX2 was detected, and every chunk is sixteen whole rows.
+            return pixels[..width * height * channels]
+                .chunks_exact(width * channels * 16)
+                .all(|rows| unsafe {
+                    avx2::rows_surely_match_tint(rows, width, channels, &narrow)
+                        || avx2::blocks_match_tint(rows, width, 16, channels, &narrow)
+                });
+        }
+    }
+    blocks_match_tint_scalar(pixels, width, height, channels, tint)
+}
+
+fn conv_relu_scalar(
+    input: &[f32],
+    weight: &[f32],
+    outputs: usize,
+    inputs: usize,
+    bias: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let mut columns = Columns::new(out.len() / outputs, repeats);
+    while let Some([x]) = columns.next() {
+        let out = &mut out[x * outputs..][..outputs];
+        let input = &input[x * inputs..][..inputs];
+        dense_transposed(input, weight, outputs, inputs, bias, out);
+        relu_in_place(out);
+    }
+}
+
+fn conv_relu_residual_scalar(
+    input: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    skip: &[f32],
+    scale: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let channels = scale.len();
+    conv_relu_scalar(input, weight, channels, channels, bias, repeats, out);
+    let mut columns = Columns::new(out.len() / channels, repeats);
+    while let Some([x]) = columns.next() {
+        let out = &mut out[x * channels..][..channels];
+        for ((value, skip), scale) in out.iter_mut().zip(&skip[x * channels..]).zip(scale) {
+            *value = skip + scale * *value;
+        }
+    }
+}
+
+fn depthwise_reflect_3rows_scalar(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    bias: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let channels = bias.len();
+    let around = |at: usize| {
+        let before = if at == 0 { 1 } else { at - 1 };
+        let after = if at + 1 == side { side - 2 } else { at + 1 };
+        [before, at, after]
+    };
+    for (x, out) in out.chunks_exact_mut(channels).enumerate() {
+        if repeats >> x & 1 == 1 {
+            continue;
+        }
+        out.copy_from_slice(bias);
+        let mut kernel = weight.chunks_exact(channels);
+        for row in rows {
+            for (nx, weights) in around(x).into_iter().zip(&mut kernel) {
+                let pixel = &row[nx * channels..][..channels];
+                for ((out, value), weight) in out.iter_mut().zip(pixel).zip(weights) {
+                    *out += value * weight;
+                }
+            }
+        }
+    }
+}
