@@ -49,7 +49,7 @@ def residual_shapes(channels: int) -> list[tuple[int, ...]]:
     return [(1, channels, 1, 1), (channels, 1, 3, 3), (channels,), (channels, channels, 1, 1), (channels,)]
 
 
-# Shapes of `<graph>.t0`, `<graph>.t1`, ... in the source NPZ.
+# Shapes of `t0`, `t1`, ... in each source ONNX graph or NPZ.
 OGSOX_V2_SHAPES = {
     "avx8": [
         *((8, 3, 1, 1), (8,)),
@@ -147,7 +147,75 @@ def read_ogsox(source: Path) -> list[np.ndarray]:
     return tensors
 
 
+OGSOX_V2_ONNX = {
+    "avx8": "avx8_lin1x1_b32.onnx",
+    "turbo": "turbo1ms_student.onnx",
+    "struct": "struct_v2_student_b32.onnx",
+    "head": "head_bg_contrast_lse_5folds.onnx",
+}
+
+
+def read_ogsox_v2_onnx(source: Path) -> list[np.ndarray]:
+    """Read OGSOX v2 parameters straight from the four ChromaClassifier ONNX graphs."""
+    tensors: list[np.ndarray] = []
+    for graph_name, expected_shapes in OGSOX_V2_SHAPES.items():
+        path = source / OGSOX_V2_ONNX[graph_name]
+        graph = onnx.load(path, load_external_data=False).graph
+        initializers = {tensor.name: tensor for tensor in graph.initializer}
+        for index, shape in enumerate(expected_shapes):
+            name = f"t{index}"
+            tensor = initializers[name]
+            label = f"{path}: {name}"
+            if tensor.data_location == onnx.TensorProto.EXTERNAL:
+                raise ValueError(f"{label}: expected inline data")
+            tensors.append(read_tensor(numpy_helper.to_array(tensor), shape, label, item_sizes=(4,)))
+
+        if graph_name == "head":
+            constants = {
+                node.output[0]: numpy_helper.to_array(attr.t)
+                for node in graph.node
+                if node.op_type == "Constant"
+                for attr in node.attribute
+                if attr.name == "value"
+            }
+            producers = {out: node for node in graph.node for out in node.output}
+
+            cal_a: list[float] = []
+            cal_b: list[float] = []
+            tanh_nodes = [node for node in graph.node if node.op_type == "Tanh"]
+            if len(tanh_nodes) != 5:
+                raise ValueError(f"{path}: expected 5 fold Tanh nodes, got {len(tanh_nodes)}")
+            for fold, tanh in enumerate(tanh_nodes):
+                # Each fold ends with Mul(raw, cal_a) -> Add(..., cal_b) -> Div(..., 3.0) -> Tanh.
+                div = producers[tanh.input[0]]
+                if (
+                    div.op_type != "Div"
+                    or abs(_scalar_const(constants, div.input[1], path, f"fold {fold} div") - 3.0) > 1e-6
+                ):
+                    raise ValueError(f"{path}: unexpected Div(3.0) before Tanh in fold {fold}")
+                add = producers[div.input[0]]
+                if add.op_type != "Add":
+                    raise ValueError(f"{path}: unexpected Add before Div in fold {fold}")
+                mul = producers[add.input[0]]
+                if mul.op_type != "Mul":
+                    raise ValueError(f"{path}: unexpected Mul before Add in fold {fold}")
+                cal_a.append(_scalar_const(constants, mul.input[1], path, f"fold {fold} cal_a"))
+                cal_b.append(_scalar_const(constants, add.input[1], path, f"fold {fold} cal_b"))
+            tensors.append(read_tensor(np.asarray(cal_a, dtype="<f4"), (5,), f"{path}: cal_a", item_sizes=(4,)))
+            tensors.append(read_tensor(np.asarray(cal_b, dtype="<f4"), (5,), f"{path}: cal_b", item_sizes=(4,)))
+    return tensors
+
+
+def _scalar_const(constants: dict[str, np.ndarray], name: str, path: Path, label: str) -> float:
+    value = np.asarray(constants[name], dtype=np.float32)
+    if value.size != 1:
+        raise ValueError(f"{path}: expected scalar constant for {label}, got {value.shape}")
+    return float(value.reshape(-1)[0])
+
+
 def read_ogsox_v2(source: Path) -> list[np.ndarray]:
+    if source.is_dir():
+        return read_ogsox_v2_onnx(source)
     shapes = {
         f"{graph}.t{index}": shape for graph, group in OGSOX_V2_SHAPES.items() for index, shape in enumerate(group)
     }
@@ -209,7 +277,13 @@ def main() -> None:
         ogsov = args.weights / "ogsov.npz"
     ogsox = args.weights / "ogsox_classifier_optimized.onnx"
     lookup = args.weights / "ogsox_lookup_table.npz"
-    ogsox_v2 = args.weights / "ogsox_v2.npz"
+    ogsox_v2: Path | None = None
+    if (args.weights / OGSOX_V2_ONNX["avx8"]).is_file():
+        ogsox_v2 = args.weights
+    elif (args.weights / "ChromaClassifier" / OGSOX_V2_ONNX["avx8"]).is_file():
+        ogsox_v2 = args.weights / "ChromaClassifier"
+    elif (args.weights / "ogsox_v2.npz").is_file():
+        ogsox_v2 = args.weights / "ogsox_v2.npz"
     packages = []
     try:
         ogsov_mask = read_mask(ogsov) if args.model in ("all", "ogsov") else None
@@ -221,7 +295,11 @@ def main() -> None:
             if ogsov_mask is not None and not np.array_equal(ogsov_mask, ogsox_mask):
                 raise ValueError(f"{ogsov} and {lookup} have different mask_lookup tables")
             packages.append(pack_model("ogsox", b"OGSX", 2, read_ogsox(ogsox), ogsox_mask, revision=1))
-        if args.model == "ogsox-v2" or (args.model == "all" and ogsox_v2.is_file()):
+        if args.model == "ogsox-v2" or (args.model == "all" and ogsox_v2 is not None):
+            if ogsox_v2 is None:
+                raise FileNotFoundError(
+                    f"no ChromaClassifier ONNX directory or ogsox_v2.npz found under {args.weights}"
+                )
             packages.append(pack_model("ogsox", b"OGX2", 1, read_ogsox_v2(ogsox_v2), None, revision=2))
 
         args.output.mkdir(parents=True, exist_ok=True)

@@ -32,9 +32,11 @@ models with a separate OGSOX lookup, the script verifies that both sources
 agree. Use `--model ogsov`, `--model ogsox` or `--model ogsox-v2` to pack an
 individual model.
 
-OGSOX v2 is read from `ogsox_v2.npz`, the archive that post-processor's
-`scripts/export_ogsox_v2_npz.py` writes from the four source ONNX graphs. The
-default `--model all` includes it when the file is present.
+OGSOX v2 is read directly from the four `ChromaClassifier` ONNX graphs
+(`avx8_lin1x1_b32.onnx`, `turbo1ms_student.onnx`, `struct_v2_student_b32.onnx`,
+`head_bg_contrast_lse_5folds.onnx`) when `--weights` points at that directory
+or contains a `ChromaClassifier/` subdirectory, or from `ogsox_v2.npz`
+otherwise. The default `--model all` includes it when present.
 
 ## File layout
 
