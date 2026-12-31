@@ -144,27 +144,64 @@ same machine, against `ogsox_v2::score` because it has no gray checks:
 Fold scores differ by at most 7.3e-6.  Its engine was built alone, with this
 workspace's release profile.
 
-The same pages on the Intel i5-11400H above, one pinned thread, medians of 13
-interleaved rounds.  This is `ogsox_v2::detect` against post-processor's
-`classify_rgb` at `d9f320c`, which does not run the low chroma check first:
+The same pages at `8af2262` on the Intel i5-11400H above: one pinned thread, the
+mean of three launches, each the median of 7 interleaved rounds.  This is
+`ogsox_v2::detect` against post-processor's `classify_rgb` at `d9f320c`, which
+does not run the low chroma check first:
 
 | page | `e68e162` | AVX2 | AVX-512 VNNI | post-processor |
 | --- | ---: | ---: | ---: | ---: |
-| school_gray_webp | 131.3 ms | 67.1 ms | 65.3 ms | 76.8 ms |
-| school_color_webp | 70.5 ms | 30.5 ms | 28.7 ms | 30.1 ms |
-| monalisa_unaligned_jpg | 63.1 ms | 39.0 ms | 36.5 ms | 35.8 ms |
-| dorohedoro_borderline_jpg | 66.0 ms | 41.5 ms | 37.9 ms | 37.7 ms |
-| tensura_color_jpg | 12.4 ms | 6.7 ms | 6.4 ms | 8.6 ms |
-| **total** | 343.4 ms | **184.6 ms** | **174.9 ms** | 189.0 ms |
+| school_gray_webp | 132.4 ms | 65.6 ms | 63.6 ms | 77.8 ms |
+| school_color_webp | 70.0 ms | 28.6 ms | 27.2 ms | 29.9 ms |
+| monalisa_unaligned_jpg | 62.5 ms | 37.3 ms | 34.9 ms | 35.6 ms |
+| dorohedoro_borderline_jpg | 64.5 ms | 39.7 ms | 36.2 ms | 38.0 ms |
+| tensura_color_jpg | 12.6 ms | 6.4 ms | 6.2 ms | 8.5 ms |
+| **total** | 341.9 ms | **177.6 ms** | **168.0 ms** | 189.8 ms |
 
 This CPU has no AVX-VNNI, so post-processor runs its residual blocks in
 float32.  The AVX2 column is this port with VNNI detection turned off; both
 columns give the same scores bit for bit.  Running all three backbones on 256 px
-tiles takes 260.1 ms in float32, 250.1 ms quantized with AVX2 and 232.7 ms with
+tiles takes 247.0 ms in float32, 244.4 ms quantized with AVX2 and 227.1 ms with
 VNNI.  Over these and 160 more pages, quantizing moves the mean fold score by at
-most 0.010, and no `detect` verdict differs from `e68e162`.  The last residual
-block of `turbo` stays in float32 on x86-64: quantizing it too saves 2% of the
-time but moves scores by up to 0.018.
+most 0.010, and no `detect` verdict differs from `e68e162`.
+
+### OGSOX v2 on x86-64, step by step
+
+The total of the same five pages after each change, with VNNI, from the same
+rounds as the table above.  Launches differ by 1 to 2%, so the smaller steps only
+mean something together:
+
+| commit | change | total |
+| --- | --- | ---: |
+| `e68e162` | residual blocks widened to `i16` with AVX2 | 341.9 ms |
+| `0b2565a` | INT8 residual blocks and `i16` projections, with VNNI if present | 249.8 ms |
+| `a64fdae` | recheck borderline scores in float32 | 247.5 ms |
+| `435e843` | check reused `turbo` repeats against the other stems | 250.7 ms |
+| `90cae3a` | no float stems in the `turbo` pass | 233.8 ms |
+| `05e5433` | find the depthwise range and pool rows with AVX2 | 218.0 ms |
+| `9fe0205` | scan tiles with AVX2 | 175.9 ms |
+| `b5d58dd` | fix which `avx8` rows two tiles share | 176.2 ms |
+| `ba719f5` | tile statistics and high pass with AVX2 | 170.7 ms |
+| `7ee9894` | no stems for solid tiles | 171.4 ms |
+| `e6ebded` | last `turbo` block back in float32, for accuracy | 174.4 ms |
+| `2a4de00` | chroma of a tile from its statistics | 173.8 ms |
+| `cf771b4` | `struct_v2` inputs with AVX2 | 173.1 ms |
+| `bffc11d` | mean of the largest values with AVX2 | 171.2 ms |
+| `c1dca79` | SiLU and head exponentials with AVX2 | 169.1 ms |
+| `8af2262` | working buffers on 32-byte boundaries | 168.0 ms |
+
+`e6ebded` is slower on purpose: quantizing that block too moves scores by up to
+0.018 instead of 0.010.
+
+These were measured on the same CPU and left out:
+
+| idea | result |
+| --- | --- |
+| Q2.13 pixel stem, as on aarch64 | 11% slower per textured block than float32 with fused multiply-add |
+| fixed-point `struct_v2` inputs | preparing them costs more than the convolution saves |
+| scaling channels to equal ranges before INT8 | score differences up to 17 times larger |
+| full-range INT8 weights, VNNI only | the largest score difference doubles |
+| aligned weights | no gain |
 
 A block that equals the one to its left is not computed again, so flat and smooth
 pages gain the most.  Pages of pure noise have no such blocks.
