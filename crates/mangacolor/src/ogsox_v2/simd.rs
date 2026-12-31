@@ -1358,13 +1358,49 @@ mod neon {
         }
     }
 
+    /// One vector of channels for the `N` columns after the one at `rows`.
+    ///
+    /// Each input is loaded once for the three columns it reaches, which are
+    /// otherwise what bounds the loop.  Every sum still ascends through the
+    /// kernel.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `N + 2` readable columns, `channels` apart, in every row
+    /// and `N` writable ones at `out`.
+    #[inline(always)]
+    unsafe fn depthwise_span<const N: usize>(
+        rows: [*const f32; 3],
+        channels: usize,
+        weight: &[float32x4_t; 9],
+        bias: float32x4_t,
+        out: *mut f32,
+    ) {
+        unsafe {
+            let mut acc = [bias; N];
+            for (row, weight) in rows.into_iter().zip(weight.as_chunks::<3>().0) {
+                for i in 0..N + 2 {
+                    let value = vld1q_f32(row.add(i * channels));
+                    for (k, &weight) in weight.iter().enumerate() {
+                        if i >= k && i - k < N {
+                            acc[i - k] = mla(acc[i - k], value, weight);
+                        }
+                    }
+                }
+            }
+            for (i, sum) in acc.into_iter().enumerate() {
+                vst1q_f32(out.add(i * channels), sum);
+            }
+        }
+    }
+
     /// # Safety
     ///
     /// Caller guarantees `side >= 2`, `weight.len() == 9 * VECS * 4`,
     /// `bias.len() == VECS * 4`, and `top`, `mid`, `bot`, `out` all have
     /// length `side * VECS * 4`.
     pub(super) unsafe fn depthwise_reflect_3rows<const VECS: usize>(
-        [top, mid, bot]: [&[f32]; 3],
+        rows: [&[f32]; 3],
         side: usize,
         weight: &[f32],
         bias: &[f32],
@@ -1372,39 +1408,56 @@ mod neon {
         out: &mut [f32],
     ) {
         let channels = VECS * 4;
-        let zero = unsafe { vdupq_n_f32(0.0) };
-        let mut bias_v = [zero; VECS];
-        for (g, bv) in bias_v.iter_mut().enumerate() {
-            *bv = unsafe { vld1q_f32(bias.as_ptr().add(g * 4)) };
-        }
-        let reflect = |at: usize| -> [usize; 3] {
-            let before = if at == 0 { 1 } else { at - 1 };
-            let after = if at + 1 == side { side - 2 } else { at + 1 };
-            [before, at, after]
-        };
-        let rows = [top.as_ptr(), mid.as_ptr(), bot.as_ptr()];
-        let w_base = weight.as_ptr();
-        for x in (0..side).filter(|x| repeats >> x & 1 == 0) {
-            let xs = reflect(x);
-            let mut acc = bias_v;
-            let mut k = 0usize;
-            for r_ptr in rows {
-                for nx in xs {
-                    let p_ptr = unsafe { r_ptr.add(nx * channels) };
-                    let kw_ptr = unsafe { w_base.add(k * channels) };
-                    for (g, a) in acc.iter_mut().enumerate() {
-                        unsafe {
-                            let val = vld1q_f32(p_ptr.add(g * 4));
-                            let wt = vld1q_f32(kw_ptr.add(g * 4));
-                            *a = mla(*a, val, wt);
-                        }
+        let right = side - 1;
+        for at in (0..channels).step_by(4) {
+            // SAFETY: the caller guarantees the lengths, and every column read
+            // or written below is less than `side`.
+            unsafe {
+                let weight: [float32x4_t; 9] =
+                    std::array::from_fn(|k| vld1q_f32(weight.as_ptr().add(k * channels + at)));
+                let bias = vld1q_f32(bias.as_ptr().add(at));
+                let out = out.as_mut_ptr().add(at);
+                let rows = rows.map(|row| row.as_ptr().add(at));
+
+                // The edges reflect, so both their neighbours are the same one.
+                for (x, near) in [(0, 1), (right, right - 1)] {
+                    let mut sum = bias;
+                    for (row, weight) in rows.into_iter().zip(weight.as_chunks::<3>().0) {
+                        let near = vld1q_f32(row.add(near * channels));
+                        sum = mla(sum, near, weight[0]);
+                        sum = mla(sum, vld1q_f32(row.add(x * channels)), weight[1]);
+                        sum = mla(sum, near, weight[2]);
                     }
-                    k += 1;
+                    vst1q_f32(out.add(x * channels), sum);
                 }
-            }
-            for (g, a) in acc.into_iter().enumerate() {
-                unsafe {
-                    vst1q_f32(out.as_mut_ptr().add(x * channels + g * 4), a);
+
+                let mut x = 1;
+                loop {
+                    // The next column to compute, or the end.
+                    x += (!repeats)
+                        .checked_shr(x as u32)
+                        .unwrap_or(0)
+                        .trailing_zeros() as usize;
+                    if x >= right {
+                        break;
+                    }
+                    // The last columns of a row are cheaper to compute again
+                    // than one by one.
+                    let (from, count) = match right - x {
+                        8.. => (x, 8),
+                        _ if right > 8 => (right - 8, 8),
+                        4.. => (x, 4),
+                        _ if right > 4 => (right - 4, 4),
+                        _ => (x, 1),
+                    };
+                    let rows = rows.map(|row| row.add((from - 1) * channels));
+                    let out = out.add(from * channels);
+                    match count {
+                        8 => depthwise_span::<8>(rows, channels, &weight, bias, out),
+                        4 => depthwise_span::<4>(rows, channels, &weight, bias, out),
+                        _ => depthwise_span::<1>(rows, channels, &weight, bias, out),
+                    }
+                    x = from + count;
                 }
             }
         }
@@ -2532,7 +2585,8 @@ mod tests {
     fn depthwise_reflect_matches_scalar_bit_for_bit() {
         let mut rng = Stream(0x0123_4567_89ab_cdef);
         for channels in [16usize, 24, 32, 48] {
-            for side in [2usize, 3, 4, 8] {
+            // Up to the widths where a step of eight fits, overlaps and repeats.
+            for side in [2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 19] {
                 let x = rng.vec(side * side * channels);
                 let w = rng.vec(9 * channels);
                 let b = rng.vec(channels);
@@ -2552,6 +2606,33 @@ mod tests {
                             &format!("depthwise_3rows c={channels} side={side} y={y} idx={i}"),
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depthwise_reflect_computes_every_column_not_repeated() {
+        const SIDE: usize = 64;
+        let mut rng = Stream(0x0f1e_2d3c_4b5a_6978);
+        for channels in [16usize, 24] {
+            let x = rng.vec(3 * SIDE * channels);
+            let rows = [0, 1, 2].map(|y| &x[y * SIDE * channels..][..SIDE * channels]);
+            let (w, b) = (rng.vec(9 * channels), rng.vec(channels));
+            let mut want = vec![0.0; SIDE * channels];
+            depthwise_reflect_3rows_scalar(rows, SIDE, &w, &b, 0, &mut want);
+            for repeats in [
+                0x2,
+                0xff00,
+                0x5555_5555_5555_5554,
+                !0x8000_0000_0000_0401,
+                !1,
+            ] {
+                let mut got = vec![f32::NAN; SIDE * channels];
+                depthwise_reflect_3rows(rows, SIDE, &w, &b, repeats, &mut got);
+                for i in (0..got.len()).filter(|i| repeats >> (i / channels) & 1 == 0) {
+                    let label = format!("depthwise c={channels} repeats={repeats:x} idx={i}");
+                    assert_match(got[i], want[i], &label);
                 }
             }
         }
