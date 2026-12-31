@@ -95,6 +95,134 @@ fn first_three(v: __m128i) -> [i16; 3] {
     [v as i16, (v >> 16) as i16, (v >> 32) as i16]
 }
 
+/// The four rows of a 4x4 block as `rrrr gggg bbbb`, the last four bytes zero.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, and that `channels` is 3 or 4 and the block is
+/// readable.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn block_rows(base: *const u8, row_bytes: usize, channels: usize) -> [__m128i; 4] {
+    let by_channel = if channels == 3 {
+        _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1, -1)
+    } else {
+        _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1)
+    };
+    std::array::from_fn(|dy| {
+        // SAFETY: the caller guarantees the block.
+        let pixels = unsafe {
+            let row = base.add(dy * row_bytes);
+            // Four RGB pixels are 12 bytes, and the last ones of the page
+            // have nothing readable after them.
+            if channels == 3 {
+                _mm_insert_epi32::<2>(
+                    _mm_loadl_epi64(row.cast()),
+                    row.add(8).cast::<i32>().read_unaligned(),
+                )
+            } else {
+                _mm_loadu_si128(row.cast())
+            }
+        };
+        _mm_shuffle_epi8(pixels, by_channel)
+    })
+}
+
+/// Transpose [`block_rows`] into one vector per channel, with the block's
+/// first pixel and whether all sixteen are the same.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn block_planes([p0, p1, p2, p3]: [__m128i; 4]) -> ([__m128i; 3], [u8; 3], bool) {
+    let (rg0, rg1) = (_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
+    let rv = _mm_unpacklo_epi64(rg0, rg1);
+    let gv = _mm_unpackhi_epi64(rg0, rg1);
+    let bv = _mm_unpacklo_epi64(_mm_unpackhi_epi32(p0, p1), _mm_unpackhi_epi32(p2, p3));
+    let first = [rv, gv, bv].map(|v| _mm_cvtsi128_si32(v) as u8);
+    let eq = _mm_and_si128(
+        _mm_and_si128(
+            _mm_cmpeq_epi8(rv, _mm_set1_epi8(first[0] as i8)),
+            _mm_cmpeq_epi8(gv, _mm_set1_epi8(first[1] as i8)),
+        ),
+        _mm_cmpeq_epi8(bv, _mm_set1_epi8(first[2] as i8)),
+    );
+    ([rv, gv, bv], first, _mm_movemask_epi8(eq) == 0xffff)
+}
+
+/// The facts of a block that is not solid, and its smallest and largest green.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn block_facts([rv, gv, bv]: [__m128i; 3]) -> (Facts, u8, u8) {
+    let zero = _mm_setzero_si128();
+    // Row-major pixels to the 2x2 quarters `diff_stats` reads.
+    let by_quarter = _mm_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15);
+    let sums = [rv, gv, bv].map(|v| {
+        let halves = _mm_sad_epu8(v, zero);
+        let sum = _mm_add_epi32(halves, _mm_unpackhi_epi64(halves, halves));
+        _mm_cvtsi128_si32(sum) as i16
+    });
+    let darkest = hmin_epu8(gv);
+    let brightest = !hmin_epu8(_mm_xor_si128(gv, _mm_set1_epi8(-1)));
+    let [r16, g16, b16] =
+        [rv, gv, bv].map(|v| _mm256_cvtepu8_epi16(_mm_shuffle_epi8(v, by_quarter)));
+    let stats = diff_stats([
+        _mm256_sub_epi16(r16, g16),
+        _mm256_sub_epi16(g16, b16),
+        _mm256_sub_epi16(r16, b16),
+    ]);
+    let [max_d, min_d, quarter_mid] = stats.map(|v| first_three(v));
+    let facts = Facts {
+        small: [sums, max_d, min_d, quarter_mid],
+        solid: None,
+        green_range: brightest - darkest,
+    };
+    (facts, darkest, brightest)
+}
+
+/// Reduce a row of 4x4 blocks to their integer [`Facts`] only.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, that each block in `out` is inside `pixels` with row
+/// width `width`, and that `channels` is 3 or 4.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn stem_ints_row(
+    pixels: &[u8],
+    width: usize,
+    channels: usize,
+    x: usize,
+    y: usize,
+    out: &mut [Facts],
+) {
+    let row_bytes = width * channels;
+    let start = y * row_bytes + x * channels;
+    let mut before = [_mm_set1_epi8(-1); 4];
+    let mut facts = Facts::default();
+    for (col, out) in out.iter_mut().enumerate() {
+        // SAFETY: the caller guarantees each block.
+        let rows = unsafe {
+            block_rows(
+                pixels.as_ptr().add(start + col * 4 * channels),
+                row_bytes,
+                channels,
+            )
+        };
+        let changed = std::array::from_fn::<_, 4, _>(|i| _mm_xor_si128(rows[i], before[i]))
+            .into_iter()
+            .fold(_mm_setzero_si128(), |a, b| _mm_or_si128(a, b));
+        // Never equal to the first `before`: the last bytes of a row are zero.
+        if _mm_testz_si128(changed, changed) == 0 {
+            before = rows;
+            let (planes, first, solid) = block_planes(rows);
+            facts = if solid {
+                Facts::solid(first)
+            } else {
+                block_facts(planes).0
+            };
+        }
+        *out = facts;
+    }
+}
+
 macro_rules! define_stem_row {
     ($name:ident, $features:literal, $mla:expr, $split_sum:expr) => {
         /// Reduce a row of 4x4 blocks of interleaved RGB or RGBA pixels.
@@ -139,39 +267,15 @@ macro_rules! define_stem_row {
                 let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
                 let inv_16 = _mm256_set1_ps(1.0 / 16.0);
                 let zero = _mm_setzero_si128();
-                let by_channel = if channels == 3 {
-                    _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1, -1)
-                } else {
-                    _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1)
-                };
-                // Row-major pixels to the 2x2 quarters `diff_stats` reads.
-                let by_quarter =
-                    _mm_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15);
                 let unit = _mm256_set1_ps(INV_255);
                 // The last solid block, and a row of its pixels as loaded.
                 let mut solid = StemBlock::default();
                 let mut solid_row = zero;
 
                 for col in 0..out.len() {
-                    // Four rows of `rrrr gggg bbbb`, transposed into one
-                    // vector per channel.
-                    let base = row_base.add(col * 4 * channels);
-                    let [p0, p1, p2, p3]: [__m128i; 4] = std::array::from_fn(|dy| {
-                        let row = base.add(dy * row_bytes);
-                        // Four RGB pixels are 12 bytes, and the last ones
-                        // of the page have nothing readable after them.
-                        let pixels = if channels == 3 {
-                            _mm_insert_epi32::<2>(
-                                _mm_loadl_epi64(row.cast()),
-                                row.add(8).cast::<i32>().read_unaligned(),
-                            )
-                        } else {
-                            _mm_loadu_si128(row.cast())
-                        };
-                        _mm_shuffle_epi8(pixels, by_channel)
-                    });
+                    let rows = block_rows(row_base.add(col * 4 * channels), row_bytes, channels);
                     // Margins and flat fills run on, so try that first.
-                    let changed = [p0, p1, p2, p3]
+                    let changed = rows
                         .map(|row| _mm_xor_si128(row, solid_row))
                         .into_iter()
                         .fold(zero, |a, b| _mm_or_si128(a, b));
@@ -179,42 +283,16 @@ macro_rules! define_stem_row {
                         out.set(col, &solid);
                         continue;
                     }
-                    let (rg0, rg1) = (_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
-                    let rv = _mm_unpacklo_epi64(rg0, rg1);
-                    let gv = _mm_unpackhi_epi64(rg0, rg1);
-                    let bv =
-                        _mm_unpacklo_epi64(_mm_unpackhi_epi32(p0, p1), _mm_unpackhi_epi32(p2, p3));
-
-                    let first = [rv, gv, bv].map(|v| _mm_cvtsi128_si32(v) as u8);
-                    let eq = _mm_and_si128(
-                        _mm_and_si128(
-                            _mm_cmpeq_epi8(rv, _mm_set1_epi8(first[0] as i8)),
-                            _mm_cmpeq_epi8(gv, _mm_set1_epi8(first[1] as i8)),
-                        ),
-                        _mm_cmpeq_epi8(bv, _mm_set1_epi8(first[2] as i8)),
-                    );
-                    if _mm_movemask_epi8(eq) == 0xffff {
+                    let ([rv, gv, bv], first, is_solid) = block_planes(rows);
+                    if is_solid {
                         solid = StemBlock::solid(avx8_stem, struct_stem, first);
-                        solid_row = p0;
+                        solid_row = rows[0];
                         out.set(col, &solid);
                         continue;
                     }
 
-                    let sums = [rv, gv, bv].map(|v| {
-                        let halves = _mm_sad_epu8(v, zero);
-                        let sum = _mm_add_epi32(halves, _mm_unpackhi_epi64(halves, halves));
-                        _mm_cvtsi128_si32(sum) as i16
-                    });
-                    let darkest = hmin_epu8(gv);
-                    let brightest = !hmin_epu8(_mm_xor_si128(gv, _mm_set1_epi8(-1)));
-                    let [r16, g16, b16] =
-                        [rv, gv, bv].map(|v| _mm256_cvtepu8_epi16(_mm_shuffle_epi8(v, by_quarter)));
-                    let stats = diff_stats([
-                        _mm256_sub_epi16(r16, g16),
-                        _mm256_sub_epi16(g16, b16),
-                        _mm256_sub_epi16(r16, b16),
-                    ]);
-                    let [max_d, min_d, quarter_mid] = stats.map(|v| first_three(v));
+                    let (facts, darkest, brightest) = block_facts([rv, gv, bv]);
+                    let [sums, max_d, min_d, _] = facts.small;
 
                     let a_eval =
                         |[r, g, b]: [__m256; 3]| mla(mla(mla(a_bv, r, a_wr), g, a_wg), b, a_wb);
@@ -223,11 +301,7 @@ macro_rules! define_stem_row {
                     let a_mean = a_eval(sums.map(|sum| _mm256_set1_ps(f32::from(sum) * INV_4080)));
                     let finish = |a_max, a_abs_mean, s_max| {
                         let mut block = StemBlock {
-                            facts: Facts {
-                                small: [sums, max_d, min_d, quarter_mid],
-                                solid: None,
-                                green_range: brightest - darkest,
-                            },
+                            facts,
                             ..StemBlock::default()
                         };
                         _mm256_storeu_ps(block.avx8.as_mut_ptr(), a_max);

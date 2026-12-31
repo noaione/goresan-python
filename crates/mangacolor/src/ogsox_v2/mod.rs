@@ -371,12 +371,10 @@ fn fill_direct_tile<'a>(
     for dy in 0..TILE_BLOCKS {
         let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
         let from = (x, y + dy * BLOCK);
-        #[cfg(target_arch = "aarch64")]
         if ints_only {
             stem_ints_row(page, from, tile.facts_row_mut(slots));
             continue;
         }
-        let _ = ints_only;
         stem_row(model, page, from, mode, tile, slots);
     }
     std::array::from_fn(|dy| tile.row(dy * TILE_BLOCKS))
@@ -974,7 +972,6 @@ fn visit_tiles<R>(
                     out.copy_within(end - before - left..end - before, at);
                 }
                 let from = (x + left * BLOCK, y + block_y * BLOCK);
-                #[cfg(target_arch = "aarch64")]
                 if ints_only {
                     stem_ints_row(page, from, out.facts_row_mut(at + left..end));
                     continue;
@@ -1255,7 +1252,6 @@ fn stem_row(
     );
 }
 
-#[cfg(target_arch = "aarch64")]
 fn stem_ints_row(page: &Page, (x, y): (usize, usize), out: &mut [backbones::Facts]) {
     simd::stem_ints_row(&page.pixels, page.width, page.channels, x, y, out);
 }

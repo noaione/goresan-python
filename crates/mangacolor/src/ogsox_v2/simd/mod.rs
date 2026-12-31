@@ -94,23 +94,29 @@ pub(super) fn stem_row(
 }
 
 /// Reduce a row of 4x4 blocks into integer facts only, without the float
-/// stem projections.  On targets without an optimized integer-only path the
-/// caller should keep using the full [`stem_row`].
-#[cfg(target_arch = "aarch64")]
+/// stem projections.
 pub(super) fn stem_ints_row(
     pixels: &[u8],
     width: usize,
     channels: usize,
     x: usize,
     y: usize,
-    out: &mut [super::backbones::Facts],
+    out: &mut [Facts],
 ) {
+    #[cfg(target_arch = "aarch64")]
     if channels == 3 || channels == 4 {
         // SAFETY: `Page::padded` guarantees each block is in bounds and NEON is
         // part of aarch64.
         unsafe {
             neon::stem_ints_row(pixels, width, channels, x, y, out);
         }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        // SAFETY: `Page::padded` guarantees each block is in bounds and AVX2
+        // was detected above.
+        unsafe { avx2::stem_ints_row(pixels, width, channels, x, y, out) };
         return;
     }
     stem_ints_row_scalar(pixels, width, channels, x, y, out);
@@ -123,7 +129,7 @@ fn stem_ints_row_scalar(
     channels: usize,
     x: usize,
     y: usize,
-    out: &mut [super::backbones::Facts],
+    out: &mut [Facts],
 ) {
     for (col, out) in out.iter_mut().enumerate() {
         let x = x + col * 4;
@@ -139,13 +145,7 @@ fn stem_ints_row_scalar(
         }
         let first = block[0];
         if block.iter().all(|&px| px == first) {
-            let [r, g, b] = first.map(i16::from);
-            let d = [r - g, g - b, r - b];
-            *out = super::backbones::Facts {
-                small: [[r * 16, g * 16, b * 16], d, d, d.map(|v| (v * 2).abs())],
-                solid: Some(first),
-                green_range: 0,
-            };
+            *out = Facts::solid(first);
             continue;
         }
         let difference = |px: [u8; 3]| {
@@ -176,7 +176,7 @@ fn stem_ints_row_scalar(
                 quarter_mid[i] = quarter_mid[i].max((hi + lo).abs());
             }
         }
-        *out = super::backbones::Facts {
+        *out = Facts {
             small: [sums, max_d, min_d, quarter_mid],
             solid: None,
             green_range: green.1 - green.0,

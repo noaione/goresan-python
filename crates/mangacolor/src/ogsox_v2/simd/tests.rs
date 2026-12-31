@@ -477,7 +477,6 @@ fn stem_block_matches_scalar() {
 }
 
 #[test]
-#[cfg(target_arch = "aarch64")]
 fn stem_ints_row_matches_full_facts() {
     let mut rng = Stream(0x9988_7766_5544_3322);
     let mut bytes = Vec::new();

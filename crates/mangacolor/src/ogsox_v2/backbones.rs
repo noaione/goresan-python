@@ -71,16 +71,9 @@ impl StemBlock {
     /// once, not sixteen times.
     pub(super) fn solid(avx8_stem: &Stem, struct_stem: &Stem, color: [u8; 3]) -> Self {
         let unit = color.map(|value| f32::from(value) * INV_255);
-        let [r, g, b] = color.map(i16::from);
-        let d = [r - g, g - b, r - b];
         let avx8 = avx8_stem.eval(unit).map(f32::abs);
         let struct_max = struct_stem.eval(unit).map(f32::abs);
-        let facts = Facts {
-            small: [[r * 16, g * 16, b * 16], d, d, d.map(|v| (v * 2).abs())],
-            solid: Some(color),
-            green_range: 0,
-        };
-        Self::new(avx8_stem, avx8, avx8, struct_max, facts)
+        Self::new(avx8_stem, avx8, avx8, struct_max, Facts::solid(color))
     }
 }
 
@@ -100,6 +93,16 @@ pub(super) struct Facts {
 }
 
 impl Facts {
+    pub(super) fn solid(color: [u8; 3]) -> Self {
+        let [r, g, b] = color.map(i16::from);
+        let d = [r - g, g - b, r - b];
+        Self {
+            small: [[r * 16, g * 16, b * 16], d, d, d.map(|v| (v * 2).abs())],
+            solid: Some(color),
+            green_range: 0,
+        }
+    }
+
     /// `small` as `(mean_rgb, max_d, min_d, quarter_mid)` over unit pixels.
     #[inline]
     fn scaled(&self) -> [f32; 12] {
