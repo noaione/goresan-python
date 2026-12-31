@@ -579,7 +579,7 @@ impl ResBlock {
         out_row: &mut [f32],
     ) {
         if mode == Mode::Fast {
-            simd::depthwise_reflect_3rows_no_bias(
+            let bounds = simd::depthwise_reflect_3rows_no_bias_range(
                 rows,
                 dw_row.len() / C,
                 &self.depthwise,
@@ -587,13 +587,14 @@ impl ResBlock {
                 dw_row,
             );
             fill_repeats::<C>(dw_row, repeats);
-            if simd::conv_relu_residual_i8(
+            if simd::conv_relu_residual_i8_with_bounds(
                 dw_row,
                 &self.pointwise_bias_folded,
                 rows[1],
                 &self.scale,
                 repeats,
                 &self.pointwise_i8,
+                bounds,
                 out_row,
             ) {
                 fill_repeats::<C>(out_row, repeats);

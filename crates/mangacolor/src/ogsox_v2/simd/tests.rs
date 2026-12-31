@@ -99,8 +99,26 @@ fn conv_relu_residual_i8_tracks_float32() {
             let mut want = vec![0.0; pixels * channels];
             let mut got = vec![f32::NAN; pixels * channels];
             conv_relu_residual_scalar(&x, &w, &b, &skip, &scale, repeats, &mut want);
-            if !conv_relu_residual_i8(&x, &b, &skip, &scale, repeats, &quant, &mut got) {
+            if !conv_relu_residual_i8_with_bounds(
+                &x, &b, &skip, &scale, repeats, &quant, None, &mut got,
+            ) {
                 continue;
+            }
+            let x_min = x.iter().copied().fold(f32::INFINITY, f32::min);
+            let x_max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut bounded = vec![f32::NAN; pixels * channels];
+            assert!(conv_relu_residual_i8_with_bounds(
+                &x,
+                &b,
+                &skip,
+                &scale,
+                repeats,
+                &quant,
+                Some((x_min, x_max)),
+                &mut bounded,
+            ));
+            for (i, (&a, &c)) in got.iter().zip(&bounded).enumerate() {
+                assert_eq!(a.to_bits(), c.to_bits(), "bounded mismatch at {i}");
             }
             for p in 0..pixels {
                 if p > 0 && repeats >> p & 1 == 1 {
@@ -133,7 +151,8 @@ fn conv_relu_residual_i8_matches_i8_reference() {
             let scale = rng.vec(channels);
             let quant = QuantI8::from_weight_io(&w, channels, channels);
             let mut got = vec![0.0; pixels * channels];
-            if !conv_relu_residual_i8(&x, &b, &skip, &scale, 0, &quant, &mut got) {
+            if !conv_relu_residual_i8_with_bounds(&x, &b, &skip, &scale, 0, &quant, None, &mut got)
+            {
                 continue;
             }
             let x_min = x.iter().copied().fold(f32::INFINITY, f32::min);

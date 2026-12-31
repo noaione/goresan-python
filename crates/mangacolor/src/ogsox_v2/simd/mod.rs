@@ -15,7 +15,7 @@ mod neon;
 
 pub(super) use quant::{
     I16_QMAX, JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantI16, QuantRefs,
-    conv_relu_i8, conv_relu_i16, conv_relu_i16_prequant, conv_relu_residual_i8,
+    conv_relu_i8, conv_relu_i16, conv_relu_i16_prequant, conv_relu_residual_i8_with_bounds,
 };
 
 use crate::math::{dense_transposed, relu_in_place};
@@ -1064,6 +1064,55 @@ pub(super) fn depthwise_reflect_3rows(
     }
 
     depthwise_reflect_3rows_scalar(rows, side, weight, bias, repeats, out);
+}
+
+/// One row of a bias-free depthwise 3x3 convolution plus its row min/max,
+/// fused so dynamic INT8 quantization does not need another scan.
+pub(super) fn depthwise_reflect_3rows_no_bias_range(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) -> Option<(f32, f32)> {
+    let channels = weight.len() / 9;
+    let row_len = side * channels;
+    assert!(side >= 2);
+    assert_eq!(weight.len(), 9 * channels);
+    assert!(rows.iter().all(|row| row.len() == row_len));
+    assert_eq!(out.len(), row_len);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths and `side >= 2` were checked above, and NEON
+        // is part of the aarch64 baseline.
+        unsafe {
+            match channels {
+                16 => {
+                    return Some(neon::depthwise_reflect_3rows_no_bias_range::<4>(
+                        rows, side, weight, repeats, out,
+                    ));
+                }
+                24 => {
+                    return Some(neon::depthwise_reflect_3rows_no_bias_range::<6>(
+                        rows, side, weight, repeats, out,
+                    ));
+                }
+                32 => {
+                    return Some(neon::depthwise_reflect_3rows_no_bias_range::<8>(
+                        rows, side, weight, repeats, out,
+                    ));
+                }
+                48 => {
+                    return Some(neon::depthwise_reflect_3rows_no_bias_range::<12>(
+                        rows, side, weight, repeats, out,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    depthwise_reflect_3rows_no_bias(rows, side, weight, repeats, out);
+    None
 }
 
 /// One row of a depthwise 3x3 convolution without its bias, already folded

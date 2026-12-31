@@ -769,12 +769,14 @@ pub(super) unsafe fn max_sum_row<const VECS: usize>(row: &[f32], max: &mut [f32]
 /// Caller guarantees `N + 2` readable columns, `channels` apart, in every row
 /// and `N` writable ones at `out`.
 #[inline(always)]
-unsafe fn depthwise_span<const N: usize>(
+unsafe fn depthwise_span<const N: usize, const TRACK: bool>(
     rows: [*const f32; 3],
     channels: usize,
     weight: &[float32x4_t; 9],
     bias: float32x4_t,
     out: *mut f32,
+    range_min: &mut float32x4_t,
+    range_max: &mut float32x4_t,
 ) {
     unsafe {
         let mut acc = [bias; N];
@@ -789,6 +791,10 @@ unsafe fn depthwise_span<const N: usize>(
             }
         }
         for (i, sum) in acc.into_iter().enumerate() {
+            if TRACK {
+                *range_min = vminq_f32(*range_min, sum);
+                *range_max = vmaxq_f32(*range_max, sum);
+            }
             vst1q_f32(out.add(i * channels), sum);
         }
     }
@@ -807,7 +813,16 @@ pub(super) unsafe fn depthwise_reflect_3rows<const VECS: usize>(
     repeats: u64,
     out: &mut [f32],
 ) {
-    unsafe { depthwise_reflect_3rows_inner::<VECS>(rows, side, weight, Some(bias), repeats, out) }
+    unsafe {
+        let _ = depthwise_reflect_3rows_inner::<VECS, false>(
+            rows,
+            side,
+            weight,
+            Some(bias),
+            repeats,
+            out,
+        );
+    }
 }
 
 pub(super) unsafe fn depthwise_reflect_3rows_no_bias<const VECS: usize>(
@@ -817,19 +832,34 @@ pub(super) unsafe fn depthwise_reflect_3rows_no_bias<const VECS: usize>(
     repeats: u64,
     out: &mut [f32],
 ) {
-    unsafe { depthwise_reflect_3rows_inner::<VECS>(rows, side, weight, None, repeats, out) }
+    unsafe {
+        let _ =
+            depthwise_reflect_3rows_inner::<VECS, false>(rows, side, weight, None, repeats, out);
+    }
 }
 
-unsafe fn depthwise_reflect_3rows_inner<const VECS: usize>(
+pub(super) unsafe fn depthwise_reflect_3rows_no_bias_range<const VECS: usize>(
+    rows: [&[f32]; 3],
+    side: usize,
+    weight: &[f32],
+    repeats: u64,
+    out: &mut [f32],
+) -> (f32, f32) {
+    unsafe { depthwise_reflect_3rows_inner::<VECS, true>(rows, side, weight, None, repeats, out) }
+}
+
+unsafe fn depthwise_reflect_3rows_inner<const VECS: usize, const TRACK: bool>(
     rows: [&[f32]; 3],
     side: usize,
     weight: &[f32],
     bias: Option<&[f32]>,
     repeats: u64,
     out: &mut [f32],
-) {
+) -> (f32, f32) {
     let channels = VECS * 4;
     let right = side - 1;
+    let (mut range_min, mut range_max) =
+        unsafe { (vdupq_n_f32(f32::INFINITY), vdupq_n_f32(f32::NEG_INFINITY)) };
     for at in (0..channels).step_by(4) {
         // SAFETY: the caller guarantees the lengths, and every column read
         // or written below is less than `side`.
@@ -851,6 +881,10 @@ unsafe fn depthwise_reflect_3rows_inner<const VECS: usize>(
                     sum = mla(sum, near, weight[0]);
                     sum = mla(sum, vld1q_f32(row.add(x * channels)), weight[1]);
                     sum = mla(sum, near, weight[2]);
+                }
+                if TRACK {
+                    range_min = vminq_f32(range_min, sum);
+                    range_max = vmaxq_f32(range_max, sum);
                 }
                 vst1q_f32(out.add(x * channels), sum);
             }
@@ -877,13 +911,42 @@ unsafe fn depthwise_reflect_3rows_inner<const VECS: usize>(
                 let rows = rows.map(|row| row.add((from - 1) * channels));
                 let out = out.add(from * channels);
                 match count {
-                    8 => depthwise_span::<8>(rows, channels, &weight, bias, out),
-                    4 => depthwise_span::<4>(rows, channels, &weight, bias, out),
-                    _ => depthwise_span::<1>(rows, channels, &weight, bias, out),
+                    8 => depthwise_span::<8, TRACK>(
+                        rows,
+                        channels,
+                        &weight,
+                        bias,
+                        out,
+                        &mut range_min,
+                        &mut range_max,
+                    ),
+                    4 => depthwise_span::<4, TRACK>(
+                        rows,
+                        channels,
+                        &weight,
+                        bias,
+                        out,
+                        &mut range_min,
+                        &mut range_max,
+                    ),
+                    _ => depthwise_span::<1, TRACK>(
+                        rows,
+                        channels,
+                        &weight,
+                        bias,
+                        out,
+                        &mut range_min,
+                        &mut range_max,
+                    ),
                 }
                 x = from + count;
             }
         }
+    }
+    if TRACK {
+        unsafe { (vminvq_f32(range_min), vmaxvq_f32(range_max)) }
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -1463,6 +1526,7 @@ pub(super) unsafe fn conv_relu_residual_i8<const CHUNKS4: usize, const PIX: usiz
     scale: &[f32],
     repeats: u64,
     quant: QuantRefs<'_>,
+    bounds: Option<(f32, f32)>,
     out: &mut [f32],
 ) -> bool {
     let c_in = CHUNKS4 * 4;
@@ -1476,23 +1540,35 @@ pub(super) unsafe fn conv_relu_residual_i8<const CHUNKS4: usize, const PIX: usiz
         return false;
     }
     let input = &input[..n_elems];
-    let in_ptr = input.as_ptr();
-    let first = unsafe { vld1q_f32(in_ptr) };
-    let (mut vmin0, mut vmax0, mut vmin1, mut vmax1) = (first, first, first, first);
-    let mut i = 0usize;
-    while i + 8 <= n_elems {
-        unsafe {
-            let x0 = vld1q_f32(in_ptr.add(i));
-            let x1 = vld1q_f32(in_ptr.add(i + 4));
-            vmin0 = vminq_f32(vmin0, x0);
-            vmax0 = vmaxq_f32(vmax0, x0);
-            vmin1 = vminq_f32(vmin1, x1);
-            vmax1 = vmaxq_f32(vmax1, x1);
+    let (x_min, x_max) = match bounds {
+        Some(bounds) => bounds,
+        None => {
+            let in_ptr = input.as_ptr();
+            let first = unsafe { vld1q_f32(in_ptr) };
+            let (mut vmin0, mut vmax0, mut vmin1, mut vmax1) = (first, first, first, first);
+            let mut i = 0usize;
+            while i + 8 <= n_elems {
+                unsafe {
+                    let x0 = vld1q_f32(in_ptr.add(i));
+                    let x1 = vld1q_f32(in_ptr.add(i + 4));
+                    vmin0 = vminq_f32(vmin0, x0);
+                    vmax0 = vmaxq_f32(vmax0, x0);
+                    vmin1 = vminq_f32(vmin1, x1);
+                    vmax1 = vmaxq_f32(vmax1, x1);
+                }
+                i += 8;
+            }
+            let mut min = unsafe { vminvq_f32(vminq_f32(vmin0, vmin1)) };
+            let mut max = unsafe { vmaxvq_f32(vmaxq_f32(vmax0, vmax1)) };
+            while i < n_elems {
+                let value = input[i];
+                min = min.min(value);
+                max = max.max(value);
+                i += 1;
+            }
+            (min, max)
         }
-        i += 8;
-    }
-    let x_min = unsafe { vminvq_f32(vminq_f32(vmin0, vmin1)) };
-    let x_max = unsafe { vmaxvq_f32(vmaxq_f32(vmax0, vmax1)) };
+    };
     let range = x_max - x_min;
     if !x_min.is_finite() || !x_max.is_finite() || !range.is_finite() {
         return false;

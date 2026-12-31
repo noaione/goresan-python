@@ -69,16 +69,19 @@ impl QuantI8 {
     }
 }
 
-/// `out = skip + scale * relu(bias + quant(input) * pw_q)` over one row.
-/// Returns `false` when no INT8 kernel handled the row and the caller should
-/// run the exact float32 kernel instead.
-pub(crate) fn conv_relu_residual_i8(
+/// `out = skip + scale * relu(bias + quant(input) * pw_q)` over one row,
+/// with optional already-known row min/max (fused into depthwise). Returns
+/// `false` when no INT8 kernel handled the row and the caller should use exact
+/// float32 instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv_relu_residual_i8_with_bounds(
     input: &[f32],
     bias: &[f32],
     skip: &[f32],
     scale: &[f32],
     repeats: u64,
     quant: &QuantI8,
+    bounds: Option<(f32, f32)>,
     out: &mut [f32],
 ) -> bool {
     let channels = scale.len();
@@ -101,22 +104,22 @@ pub(crate) fn conv_relu_residual_i8(
         return unsafe {
             match channels {
                 16 => super::neon::conv_relu_residual_i8::<4, 4>(
-                    input, bias, skip, scale, repeats, refs, out,
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
                 24 => super::neon::conv_relu_residual_i8::<6, 4>(
-                    input, bias, skip, scale, repeats, refs, out,
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
                 32 => super::neon::conv_relu_residual_i8::<8, 2>(
-                    input, bias, skip, scale, repeats, refs, out,
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
                 48 => super::neon::conv_relu_residual_i8::<12, 2>(
-                    input, bias, skip, scale, repeats, refs, out,
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
                 _ => unreachable!(),
             }
         };
     }
-    let _ = refs;
+    let _ = (refs, bounds);
     false
 }
 
