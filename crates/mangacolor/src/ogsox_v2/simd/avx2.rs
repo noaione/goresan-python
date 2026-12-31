@@ -530,6 +530,44 @@ unsafe fn planes_16(from: *const u8, channels: usize) -> [__m128i; 3] {
     }
 }
 
+/// The largest `max(r, g, b) - min(r, g, b)` over `rows` rows of `width`
+/// pixels, and whether every pixel is the same as the first.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, that `channels` is 3 or 4, that `width` is a
+/// multiple of 16 and that `rows` rows of `width` pixels, `row_bytes` apart,
+/// are readable at `from`.
+#[target_feature(enable = "avx2")]
+pub(in crate::ogsox_v2) unsafe fn spread_and_solid(
+    from: *const u8,
+    row_bytes: usize,
+    channels: usize,
+    width: usize,
+    rows: usize,
+) -> (u8, bool) {
+    // SAFETY: the caller guarantees every row.
+    unsafe {
+        let first: [__m128i; 3] = std::array::from_fn(|i| _mm_set1_epi8(*from.add(i) as i8));
+        let zero = _mm_setzero_si128();
+        let (mut spread, mut changed) = (zero, zero);
+        for y in 0..rows {
+            let row = from.add(y * row_bytes);
+            for x in (0..width).step_by(16) {
+                let [r, g, b] = planes_16(row.add(x * channels), channels);
+                let high = _mm_max_epu8(_mm_max_epu8(r, g), b);
+                let low = _mm_min_epu8(_mm_min_epu8(r, g), b);
+                spread = _mm_max_epu8(spread, _mm_sub_epi8(high, low));
+                for (plane, first) in [r, g, b].into_iter().zip(first) {
+                    changed = _mm_or_si128(changed, _mm_xor_si128(plane, first));
+                }
+            }
+        }
+        let largest = !hmin_epu8(_mm_xor_si128(spread, _mm_set1_epi8(-1)));
+        (largest, _mm_testz_si128(changed, changed) == 1)
+    }
+}
+
 /// Whether sixteen rows match `tint` whichever bins their pixels are in,
 /// which spares most blocks of a tinted page the luma of every pixel.
 ///

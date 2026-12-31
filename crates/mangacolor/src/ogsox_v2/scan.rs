@@ -22,6 +22,20 @@ pub(super) fn tile_scan(
         // SAFETY: caller guarantees the tile is inside the padded page.
         return unsafe { neon::tile_scan(pixels, width, channels, x, y) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
+        let row_bytes = width * channels;
+        let tile = &pixels[y * row_bytes + x * channels..];
+        assert!(tile.len() >= (TILE - 1) * row_bytes + TILE * channels);
+        // SAFETY: AVX2 was detected and the tile is inside `pixels`.
+        let (max_chroma, solid) = unsafe {
+            super::simd::avx2::spread_and_solid(tile.as_ptr(), row_bytes, channels, TILE, TILE)
+        };
+        return TileScan {
+            solid: solid.then_some([tile[0], tile[1], tile[2]]),
+            max_chroma,
+        };
+    }
     tile_scan_scalar(pixels, width, channels, x, y)
 }
 
