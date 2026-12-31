@@ -572,68 +572,266 @@ pub(super) fn deviation(data: &[f32], mean: &[f32], out: &mut [f32]) -> bool {
     true
 }
 
-/// One row of a 3x3 depthwise convolution with reflected edges, for `side >= 2`.
-///
-/// Used by `ResBlock` to stream each row straight through L1d into the fused
-/// pointwise conv + ReLU + residual pass.
-///
-/// `weight` is stored as `(9, channels)`.
-pub(super) fn depthwise_reflect_row(
+/// Borrowed weights of one residual block (`depthwise 3x3` + `pointwise 1x1`).
+pub(super) struct ResBlockWeights<'a> {
+    pub depthwise: &'a [f32],
+    pub depthwise_bias: &'a [f32],
+    pub pointwise: &'a [f32],
+    pub pointwise_bias: &'a [f32],
+    pub scale: &'a [f32],
+}
+
+/// Run a `ResBlock` row-by-row in L1d and accumulate per-channel `max` and
+/// `sum`, keeping feature detection and the x64 prologue outside the row loop.
+pub(super) fn resblock_with_stats(
+    weights: ResBlockWeights<'_>,
     input: &[f32],
     side: usize,
-    y: usize,
+    dw_row: &mut [f32],
+    out: &mut [f32],
+    max: &mut [f32],
+    sum: &mut [f32],
+) {
+    let channels = weights.scale.len();
+    let row_len = side * channels;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        if is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA detected above and caller verified dimensions.
+            unsafe {
+                match channels {
+                    16 => {
+                        avx2::resblock_with_stats_fma::<2>(
+                            weights, input, side, dw_row, out, max, sum,
+                        );
+                        return;
+                    }
+                    24 => {
+                        avx2::resblock_with_stats_fma::<3>(
+                            weights, input, side, dw_row, out, max, sum,
+                        );
+                        return;
+                    }
+                    32 => {
+                        avx2::resblock_with_stats_fma::<4>(
+                            weights, input, side, dw_row, out, max, sum,
+                        );
+                        return;
+                    }
+                    48 => {
+                        avx2::resblock_with_stats_fma::<6>(
+                            weights, input, side, dw_row, out, max, sum,
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // SAFETY: AVX2 detected above and caller verified dimensions.
+        unsafe {
+            match channels {
+                16 => {
+                    avx2::resblock_with_stats::<2>(weights, input, side, dw_row, out, max, sum);
+                    return;
+                }
+                24 => {
+                    avx2::resblock_with_stats::<3>(weights, input, side, dw_row, out, max, sum);
+                    return;
+                }
+                32 => {
+                    avx2::resblock_with_stats::<4>(weights, input, side, dw_row, out, max, sum);
+                    return;
+                }
+                48 => {
+                    avx2::resblock_with_stats::<6>(weights, input, side, dw_row, out, max, sum);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for y in 0..side {
+        let top_y = if y == 0 { 1 } else { y - 1 };
+        let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
+        let row_off = y * row_len;
+        let out_row = &mut out[row_off..row_off + row_len];
+        depthwise_reflect_3rows(
+            &input[top_y * row_len..(top_y + 1) * row_len],
+            &input[row_off..row_off + row_len],
+            &input[bot_y * row_len..(bot_y + 1) * row_len],
+            side,
+            weights.depthwise,
+            weights.depthwise_bias,
+            dw_row,
+        );
+        conv_relu_residual(
+            dw_row,
+            weights.pointwise,
+            channels,
+            weights.pointwise_bias,
+            &input[row_off..row_off + row_len],
+            weights.scale,
+            out_row,
+        );
+        max_sum_row(out_row, max, sum);
+    }
+}
+
+/// Stream `Avx8`'s two `16ch` residual blocks through one 3-row ring in a
+/// single dispatched AVX2 frame, fusing `max_mean` and `avg_pool(4x4)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn avx8_pipeline(
+    blocks: [ResBlockWeights<'_>; 2],
+    input: &[f32],
+    side: usize,
+    dw_row: &mut [f32],
+    ring0: &mut [f32],
+    out_row: &mut [f32],
+    max: &mut [f32; 16],
+    sum: &mut [f32; 16],
+    middle: &mut [f32],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        if is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA detected above.
+            unsafe {
+                avx2::avx8_pipeline_fma(
+                    blocks, input, side, dw_row, ring0, out_row, max, sum, middle,
+                );
+            }
+            return true;
+        }
+        // SAFETY: AVX2 detected above.
+        unsafe {
+            avx2::avx8_pipeline(
+                blocks, input, side, dw_row, ring0, out_row, max, sum, middle,
+            );
+        }
+        return true;
+    }
+    false
+}
+
+/// Stream `Turbo`'s folded stem (`10 -> 24`) and three `24ch` residual blocks
+/// through three 3-row rings in a single dispatched frame, writing `fine` and
+/// accumulating `max`/`sum` over finished rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn turbo_pipeline(
+    stem_w: &[f32],
+    stem_bias: &[f32],
+    blocks: [ResBlockWeights<'_>; 3],
+    input: &[f32],
+    side: usize,
+    dw_row: &mut [f32],
+    rings: &mut [Vec<f32>; 3],
+    fine: &mut [f32],
+    max: &mut [f32; 24],
+    sum: &mut [f32; 24],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        if is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA detected above.
+            unsafe {
+                avx2::turbo_pipeline_fma(
+                    stem_w, stem_bias, blocks, input, side, dw_row, rings, fine, max, sum,
+                );
+            }
+            return true;
+        }
+        // SAFETY: AVX2 detected above.
+        unsafe {
+            avx2::turbo_pipeline(
+                stem_w, stem_bias, blocks, input, side, dw_row, rings, fine, max, sum,
+            );
+        }
+        return true;
+    }
+    false
+}
+
+/// One row of a 3x3 depthwise convolution from three caller-supplied rows
+/// `(top, mid, bot)` with horizontally reflected edges, for `side >= 2`.
+///
+/// Taking three independent row slices lets both single-row `ResBlock` and
+/// multi-block streaming pipelines (3-row L1d/L2 rings) share one kernel with
+/// zero full-tile intermediates.
+///
+/// `weight` is stored as `(9, channels)`.
+pub(super) fn depthwise_reflect_3rows(
+    top: &[f32],
+    mid: &[f32],
+    bot: &[f32],
+    side: usize,
     weight: &[f32],
     bias: &[f32],
     out: &mut [f32],
 ) {
     let channels = bias.len();
-    assert!(side >= 2 && y < side);
+    let row_len = side * channels;
+    assert!(side >= 2);
     assert_eq!(weight.len(), 9 * channels);
-    assert_eq!(input.len(), side * side * channels);
-    assert_eq!(out.len(), side * channels);
+    assert_eq!(top.len(), row_len);
+    assert_eq!(mid.len(), row_len);
+    assert_eq!(bot.len(), row_len);
+    assert_eq!(out.len(), row_len);
 
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         #[cfg(feature = "fma")]
         let has_fma = is_x86_feature_detected!("fma");
-        // SAFETY: slice lengths, `side >= 2`, and `y < side` were checked
-        // above, and AVX2 (and FMA when dispatched) were detected.
+        // SAFETY: slice lengths and `side >= 2` were checked above, and AVX2
+        // (and FMA when dispatched) were detected.
         unsafe {
             match channels {
                 16 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_row_fma::<2>(input, side, y, weight, bias, out);
+                        avx2::depthwise_reflect_3rows_fma::<2>(
+                            top, mid, bot, side, weight, bias, out,
+                        );
                         return;
                     }
-                    avx2::depthwise_reflect_row::<2>(input, side, y, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<2>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 24 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_row_fma::<3>(input, side, y, weight, bias, out);
+                        avx2::depthwise_reflect_3rows_fma::<3>(
+                            top, mid, bot, side, weight, bias, out,
+                        );
                         return;
                     }
-                    avx2::depthwise_reflect_row::<3>(input, side, y, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<3>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 32 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_row_fma::<4>(input, side, y, weight, bias, out);
+                        avx2::depthwise_reflect_3rows_fma::<4>(
+                            top, mid, bot, side, weight, bias, out,
+                        );
                         return;
                     }
-                    avx2::depthwise_reflect_row::<4>(input, side, y, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<4>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 48 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_row_fma::<6>(input, side, y, weight, bias, out);
+                        avx2::depthwise_reflect_3rows_fma::<6>(
+                            top, mid, bot, side, weight, bias, out,
+                        );
                         return;
                     }
-                    avx2::depthwise_reflect_row::<6>(input, side, y, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<6>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 _ => {}
@@ -643,24 +841,24 @@ pub(super) fn depthwise_reflect_row(
 
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: slice lengths, `side >= 2`, and `y < side` were checked
-        // above, and NEON is part of the aarch64 baseline.
+        // SAFETY: slice lengths and `side >= 2` were checked above, and NEON
+        // is part of the aarch64 baseline.
         unsafe {
             match channels {
                 16 => {
-                    neon::depthwise_reflect_row::<4>(input, side, y, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<4>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 24 => {
-                    neon::depthwise_reflect_row::<6>(input, side, y, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<6>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 32 => {
-                    neon::depthwise_reflect_row::<8>(input, side, y, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<8>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 48 => {
-                    neon::depthwise_reflect_row::<12>(input, side, y, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<12>(top, mid, bot, side, weight, bias, out);
                     return;
                 }
                 _ => {}
@@ -668,7 +866,96 @@ pub(super) fn depthwise_reflect_row(
         }
     }
 
-    depthwise_reflect_row_scalar(input, side, y, weight, bias, out);
+    depthwise_reflect_3rows_scalar(top, mid, bot, side, weight, bias, out);
+}
+
+/// Update per-channel `max` and running `sum` over one row in ascending order.
+pub(super) fn max_sum_row(row: &[f32], max: &mut [f32], sum: &mut [f32]) {
+    let channels = max.len();
+    assert_eq!(sum.len(), channels);
+    assert!(row.len().is_multiple_of(channels));
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: slice lengths were checked above and AVX2 was detected.
+        unsafe {
+            match channels {
+                16 => {
+                    avx2::max_sum_row::<2>(row, max, sum);
+                    return;
+                }
+                24 => {
+                    avx2::max_sum_row::<3>(row, max, sum);
+                    return;
+                }
+                32 => {
+                    avx2::max_sum_row::<4>(row, max, sum);
+                    return;
+                }
+                48 => {
+                    avx2::max_sum_row::<6>(row, max, sum);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    for pixel in row.chunks_exact(channels) {
+        for c in 0..channels {
+            max[c] = max[c].max(pixel[c]);
+            sum[c] += pixel[c];
+        }
+    }
+}
+
+/// Compute `limit * (d * inv_mhp) / (|d * inv_mhp| + limit)` for a row of
+/// 3-channel differences.
+pub(super) fn soft_clamp_row(d: &[[f32; 3]], inv_mhp: [f32; 3], limit: f32, out: &mut [[f32; 3]]) {
+    assert_eq!(d.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: slice lengths were checked above and AVX2 was detected.
+        unsafe { avx2::soft_clamp_row(d, inv_mhp, limit, out) };
+        return;
+    }
+    for (src, dst) in d.iter().zip(out.iter_mut()) {
+        for i in 0..3 {
+            let v = src[i] * inv_mhp[i];
+            dst[i] = limit * v / (v.abs() + limit);
+        }
+    }
+}
+
+/// Evaluate `Avx8`'s 3->8 stem over one row of `StemBlock`s, writing the 16
+/// input channels (`[avx8_max, stem]`) and accumulating `stem_mean`/`abs_mean`.
+pub(super) fn avx8_stem_row(
+    blocks: &[StemBlock],
+    stem: &Stem,
+    out: &mut [f32],
+    stem_mean: &mut [f32; 8],
+    abs_mean: &mut [f32; 8],
+) {
+    assert_eq!(out.len(), blocks.len() * 16);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[cfg(feature = "fma")]
+        if is_x86_feature_detected!("fma") {
+            // SAFETY: slice lengths were checked above and AVX2+FMA detected.
+            unsafe { avx2::avx8_stem_row_fma(blocks, stem, out, stem_mean, abs_mean) };
+            return;
+        }
+        // SAFETY: slice lengths were checked above and AVX2 was detected.
+        unsafe { avx2::avx8_stem_row(blocks, stem, out, stem_mean, abs_mean) };
+        return;
+    }
+    for (block, input) in blocks.iter().zip(out.as_chunks_mut::<16>().0) {
+        let s = stem.eval(block.mean_rgb());
+        input[..8].copy_from_slice(&block.avx8_max);
+        input[8..].copy_from_slice(&s);
+        for i in 0..8 {
+            stem_mean[i] += s[i];
+            abs_mean[i] += block.avx8_mean[i];
+        }
+    }
 }
 
 /// 3x3 depthwise convolution with reflected edges, for `side >= 2`.
@@ -807,10 +1094,11 @@ fn conv_relu_residual_scalar(
     }
 }
 
-fn depthwise_reflect_row_scalar(
-    input: &[f32],
+fn depthwise_reflect_3rows_scalar(
+    top: &[f32],
+    mid: &[f32],
+    bot: &[f32],
     side: usize,
-    y: usize,
     weight: &[f32],
     bias: &[f32],
     out: &mut [f32],
@@ -821,13 +1109,13 @@ fn depthwise_reflect_row_scalar(
         let after = if at + 1 == side { side - 2 } else { at + 1 };
         [before, at, after]
     };
-    let ys = around(y);
+    let rows = [top, mid, bot];
     for (x, out) in out.chunks_exact_mut(channels).enumerate() {
         out.copy_from_slice(bias);
         let mut kernel = weight.chunks_exact(channels);
-        for ny in ys {
+        for row in rows {
             for (nx, weights) in around(x).into_iter().zip(&mut kernel) {
-                let pixel = &input[(ny * side + nx) * channels..][..channels];
+                let pixel = &row[nx * channels..][..channels];
                 for ((out, value), weight) in out.iter_mut().zip(pixel).zip(weights) {
                     *out += value * weight;
                 }
@@ -1375,13 +1663,14 @@ mod neon {
 
     /// # Safety
     ///
-    /// Caller guarantees `side >= 2`, `y < side`, `weight.len() == 9 * VECS * 4`,
-    /// `bias.len() == VECS * 4`, `input.len() == side * side * VECS * 4`, and
-    /// `out.len() == side * VECS * 4`.
-    pub(super) unsafe fn depthwise_reflect_row<const VECS: usize>(
-        input: &[f32],
+    /// Caller guarantees `side >= 2`, `weight.len() == 9 * VECS * 4`,
+    /// `bias.len() == VECS * 4`, and `top`, `mid`, `bot`, `out` all have
+    /// length `side * VECS * 4`.
+    pub(super) unsafe fn depthwise_reflect_3rows<const VECS: usize>(
+        top: &[f32],
+        mid: &[f32],
+        bot: &[f32],
         side: usize,
-        y: usize,
         weight: &[f32],
         bias: &[f32],
         out: &mut [f32],
@@ -1397,18 +1686,30 @@ mod neon {
             let after = if at + 1 == side { side - 2 } else { at + 1 };
             [before, at, after]
         };
-        let ys = reflect(y);
+        let rows = [top.as_ptr(), mid.as_ptr(), bot.as_ptr()];
+        let w_base = weight.as_ptr();
         for x in 0..side {
-            unsafe {
-                depthwise_pixel(
-                    input.as_ptr(),
-                    weight.as_ptr(),
-                    &bias_v,
-                    side,
-                    ys,
-                    reflect(x),
-                    out.as_mut_ptr().add(x * channels),
-                );
+            let xs = reflect(x);
+            let mut acc = bias_v;
+            let mut k = 0usize;
+            for r_ptr in rows {
+                for nx in xs {
+                    let p_ptr = unsafe { r_ptr.add(nx * channels) };
+                    let kw_ptr = unsafe { w_base.add(k * channels) };
+                    for (g, a) in acc.iter_mut().enumerate() {
+                        unsafe {
+                            let val = vld1q_f32(p_ptr.add(g * 4));
+                            let wt = vld1q_f32(kw_ptr.add(g * 4));
+                            *a = mla(*a, val, wt);
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            for (g, a) in acc.into_iter().enumerate() {
+                unsafe {
+                    vst1q_f32(out.as_mut_ptr().add(x * channels + g * 4), a);
+                }
             }
         }
     }
@@ -2181,9 +2482,10 @@ mod avx2 {
         _mm256_fmadd_ps(a, b, acc)
     });
 
-    macro_rules! define_depthwise_reflect_row {
+    macro_rules! define_depthwise_reflect_3rows {
         ($name:ident, $features:literal, $mla:expr) => {
-            /// One row of a 3x3 depthwise convolution with reflected edges.
+            /// One row of a 3x3 depthwise convolution from three independent
+            /// rows `(top, mid, bot)` with horizontally reflected edges.
             ///
             /// Processes interior pixels 4 horizontally at a time per 8-channel
             /// vector, streaming one pixel load at a time so live registers
@@ -2192,14 +2494,14 @@ mod avx2 {
             /// # Safety
             ///
             /// Caller guarantees the required x86 features, `side >= 2`,
-            /// `y < side`, `weight.len() == 9 * VECS * 8`,
-            /// `bias.len() == VECS * 8`, `input.len() == side * side * VECS * 8`,
-            /// and `out.len() == side * VECS * 8`.
+            /// `weight.len() == 9 * VECS * 8`, `bias.len() == VECS * 8`, and
+            /// `top`, `mid`, `bot`, `out` all have length `side * VECS * 8`.
             #[target_feature(enable = $features)]
             pub(super) unsafe fn $name<const VECS: usize>(
-                input: &[f32],
+                top: &[f32],
+                mid: &[f32],
+                bot: &[f32],
                 side: usize,
-                y: usize,
                 weight: &[f32],
                 bias: &[f32],
                 out: &mut [f32],
@@ -2212,10 +2514,11 @@ mod avx2 {
                     for (g, bv) in bias_v.iter_mut().enumerate() {
                         *bv = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
                     }
-                    let in_base = input.as_ptr();
+                    let r0_base = top.as_ptr();
+                    let r1_base = mid.as_ptr();
+                    let r2_base = bot.as_ptr();
                     let w_base = weight.as_ptr();
                     let row_out = out.as_mut_ptr();
-                    let row_stride = side * channels;
 
                     let reflect = |at: usize| -> [usize; 3] {
                         let before = if at == 0 { 1 } else { at - 1 };
@@ -2223,14 +2526,13 @@ mod avx2 {
                         [before, at, after]
                     };
 
-                    let ys = reflect(y);
+                    let rows = [r0_base, r1_base, r2_base];
                     let pixel = |xs: [usize; 3], out_ptr: *mut f32| {
                         let mut acc = bias_v;
                         let mut k = 0usize;
-                        for ny in ys {
-                            let row = ny * side;
+                        for r_ptr in rows {
                             for nx in xs {
-                                let p_ptr = in_base.add((row + nx) * channels);
+                                let p_ptr = r_ptr.add(nx * channels);
                                 let kw_ptr = w_base.add(k * channels);
                                 for (g, a) in acc.iter_mut().enumerate() {
                                     let val = _mm256_loadu_ps(p_ptr.add(g * 8));
@@ -2245,17 +2547,7 @@ mod avx2 {
                         }
                     };
 
-                    if y == 0 || y + 1 == side {
-                        for x in 0..side {
-                            pixel(reflect(x), row_out.add(x * channels));
-                        }
-                        return;
-                    }
-
                     pixel(reflect(0), row_out);
-                    let r0_base = in_base.add((y - 1) * row_stride);
-                    let r1_base = in_base.add(y * row_stride);
-                    let r2_base = in_base.add((y + 1) * row_stride);
                     let right_edge = side - 1;
 
                     for (g, &bv) in bias_v.iter().enumerate() {
@@ -2360,11 +2652,11 @@ mod avx2 {
         };
     }
 
-    define_depthwise_reflect_row!(depthwise_reflect_row, "avx2", |acc, a, b| {
+    define_depthwise_reflect_3rows!(depthwise_reflect_3rows, "avx2", |acc, a, b| {
         _mm256_add_ps(acc, _mm256_mul_ps(a, b))
     });
     #[cfg(feature = "fma")]
-    define_depthwise_reflect_row!(depthwise_reflect_row_fma, "avx2,fma", |acc, a, b| {
+    define_depthwise_reflect_3rows!(depthwise_reflect_3rows_fma, "avx2,fma", |acc, a, b| {
         _mm256_fmadd_ps(a, b, acc)
     });
 
@@ -2641,6 +2933,585 @@ mod avx2 {
             unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(g * 8), std) };
         }
     }
+
+    /// Update per-channel `max` and running `sum` over one freshly-written row
+    /// while it is still hot in L1d, preserving ascending pixel order.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2, `max.len() == sum.len() == VECS * 8`, and
+    /// `row.len()` is a multiple of `VECS * 8`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn max_sum_row<const VECS: usize>(
+        row: &[f32],
+        max: &mut [f32],
+        sum: &mut [f32],
+    ) {
+        let channels = VECS * 8;
+        let pixels = row.len() / channels;
+        let mut max_v = [_mm256_setzero_ps(); VECS];
+        let mut sum_v = [_mm256_setzero_ps(); VECS];
+        for g in 0..VECS {
+            unsafe {
+                max_v[g] = _mm256_loadu_ps(max.as_ptr().add(g * 8));
+                sum_v[g] = _mm256_loadu_ps(sum.as_ptr().add(g * 8));
+            }
+        }
+        let mut ptr = row.as_ptr();
+        for _ in 0..pixels {
+            for g in 0..VECS {
+                let v = unsafe { _mm256_loadu_ps(ptr.add(g * 8)) };
+                max_v[g] = _mm256_max_ps(v, max_v[g]);
+                sum_v[g] = _mm256_add_ps(sum_v[g], v);
+            }
+            ptr = unsafe { ptr.add(channels) };
+        }
+        for g in 0..VECS {
+            unsafe {
+                _mm256_storeu_ps(max.as_mut_ptr().add(g * 8), max_v[g]);
+                _mm256_storeu_ps(sum.as_mut_ptr().add(g * 8), sum_v[g]);
+            }
+        }
+    }
+
+    /// Vectorized `limit * (d * inv_mhp) / (|d * inv_mhp| + limit)` across a
+    /// row of 3-channel differences (24 floats = 8 triples per step).
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2 and `d.len() == out.len()`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn soft_clamp_row(
+        d: &[[f32; 3]],
+        [m0, m1, m2]: [f32; 3],
+        limit: f32,
+        out: &mut [[f32; 3]],
+    ) {
+        let count = d.len() * 3;
+        let src = d.as_ptr() as *const f32;
+        let dst = out.as_mut_ptr() as *mut f32;
+        let lim_v = _mm256_set1_ps(limit);
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+        let k0 = _mm256_setr_ps(m0, m1, m2, m0, m1, m2, m0, m1);
+        let k1 = _mm256_setr_ps(m2, m0, m1, m2, m0, m1, m2, m0);
+        let k2 = _mm256_setr_ps(m1, m2, m0, m1, m2, m0, m1, m2);
+        let ks = [k0, k1, k2];
+
+        let mut i = 0usize;
+        while i + 24 <= count {
+            for (j, &k) in ks.iter().enumerate() {
+                unsafe {
+                    let v = _mm256_mul_ps(_mm256_loadu_ps(src.add(i + j * 8)), k);
+                    let denom = _mm256_add_ps(_mm256_and_ps(v, abs_mask), lim_v);
+                    let res = _mm256_div_ps(_mm256_mul_ps(lim_v, v), denom);
+                    _mm256_storeu_ps(dst.add(i + j * 8), res);
+                }
+            }
+            i += 24;
+        }
+        while i < count {
+            let m = [m0, m1, m2][i % 3];
+            unsafe {
+                let v = *src.add(i) * m;
+                *dst.add(i) = limit * v / (v.abs() + limit);
+            }
+            i += 1;
+        }
+    }
+
+    macro_rules! define_avx8_stem_row {
+        ($name:ident, $features:literal, $mla:expr) => {
+            /// Evaluate `Avx8`'s 3->8 stem over one row of `StemBlock`s,
+            /// pinning the 4 weight vectors and both mean accumulators in
+            /// registers for the whole row.
+            ///
+            /// # Safety
+            ///
+            /// Caller guarantees the required x86 features and
+            /// `out.len() == blocks.len() * 16`.
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $name(
+                blocks: &[StemBlock],
+                stem: &Stem,
+                out: &mut [f32],
+                stem_mean: &mut [f32; 8],
+                abs_mean: &mut [f32; 8],
+            ) {
+                unsafe {
+                    let mla = $mla;
+                    let ([wr, wg, wb], bias) = stem.weights();
+                    let wr = _mm256_loadu_ps(wr.as_ptr());
+                    let wg = _mm256_loadu_ps(wg.as_ptr());
+                    let wb = _mm256_loadu_ps(wb.as_ptr());
+                    let bv = _mm256_loadu_ps(bias.as_ptr());
+                    let mut sm = _mm256_loadu_ps(stem_mean.as_ptr());
+                    let mut am = _mm256_loadu_ps(abs_mean.as_ptr());
+                    const INV_4080: f32 = 1.0 / (16.0 * 255.0);
+                    let mut dst = out.as_mut_ptr();
+                    for block in blocks {
+                        let [sr, sg, sb] = block.sum_rgb;
+                        let rf = _mm256_set1_ps(f32::from(sr) * INV_4080);
+                        let gf = _mm256_set1_ps(f32::from(sg) * INV_4080);
+                        let bf = _mm256_set1_ps(f32::from(sb) * INV_4080);
+                        let s = mla(mla(mla(bv, rf, wr), gf, wg), bf, wb);
+                        let mx = _mm256_loadu_ps(block.avx8_max.as_ptr());
+                        let ab = _mm256_loadu_ps(block.avx8_mean.as_ptr());
+                        _mm256_storeu_ps(dst, mx);
+                        _mm256_storeu_ps(dst.add(8), s);
+                        sm = _mm256_add_ps(sm, s);
+                        am = _mm256_add_ps(am, ab);
+                        dst = dst.add(16);
+                    }
+                    _mm256_storeu_ps(stem_mean.as_mut_ptr(), sm);
+                    _mm256_storeu_ps(abs_mean.as_mut_ptr(), am);
+                }
+            }
+        };
+    }
+
+    define_avx8_stem_row!(avx8_stem_row, "avx2", |acc, a, b| {
+        _mm256_add_ps(acc, _mm256_mul_ps(a, b))
+    });
+    #[cfg(feature = "fma")]
+    define_avx8_stem_row!(avx8_stem_row_fma, "avx2,fma", |acc, a, b| {
+        _mm256_fmadd_ps(a, b, acc)
+    });
+
+    macro_rules! define_pipelines {
+        ($rb_name:ident, $a8_name:ident, $tp_name:ident, $features:literal, $dw:ident, $pw:ident) => {
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $rb_name<const VECS: usize>(
+                weights: super::ResBlockWeights<'_>,
+                input: &[f32],
+                side: usize,
+                dw_row: &mut [f32],
+                out: &mut [f32],
+                max: &mut [f32],
+                sum: &mut [f32],
+            ) {
+                let channels = VECS * 8;
+                let row_len = side * channels;
+                for y in 0..side {
+                    let top_y = if y == 0 { 1 } else { y - 1 };
+                    let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
+                    let row_off = y * row_len;
+                    let mid = &input[row_off..row_off + row_len];
+                    let out_row = &mut out[row_off..row_off + row_len];
+                    unsafe {
+                        $dw::<VECS>(
+                            &input[top_y * row_len..(top_y + 1) * row_len],
+                            mid,
+                            &input[bot_y * row_len..(bot_y + 1) * row_len],
+                            side,
+                            weights.depthwise,
+                            weights.depthwise_bias,
+                            dw_row,
+                        );
+                        $pw::<VECS, 4, true>(
+                            dw_row,
+                            weights.pointwise,
+                            channels,
+                            weights.pointwise_bias,
+                            mid,
+                            weights.scale,
+                            out_row,
+                        );
+                        max_sum_row::<VECS>(out_row, max, sum);
+                    }
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $a8_name(
+                blocks: [super::ResBlockWeights<'_>; 2],
+                input: &[f32],
+                side: usize,
+                dw_row: &mut [f32],
+                ring0: &mut [f32],
+                out_row: &mut [f32],
+                max: &mut [f32; 16],
+                sum: &mut [f32; 16],
+                middle: &mut [f32],
+            ) {
+                let row_len = side * 16;
+                let pool_row_len = (side / 4) * 16;
+                for y in 0..side {
+                    let top_y = if y == 0 { 1 } else { y - 1 };
+                    let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
+                    let slot = (y % 3) * row_len;
+                    let mid = &input[y * row_len..(y + 1) * row_len];
+                    unsafe {
+                        $dw::<2>(
+                            &input[top_y * row_len..(top_y + 1) * row_len],
+                            mid,
+                            &input[bot_y * row_len..(bot_y + 1) * row_len],
+                            side,
+                            blocks[0].depthwise,
+                            blocks[0].depthwise_bias,
+                            dw_row,
+                        );
+                        $pw::<2, 4, true>(
+                            dw_row,
+                            blocks[0].pointwise,
+                            16,
+                            blocks[0].pointwise_bias,
+                            mid,
+                            blocks[0].scale,
+                            &mut ring0[slot..slot + row_len],
+                        );
+                    }
+                    let mut emit = |out_y: usize, t: &[f32], m: &[f32], b: &[f32]| unsafe {
+                        $dw::<2>(
+                            t,
+                            m,
+                            b,
+                            side,
+                            blocks[1].depthwise,
+                            blocks[1].depthwise_bias,
+                            dw_row,
+                        );
+                        $pw::<2, 4, true>(
+                            dw_row,
+                            blocks[1].pointwise,
+                            16,
+                            blocks[1].pointwise_bias,
+                            m,
+                            blocks[1].scale,
+                            out_row,
+                        );
+                        max_sum_row::<2>(out_row, max, sum);
+                        let py = out_y / 4;
+                        let dst = &mut middle[py * pool_row_len..(py + 1) * pool_row_len];
+                        if out_y.is_multiple_of(4) {
+                            dst.fill(0.0);
+                        }
+                        for (px, dst_px) in dst.chunks_exact_mut(16).enumerate() {
+                            let src_px = &out_row[px * 64..px * 64 + 64];
+                            for g in 0..2 {
+                                let off = g * 8;
+                                let acc = _mm256_add_ps(
+                                    _mm256_loadu_ps(dst_px.as_ptr().add(off)),
+                                    _mm256_add_ps(
+                                        _mm256_add_ps(
+                                            _mm256_loadu_ps(src_px.as_ptr().add(off)),
+                                            _mm256_loadu_ps(src_px.as_ptr().add(16 + off)),
+                                        ),
+                                        _mm256_add_ps(
+                                            _mm256_loadu_ps(src_px.as_ptr().add(32 + off)),
+                                            _mm256_loadu_ps(src_px.as_ptr().add(48 + off)),
+                                        ),
+                                    ),
+                                );
+                                _mm256_storeu_ps(dst_px.as_mut_ptr().add(off), acc);
+                            }
+                        }
+                        if out_y % 4 == 3 {
+                            let w = _mm256_set1_ps(1.0 / 16.0);
+                            for g in 0..(pool_row_len / 8) {
+                                let p = dst.as_mut_ptr().add(g * 8);
+                                _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), w));
+                            }
+                        }
+                    };
+                    let r0 = &ring0[0..row_len];
+                    let r1 = &ring0[row_len..2 * row_len];
+                    let r2 = &ring0[2 * row_len..3 * row_len];
+                    if y == 1 {
+                        emit(0, r1, r0, r1);
+                        if side == 2 {
+                            emit(1, r0, r1, r0);
+                        }
+                    } else if y >= 2 {
+                        let out_y = y - 1;
+                        let pick = |ry: usize| match ry % 3 {
+                            0 => r0,
+                            1 => r1,
+                            _ => r2,
+                        };
+                        emit(out_y, pick(out_y - 1), pick(out_y), pick(out_y + 1));
+                        if y + 1 == side {
+                            emit(y, pick(y - 1), pick(y), pick(y - 1));
+                        }
+                    }
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $tp_name(
+                stem_w: &[f32],
+                stem_bias: &[f32],
+                blocks: [super::ResBlockWeights<'_>; 3],
+                input: &[f32],
+                side: usize,
+                dw_row: &mut [f32],
+                rings: &mut [Vec<f32>; 3],
+                fine: &mut [f32],
+                max: &mut [f32; 24],
+                sum: &mut [f32; 24],
+            ) {
+                let row_len = side * 24;
+                let in_row = side * 10;
+                let [r_stem, r_b0, r_b1] = rings;
+                let (r_stem, r_b0, r_b1) = (
+                    &mut r_stem[..3 * row_len],
+                    &mut r_b0[..3 * row_len],
+                    &mut r_b1[..3 * row_len],
+                );
+                let step_b2 = |y2: usize,
+                               t2: &[f32],
+                               m2: &[f32],
+                               b2: &[f32],
+                               fine: &mut [f32],
+                               max: &mut [f32; 24],
+                               sum: &mut [f32; 24],
+                               dw_row: &mut [f32]| unsafe {
+                    let out_row = &mut fine[y2 * row_len..(y2 + 1) * row_len];
+                    $dw::<3>(
+                        t2,
+                        m2,
+                        b2,
+                        side,
+                        blocks[2].depthwise,
+                        blocks[2].depthwise_bias,
+                        dw_row,
+                    );
+                    $pw::<3, 4, true>(
+                        dw_row,
+                        blocks[2].pointwise,
+                        24,
+                        blocks[2].pointwise_bias,
+                        m2,
+                        blocks[2].scale,
+                        out_row,
+                    );
+                    max_sum_row::<3>(out_row, max, sum);
+                };
+                let step_b1 = |y1: usize,
+                               t1: &[f32],
+                               m1: &[f32],
+                               b1: &[f32],
+                               r_b1: &mut [f32],
+                               fine: &mut [f32],
+                               max: &mut [f32; 24],
+                               sum: &mut [f32; 24],
+                               dw_row: &mut [f32]| {
+                    let slot1 = (y1 % 3) * row_len;
+                    unsafe {
+                        $dw::<3>(
+                            t1,
+                            m1,
+                            b1,
+                            side,
+                            blocks[1].depthwise,
+                            blocks[1].depthwise_bias,
+                            dw_row,
+                        );
+                        $pw::<3, 4, true>(
+                            dw_row,
+                            blocks[1].pointwise,
+                            24,
+                            blocks[1].pointwise_bias,
+                            m1,
+                            blocks[1].scale,
+                            &mut r_b1[slot1..slot1 + row_len],
+                        );
+                    }
+                    let (q0, q1, q2) = (
+                        &r_b1[0..row_len],
+                        &r_b1[row_len..2 * row_len],
+                        &r_b1[2 * row_len..3 * row_len],
+                    );
+                    let pick = |ry: usize| match ry % 3 {
+                        0 => q0,
+                        1 => q1,
+                        _ => q2,
+                    };
+                    if y1 == 1 {
+                        step_b2(0, q1, q0, q1, fine, max, sum, dw_row);
+                        if side == 2 {
+                            step_b2(1, q0, q1, q0, fine, max, sum, dw_row);
+                        }
+                    } else if y1 >= 2 {
+                        let y2 = y1 - 1;
+                        step_b2(
+                            y2,
+                            pick(y2 - 1),
+                            pick(y2),
+                            pick(y2 + 1),
+                            fine,
+                            max,
+                            sum,
+                            dw_row,
+                        );
+                        if y1 + 1 == side {
+                            step_b2(
+                                y1,
+                                pick(y1 - 1),
+                                pick(y1),
+                                pick(y1 - 1),
+                                fine,
+                                max,
+                                sum,
+                                dw_row,
+                            );
+                        }
+                    }
+                };
+                let step_b0 = |y0: usize,
+                               t0: &[f32],
+                               m0: &[f32],
+                               b0: &[f32],
+                               r_b0: &mut [f32],
+                               r_b1: &mut [f32],
+                               fine: &mut [f32],
+                               max: &mut [f32; 24],
+                               sum: &mut [f32; 24],
+                               dw_row: &mut [f32]| {
+                    let slot0 = (y0 % 3) * row_len;
+                    unsafe {
+                        $dw::<3>(
+                            t0,
+                            m0,
+                            b0,
+                            side,
+                            blocks[0].depthwise,
+                            blocks[0].depthwise_bias,
+                            dw_row,
+                        );
+                        $pw::<3, 4, true>(
+                            dw_row,
+                            blocks[0].pointwise,
+                            24,
+                            blocks[0].pointwise_bias,
+                            m0,
+                            blocks[0].scale,
+                            &mut r_b0[slot0..slot0 + row_len],
+                        );
+                    }
+                    let (q0, q1, q2) = (
+                        &r_b0[0..row_len],
+                        &r_b0[row_len..2 * row_len],
+                        &r_b0[2 * row_len..3 * row_len],
+                    );
+                    let pick = |ry: usize| match ry % 3 {
+                        0 => q0,
+                        1 => q1,
+                        _ => q2,
+                    };
+                    if y0 == 1 {
+                        step_b1(0, q1, q0, q1, r_b1, fine, max, sum, dw_row);
+                        if side == 2 {
+                            step_b1(1, q0, q1, q0, r_b1, fine, max, sum, dw_row);
+                        }
+                    } else if y0 >= 2 {
+                        let y1 = y0 - 1;
+                        step_b1(
+                            y1,
+                            pick(y1 - 1),
+                            pick(y1),
+                            pick(y1 + 1),
+                            r_b1,
+                            fine,
+                            max,
+                            sum,
+                            dw_row,
+                        );
+                        if y0 + 1 == side {
+                            step_b1(
+                                y0,
+                                pick(y0 - 1),
+                                pick(y0),
+                                pick(y0 - 1),
+                                r_b1,
+                                fine,
+                                max,
+                                sum,
+                                dw_row,
+                            );
+                        }
+                    }
+                };
+                for y in 0..side {
+                    let s_slot = (y % 3) * row_len;
+                    unsafe {
+                        $pw::<3, 4, false>(
+                            &input[y * in_row..(y + 1) * in_row],
+                            stem_w,
+                            10,
+                            stem_bias,
+                            &[],
+                            &[],
+                            &mut r_stem[s_slot..s_slot + row_len],
+                        );
+                    }
+                    let (q0, q1, q2) = (
+                        &r_stem[0..row_len],
+                        &r_stem[row_len..2 * row_len],
+                        &r_stem[2 * row_len..3 * row_len],
+                    );
+                    let pick = |ry: usize| match ry % 3 {
+                        0 => q0,
+                        1 => q1,
+                        _ => q2,
+                    };
+                    if y == 1 {
+                        step_b0(0, q1, q0, q1, r_b0, r_b1, fine, max, sum, dw_row);
+                        if side == 2 {
+                            step_b0(1, q0, q1, q0, r_b0, r_b1, fine, max, sum, dw_row);
+                        }
+                    } else if y >= 2 {
+                        let y0 = y - 1;
+                        step_b0(
+                            y0,
+                            pick(y0 - 1),
+                            pick(y0),
+                            pick(y0 + 1),
+                            r_b0,
+                            r_b1,
+                            fine,
+                            max,
+                            sum,
+                            dw_row,
+                        );
+                        if y + 1 == side {
+                            step_b0(
+                                y,
+                                pick(y - 1),
+                                pick(y),
+                                pick(y - 1),
+                                r_b0,
+                                r_b1,
+                                fine,
+                                max,
+                                sum,
+                                dw_row,
+                            );
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    define_pipelines!(
+        resblock_with_stats,
+        avx8_pipeline,
+        turbo_pipeline,
+        "avx2",
+        depthwise_reflect_3rows,
+        conv_relu_batched
+    );
+    #[cfg(feature = "fma")]
+    define_pipelines!(
+        resblock_with_stats_fma,
+        avx8_pipeline_fma,
+        turbo_pipeline_fma,
+        "avx2,fma",
+        depthwise_reflect_3rows_fma,
+        conv_relu_batched_fma
+    );
 }
 
 #[cfg(test)]
@@ -2759,14 +3630,25 @@ mod tests {
                     );
                 }
                 let mut got_row = vec![0.0; side * channels];
+                let row_len = side * channels;
                 for y in 0..side {
-                    depthwise_reflect_row(&x, side, y, &w, &b, &mut got_row);
-                    let want_row = &want[y * side * channels..(y + 1) * side * channels];
+                    let top_y = if y == 0 { 1 } else { y - 1 };
+                    let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
+                    depthwise_reflect_3rows(
+                        &x[top_y * row_len..(top_y + 1) * row_len],
+                        &x[y * row_len..(y + 1) * row_len],
+                        &x[bot_y * row_len..(bot_y + 1) * row_len],
+                        side,
+                        &w,
+                        &b,
+                        &mut got_row,
+                    );
+                    let want_row = &want[y * row_len..(y + 1) * row_len];
                     for i in 0..want_row.len() {
                         assert_match(
                             got_row[i],
                             want_row[i],
-                            &format!("depthwise_row c={channels} side={side} y={y} idx={i}"),
+                            &format!("depthwise_3rows c={channels} side={side} y={y} idx={i}"),
                         );
                     }
                 }
