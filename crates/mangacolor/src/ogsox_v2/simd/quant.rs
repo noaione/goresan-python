@@ -45,7 +45,6 @@ impl QuantI8 {
         }
         let n_k4 = c_in / 4;
         let mut packed = vec![0i8; len];
-        #[cfg(target_arch = "aarch64")]
         {
             let n_j4 = c_out / 4;
             for k4 in 0..n_k4 {
@@ -61,8 +60,6 @@ impl QuantI8 {
                 }
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = &mut packed;
         #[cfg(target_arch = "x86_64")]
         let mut packed_i16 = vec![0i16; len];
         #[cfg(target_arch = "x86_64")]
@@ -152,17 +149,17 @@ pub(crate) fn conv_relu_residual_i8_with_bounds(
         // SAFETY: AVX2+FMA were detected and slice lengths were checked above.
         return unsafe {
             match channels {
-                16 => super::avx2::conv_relu_residual_i8::<2>(
-                    input, bias, skip, scale, refs, bounds, out,
+                16 => super::avx2::conv_relu_residual_i8::<2, 4>(
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
-                24 => super::avx2::conv_relu_residual_i8::<3>(
-                    input, bias, skip, scale, refs, bounds, out,
+                24 => super::avx2::conv_relu_residual_i8::<3, 2>(
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
-                32 => super::avx2::conv_relu_residual_i8::<4>(
-                    input, bias, skip, scale, refs, bounds, out,
+                32 => super::avx2::conv_relu_residual_i8::<4, 2>(
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
-                48 => super::avx2::conv_relu_residual_i8::<6>(
-                    input, bias, skip, scale, refs, bounds, out,
+                48 => super::avx2::conv_relu_residual_i8::<6, 2>(
+                    input, bias, skip, scale, repeats, refs, bounds, out,
                 ),
                 _ => unreachable!(),
             }

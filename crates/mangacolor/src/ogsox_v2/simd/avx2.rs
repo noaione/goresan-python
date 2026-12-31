@@ -1049,11 +1049,12 @@ unsafe fn quantize_row_i8_avx2(
 /// `u8 x i8` residual pointwise convolution when AVX-VNNI is unavailable.
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn conv_relu_residual_i8<const OUT_GROUPS: usize>(
+pub(super) unsafe fn conv_relu_residual_i8<const OUT_GROUPS: usize, const PIX: usize>(
     input: &[f32],
     bias: &[f32],
     skip: &[f32],
     scale: &[f32],
+    repeats: u64,
     quant: super::quant::QuantRefs<'_>,
     bounds: Option<(f32, f32)>,
     out: &mut [f32],
@@ -1125,37 +1126,46 @@ pub(super) unsafe fn conv_relu_residual_i8<const OUT_GROUPS: usize>(
     let zero = _mm256_setzero_ps();
     let w = quant.w_x86;
     let k_pairs = channels / 2;
-    for p in 0..n_pixels {
-        let mut acc = [_mm256_setzero_si256(); OUT_GROUPS];
+    let mut columns = Columns::new(n_pixels, repeats);
+    while let Some(at) = columns.next::<PIX>() {
+        let mut acc = [[_mm256_setzero_si256(); OUT_GROUPS]; PIX];
         for kp in 0..k_pairs {
-            let q0 = unsafe { *q_ptr.add(p * channels + 2 * kp) } as i16;
-            let q1 = unsafe { *q_ptr.add(p * channels + 2 * kp + 1) } as i16;
-            let pair = (q0 as u16 as u32) | ((q1 as u16 as u32) << 16);
-            let a = _mm256_set1_epi32(pair as i32);
+            let mut act = [_mm256_setzero_si256(); PIX];
+            for (px, slot) in act.iter_mut().enumerate() {
+                let q0 = unsafe { *q_ptr.add(at[px] * channels + 2 * kp) } as i16;
+                let q1 = unsafe { *q_ptr.add(at[px] * channels + 2 * kp + 1) } as i16;
+                let pair = (q0 as u16 as u32) | ((q1 as u16 as u32) << 16);
+                *slot = _mm256_set1_epi32(pair as i32);
+            }
             let base = kp * OUT_GROUPS * 16;
             for g in 0..OUT_GROUPS {
                 let wv = unsafe { _mm256_loadu_si256(w.as_ptr().add(base + g * 16).cast()) };
-                acc[g] = _mm256_add_epi32(acc[g], _mm256_madd_epi16(a, wv));
+                for px in 0..PIX {
+                    acc[px][g] = _mm256_add_epi32(acc[px][g], _mm256_madd_epi16(act[px], wv));
+                }
             }
         }
-        for (g, &value) in acc.iter().enumerate() {
-            let co = g * 8;
-            let es = unsafe {
-                _mm256_mul_ps(x_scale_v, _mm256_loadu_ps(quant.w_scale.as_ptr().add(co)))
-            };
-            let eb = unsafe {
-                _mm256_fmadd_ps(
-                    x_bias_v,
-                    _mm256_loadu_ps(quant.w_col_sum_scaled.as_ptr().add(co)),
-                    _mm256_loadu_ps(bias.as_ptr().add(co)),
-                )
-            };
-            let pre = _mm256_fmadd_ps(_mm256_cvtepi32_ps(value), es, eb);
-            let relu = _mm256_max_ps(pre, zero);
-            let sk = unsafe { _mm256_loadu_ps(skip.as_ptr().add(p * channels + co)) };
-            let sc = unsafe { _mm256_loadu_ps(scale.as_ptr().add(co)) };
-            let res = _mm256_fmadd_ps(sc, relu, sk);
-            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(p * channels + co), res) };
+        for px in 0..PIX {
+            for (g, &value) in acc[px].iter().enumerate() {
+                let co = g * 8;
+                let es = unsafe {
+                    _mm256_mul_ps(x_scale_v, _mm256_loadu_ps(quant.w_scale.as_ptr().add(co)))
+                };
+                let eb = unsafe {
+                    _mm256_fmadd_ps(
+                        x_bias_v,
+                        _mm256_loadu_ps(quant.w_col_sum_scaled.as_ptr().add(co)),
+                        _mm256_loadu_ps(bias.as_ptr().add(co)),
+                    )
+                };
+                let pre = _mm256_fmadd_ps(_mm256_cvtepi32_ps(value), es, eb);
+                let relu = _mm256_max_ps(pre, zero);
+                let base = at[px] * channels + co;
+                let sk = unsafe { _mm256_loadu_ps(skip.as_ptr().add(base)) };
+                let sc = unsafe { _mm256_loadu_ps(scale.as_ptr().add(co)) };
+                let res = _mm256_fmadd_ps(sc, relu, sk);
+                unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(base), res) };
+            }
         }
     }
     true
