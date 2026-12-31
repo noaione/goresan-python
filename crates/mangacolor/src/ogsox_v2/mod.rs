@@ -293,20 +293,43 @@ fn tile_vectors_with(
         below.resize(columns.len() * bottom * TILE_BLOCKS);
         for (column, &x) in columns.iter().enumerate() {
             let left = shared_blocks(&columns, column);
-            tile.copy_from(0, above, band(column, top));
-            for block_y in top..TILE_BLOCKS {
-                let start = block_y * TILE_BLOCKS;
-                let end = start + TILE_BLOCKS;
-                tile.copy_within(end - left..end, start);
+            // Rows shared with the tile above are read where that tile left
+            // them, and rows shared with the one below are written where it
+            // will look for them.
+            let kept = TILE_BLOCKS - bottom;
+            let (upper, lower) = (band(column, top).start, band(column, bottom).start);
+            for block_y in 0..TILE_BLOCKS {
+                let from = upper + block_y * TILE_BLOCKS;
+                let (out, at, before) = if block_y >= kept {
+                    let at = lower + (block_y - kept) * TILE_BLOCKS;
+                    if block_y < top {
+                        below.copy_from(at, above, from..from + TILE_BLOCKS);
+                        continue;
+                    }
+                    (&mut *below, at, bottom * TILE_BLOCKS)
+                } else if block_y < top {
+                    continue;
+                } else {
+                    (&mut *tile, block_y * TILE_BLOCKS, 0)
+                };
+                let end = at + TILE_BLOCKS;
+                if left > 0 {
+                    // The tile to the left ends with the blocks this one starts
+                    // with.
+                    out.copy_within(end - before - left..end - before, at);
+                }
                 let from = (x + left * BLOCK, y + block_y * BLOCK);
-                stem_row(model, page, from, tile, start + left..end);
+                stem_row(model, page, from, out, at + left..end);
             }
-            below.copy_from(
-                band(column, bottom).start,
-                tile,
-                TILE_CELLS - bottom * TILE_BLOCKS..TILE_CELLS,
-            );
-            let tile: Tile<'_> = std::array::from_fn(|y| tile.row(y * TILE_BLOCKS));
+            let tile: Tile<'_> = std::array::from_fn(|block_y| {
+                if block_y >= kept {
+                    below.row(lower + (block_y - kept) * TILE_BLOCKS)
+                } else if block_y < top {
+                    above.row(upper + block_y * TILE_BLOCKS)
+                } else {
+                    tile.row(block_y * TILE_BLOCKS)
+                }
+            });
             let shared = &mut shared[column];
             let vector = match solid_color(&tile) {
                 Some(color) => {
