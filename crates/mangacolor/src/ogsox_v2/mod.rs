@@ -945,7 +945,8 @@ fn visit_tiles<R>(
         let top = shared_blocks(&rows, row);
         let bottom = shared_blocks(&rows, row + 1);
         std::mem::swap(above, below);
-        if top != STRIDE / BLOCK {
+        // The rows known from the tile above are those at a full stride.
+        if top != TILE_BLOCKS - STRIDE / BLOCK {
             shared.fill(None);
         }
         below.resize(columns.len() * bottom * TILE_BLOCKS);
@@ -1354,7 +1355,7 @@ mod tests {
         // Both sizes on the block grid and off it, and tiles moved back by less
         // than a full stride.
         let model = arbitrary_model();
-        for (width, height) in [(301, 700), (304, 701), (564, 520)] {
+        for (width, height) in [(301, 700), (304, 701), (564, 520), (768, 512)] {
             let pixels = page(width, height, |x, y| {
                 [(x * 3 + y) as u8, (y * 5) as u8, (x ^ y) as u8]
             });
