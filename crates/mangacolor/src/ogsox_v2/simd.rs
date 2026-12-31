@@ -321,7 +321,7 @@ pub(super) fn conv_relu(
                 24 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::conv_relu_batched_fma::<3, 4, false>(
+                        avx2::conv_relu_batched_fma::<3, 3, false>(
                             input,
                             weight,
                             inputs,
@@ -332,7 +332,7 @@ pub(super) fn conv_relu(
                         );
                         return;
                     }
-                    avx2::conv_relu_batched::<3, 4, false>(
+                    avx2::conv_relu_batched::<3, 3, false>(
                         input,
                         weight,
                         inputs,
@@ -371,7 +371,7 @@ pub(super) fn conv_relu(
                 48 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::conv_relu_batched_fma::<6, 2, false>(
+                        avx2::conv_relu_batched_fma::<6, 1, false>(
                             input,
                             weight,
                             inputs,
@@ -382,7 +382,7 @@ pub(super) fn conv_relu(
                         );
                         return;
                     }
-                    avx2::conv_relu_batched::<6, 2, false>(
+                    avx2::conv_relu_batched::<6, 1, false>(
                         input,
                         weight,
                         inputs,
@@ -481,12 +481,12 @@ pub(super) fn conv_relu_residual(
                 24 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::conv_relu_batched_fma::<3, 4, true>(
+                        avx2::conv_relu_batched_fma::<3, 3, true>(
                             input, weight, inputs, bias, skip, scale, out,
                         );
                         return;
                     }
-                    avx2::conv_relu_batched::<3, 4, true>(
+                    avx2::conv_relu_batched::<3, 3, true>(
                         input, weight, inputs, bias, skip, scale, out,
                     );
                     return;
@@ -507,12 +507,12 @@ pub(super) fn conv_relu_residual(
                 48 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::conv_relu_batched_fma::<6, 2, true>(
+                        avx2::conv_relu_batched_fma::<6, 1, true>(
                             input, weight, inputs, bias, skip, scale, out,
                         );
                         return;
                     }
-                    avx2::conv_relu_batched::<6, 2, true>(
+                    avx2::conv_relu_batched::<6, 1, true>(
                         input, weight, inputs, bias, skip, scale, out,
                     );
                     return;
@@ -786,102 +786,6 @@ pub(super) fn blocks_match_tint(
     blocks_match_tint_scalar(pixels, width, height, channels, tint)
 }
 
-/// 3x3 depthwise convolution with reflected edges, for `side >= 2`.
-///
-/// `weight` is stored as `(9, channels)`.
-#[cfg(test)]
-pub(super) fn depthwise_reflect(
-    input: &[f32],
-    side: usize,
-    weight: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-) {
-    let channels = bias.len();
-    assert!(side >= 2);
-    assert_eq!(weight.len(), 9 * channels);
-    assert_eq!(input.len(), side * side * channels);
-    assert_eq!(out.len(), side * side * channels);
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: slice lengths and `side >= 2` were checked above, and NEON
-        // is part of the aarch64 baseline.
-        unsafe {
-            match channels {
-                16 => {
-                    neon::depthwise_reflect::<4>(input, side, weight, bias, out);
-                    return;
-                }
-                24 => {
-                    neon::depthwise_reflect::<6>(input, side, weight, bias, out);
-                    return;
-                }
-                32 => {
-                    neon::depthwise_reflect::<8>(input, side, weight, bias, out);
-                    return;
-                }
-                48 => {
-                    neon::depthwise_reflect::<12>(input, side, weight, bias, out);
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        #[cfg(feature = "fma")]
-        let has_fma = is_x86_feature_detected!("fma");
-        // SAFETY: slice lengths and `side >= 2` were checked above, and AVX2
-        // (and FMA when dispatched) were detected.
-        unsafe {
-            match channels {
-                16 => {
-                    #[cfg(feature = "fma")]
-                    if has_fma {
-                        avx2::depthwise_reflect_fma::<2>(input, side, weight, bias, out);
-                        return;
-                    }
-                    avx2::depthwise_reflect::<2>(input, side, weight, bias, out);
-                    return;
-                }
-                24 => {
-                    #[cfg(feature = "fma")]
-                    if has_fma {
-                        avx2::depthwise_reflect_fma::<3>(input, side, weight, bias, out);
-                        return;
-                    }
-                    avx2::depthwise_reflect::<3>(input, side, weight, bias, out);
-                    return;
-                }
-                32 => {
-                    #[cfg(feature = "fma")]
-                    if has_fma {
-                        avx2::depthwise_reflect_fma::<4>(input, side, weight, bias, out);
-                        return;
-                    }
-                    avx2::depthwise_reflect::<4>(input, side, weight, bias, out);
-                    return;
-                }
-                48 => {
-                    #[cfg(feature = "fma")]
-                    if has_fma {
-                        avx2::depthwise_reflect_fma::<6>(input, side, weight, bias, out);
-                        return;
-                    }
-                    avx2::depthwise_reflect::<6>(input, side, weight, bias, out);
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    depthwise_reflect_scalar(input, side, weight, bias, out);
-}
-
 fn conv_relu_scalar(
     input: &[f32],
     weight: &[f32],
@@ -944,34 +848,6 @@ fn depthwise_reflect_3rows_scalar(
         for row in rows {
             for (nx, weights) in around(x).into_iter().zip(&mut kernel) {
                 let pixel = &row[nx * channels..][..channels];
-                for ((out, value), weight) in out.iter_mut().zip(pixel).zip(weights) {
-                    *out += value * weight;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-fn depthwise_reflect_scalar(
-    input: &[f32],
-    side: usize,
-    weight: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-) {
-    let channels = bias.len();
-    let around = |at: usize| {
-        let before = if at == 0 { 1 } else { at - 1 };
-        let after = if at + 1 == side { side - 2 } else { at + 1 };
-        [before, at, after]
-    };
-    for (index, out) in out.chunks_exact_mut(channels).enumerate() {
-        out.copy_from_slice(bias);
-        let mut kernel = weight.chunks_exact(channels);
-        for y in around(index / side) {
-            for (x, weights) in around(index % side).into_iter().zip(&mut kernel) {
-                let pixel = &input[(y * side + x) * channels..][..channels];
                 for ((out, value), weight) in out.iter_mut().zip(pixel).zip(weights) {
                     *out += value * weight;
                 }
@@ -1458,42 +1334,6 @@ mod neon {
         }
     }
 
-    #[cfg(test)]
-    #[inline(always)]
-    unsafe fn depthwise_pixel<const VECS: usize>(
-        in_base: *const f32,
-        w_base: *const f32,
-        bias_v: &[float32x4_t; VECS],
-        side: usize,
-        ys: [usize; 3],
-        xs: [usize; 3],
-        out_ptr: *mut f32,
-    ) {
-        let channels = VECS * 4;
-        let mut acc = *bias_v;
-        let mut k = 0usize;
-        for y in ys {
-            let row = y * side;
-            for x in xs {
-                let p_ptr = unsafe { in_base.add((row + x) * channels) };
-                let kw_ptr = unsafe { w_base.add(k * channels) };
-                for (g, a) in acc.iter_mut().enumerate() {
-                    unsafe {
-                        let val = vld1q_f32(p_ptr.add(g * 4));
-                        let wt = vld1q_f32(kw_ptr.add(g * 4));
-                        *a = mla(*a, val, wt);
-                    }
-                }
-                k += 1;
-            }
-        }
-        for (g, a) in acc.into_iter().enumerate() {
-            unsafe {
-                vst1q_f32(out_ptr.add(g * 4), a);
-            }
-        }
-    }
-
     /// # Safety
     ///
     /// Caller guarantees `side >= 2`, `weight.len() == 9 * VECS * 4`,
@@ -1544,217 +1384,6 @@ mod neon {
                     vst1q_f32(out.as_mut_ptr().add(x * channels + g * 4), a);
                 }
             }
-        }
-    }
-
-    /// 3x3 depthwise convolution with reflected edges, splitting the interior
-    /// from the 1-pixel border.
-    ///
-    /// Interior pixels are processed 4 horizontally at a time per 4-channel
-    /// vector so the 9 kernel weights and bias stay in registers across the
-    /// whole row and each horizontal neighbor load is reused instead of loaded
-    /// three times.
-    ///
-    /// # Safety
-    ///
-    /// Caller guarantees `side >= 2`, `weight.len() == 9 * VECS * 4`,
-    /// `bias.len() == VECS * 4`, and `input.len() == out.len() == side * side * VECS * 4`.
-    #[cfg(test)]
-    pub(super) unsafe fn depthwise_reflect<const VECS: usize>(
-        input: &[f32],
-        side: usize,
-        weight: &[f32],
-        bias: &[f32],
-        out: &mut [f32],
-    ) {
-        let channels = VECS * 4;
-        let zero = unsafe { vdupq_n_f32(0.0) };
-        let mut bias_v = [zero; VECS];
-        for (g, bv) in bias_v.iter_mut().enumerate() {
-            *bv = unsafe { vld1q_f32(bias.as_ptr().add(g * 4)) };
-        }
-        let in_base = input.as_ptr();
-        let w_base = weight.as_ptr();
-        let out_base = out.as_mut_ptr();
-        let row_stride = side * channels;
-
-        let reflect = |at: usize| -> [usize; 3] {
-            let before = if at == 0 { 1 } else { at - 1 };
-            let after = if at + 1 == side { side - 2 } else { at + 1 };
-            [before, at, after]
-        };
-
-        // Top row.
-        let ys = reflect(0);
-        for x in 0..side {
-            let out_ptr = unsafe { out_base.add(x * channels) };
-            unsafe { depthwise_pixel(in_base, w_base, &bias_v, side, ys, reflect(x), out_ptr) };
-        }
-
-        // Interior rows: left border, 4px sliding-window interior, right border.
-        for y in 1..side - 1 {
-            let row_out = unsafe { out_base.add(y * row_stride) };
-            unsafe {
-                depthwise_pixel(
-                    in_base,
-                    w_base,
-                    &bias_v,
-                    side,
-                    [y - 1, y, y + 1],
-                    reflect(0),
-                    row_out,
-                );
-            }
-
-            let r0_base = unsafe { in_base.add((y - 1) * row_stride) };
-            let r1_base = unsafe { in_base.add(y * row_stride) };
-            let r2_base = unsafe { in_base.add((y + 1) * row_stride) };
-            let right_edge = side - 1;
-
-            for (g, &bv) in bias_v.iter().enumerate() {
-                let off = g * 4;
-                let (w0, w1, w2, w3, w4, w5, w6, w7, w8) = unsafe {
-                    (
-                        vld1q_f32(w_base.add(off)),
-                        vld1q_f32(w_base.add(channels + off)),
-                        vld1q_f32(w_base.add(2 * channels + off)),
-                        vld1q_f32(w_base.add(3 * channels + off)),
-                        vld1q_f32(w_base.add(4 * channels + off)),
-                        vld1q_f32(w_base.add(5 * channels + off)),
-                        vld1q_f32(w_base.add(6 * channels + off)),
-                        vld1q_f32(w_base.add(7 * channels + off)),
-                        vld1q_f32(w_base.add(8 * channels + off)),
-                    )
-                };
-
-                let mut x = 1usize;
-                while x + 4 <= right_edge {
-                    unsafe {
-                        let base = (x - 1) * channels + off;
-                        let p0 = vld1q_f32(r0_base.add(base));
-                        let p1 = vld1q_f32(r0_base.add(base + channels));
-                        let p2 = vld1q_f32(r0_base.add(base + 2 * channels));
-                        let p3 = vld1q_f32(r0_base.add(base + 3 * channels));
-                        let p4 = vld1q_f32(r0_base.add(base + 4 * channels));
-                        let p5 = vld1q_f32(r0_base.add(base + 5 * channels));
-
-                        let mut a0 = mla(bv, p0, w0);
-                        a0 = mla(a0, p1, w1);
-                        a0 = mla(a0, p2, w2);
-
-                        let mut a1 = mla(bv, p1, w0);
-                        a1 = mla(a1, p2, w1);
-                        a1 = mla(a1, p3, w2);
-
-                        let mut a2 = mla(bv, p2, w0);
-                        a2 = mla(a2, p3, w1);
-                        a2 = mla(a2, p4, w2);
-
-                        let mut a3 = mla(bv, p3, w0);
-                        a3 = mla(a3, p4, w1);
-                        a3 = mla(a3, p5, w2);
-
-                        let p0 = vld1q_f32(r1_base.add(base));
-                        let p1 = vld1q_f32(r1_base.add(base + channels));
-                        let p2 = vld1q_f32(r1_base.add(base + 2 * channels));
-                        let p3 = vld1q_f32(r1_base.add(base + 3 * channels));
-                        let p4 = vld1q_f32(r1_base.add(base + 4 * channels));
-                        let p5 = vld1q_f32(r1_base.add(base + 5 * channels));
-
-                        a0 = mla(a0, p0, w3);
-                        a0 = mla(a0, p1, w4);
-                        a0 = mla(a0, p2, w5);
-
-                        a1 = mla(a1, p1, w3);
-                        a1 = mla(a1, p2, w4);
-                        a1 = mla(a1, p3, w5);
-
-                        a2 = mla(a2, p2, w3);
-                        a2 = mla(a2, p3, w4);
-                        a2 = mla(a2, p4, w5);
-
-                        a3 = mla(a3, p3, w3);
-                        a3 = mla(a3, p4, w4);
-                        a3 = mla(a3, p5, w5);
-
-                        let p0 = vld1q_f32(r2_base.add(base));
-                        let p1 = vld1q_f32(r2_base.add(base + channels));
-                        let p2 = vld1q_f32(r2_base.add(base + 2 * channels));
-                        let p3 = vld1q_f32(r2_base.add(base + 3 * channels));
-                        let p4 = vld1q_f32(r2_base.add(base + 4 * channels));
-                        let p5 = vld1q_f32(r2_base.add(base + 5 * channels));
-
-                        a0 = mla(a0, p0, w6);
-                        a0 = mla(a0, p1, w7);
-                        a0 = mla(a0, p2, w8);
-
-                        a1 = mla(a1, p1, w6);
-                        a1 = mla(a1, p2, w7);
-                        a1 = mla(a1, p3, w8);
-
-                        a2 = mla(a2, p2, w6);
-                        a2 = mla(a2, p3, w7);
-                        a2 = mla(a2, p4, w8);
-
-                        a3 = mla(a3, p3, w6);
-                        a3 = mla(a3, p4, w7);
-                        a3 = mla(a3, p5, w8);
-
-                        let op = row_out.add(x * channels + off);
-                        vst1q_f32(op, a0);
-                        vst1q_f32(op.add(channels), a1);
-                        vst1q_f32(op.add(2 * channels), a2);
-                        vst1q_f32(op.add(3 * channels), a3);
-                    }
-                    x += 4;
-                }
-                while x < right_edge {
-                    unsafe {
-                        let base = (x - 1) * channels + off;
-                        let mut a = mla(bv, vld1q_f32(r0_base.add(base)), w0);
-                        a = mla(a, vld1q_f32(r0_base.add(base + channels)), w1);
-                        a = vaddq_f32(
-                            a,
-                            vmulq_f32(vld1q_f32(r0_base.add(base + 2 * channels)), w2),
-                        );
-                        a = mla(a, vld1q_f32(r1_base.add(base)), w3);
-                        a = mla(a, vld1q_f32(r1_base.add(base + channels)), w4);
-                        a = vaddq_f32(
-                            a,
-                            vmulq_f32(vld1q_f32(r1_base.add(base + 2 * channels)), w5),
-                        );
-                        a = mla(a, vld1q_f32(r2_base.add(base)), w6);
-                        a = mla(a, vld1q_f32(r2_base.add(base + channels)), w7);
-                        a = vaddq_f32(
-                            a,
-                            vmulq_f32(vld1q_f32(r2_base.add(base + 2 * channels)), w8),
-                        );
-                        vst1q_f32(row_out.add(x * channels + off), a);
-                    }
-                    x += 1;
-                }
-            }
-
-            let right_out = unsafe { row_out.add(right_edge * channels) };
-            unsafe {
-                depthwise_pixel(
-                    in_base,
-                    w_base,
-                    &bias_v,
-                    side,
-                    [y - 1, y, y + 1],
-                    reflect(right_edge),
-                    right_out,
-                );
-            }
-        }
-
-        // Bottom row.
-        let ys = reflect(side - 1);
-        let row_out = unsafe { out_base.add((side - 1) * row_stride) };
-        for x in 0..side {
-            let out_ptr = unsafe { row_out.add(x * channels) };
-            unsafe { depthwise_pixel(in_base, w_base, &bias_v, side, ys, reflect(x), out_ptr) };
         }
     }
 }
@@ -2331,10 +1960,10 @@ mod avx2 {
                         let mut acc = [[_mm256_setzero_ps(); OUT_VECS]; PIXELS];
                         for c in 0..inputs {
                             let wp = w_base.add(c * outputs);
-                            // `OUT_VECS = 3, PIXELS = 4` fills all sixteen
-                            // registers: 12 sums, 3 weights and 1 input.
                             // Loading each value once keeps the loop bound by
-                            // its multiplies instead of its loads.
+                            // its multiplies instead of its loads.  All of it
+                            // has to stay below sixteen registers: one spilled
+                            // sum costs more than a smaller step.
                             let w: [__m256; OUT_VECS] =
                                 std::array::from_fn(|g| _mm256_loadu_ps(wp.add(g * 8)));
                             for (px, row) in acc.iter_mut().enumerate() {
@@ -2351,10 +1980,9 @@ mod avx2 {
                             for (g, a) in row.into_iter().enumerate() {
                                 let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
                                 let sum = _mm256_add_ps(a, b);
-                                // Matches scalar `if value < 0.0 { 0.0 } else { value }`
-                                // bit for bit, including -0.0 and NaN.
-                                let mask = _mm256_cmp_ps::<_CMP_LT_OQ>(sum, zero);
-                                let relu = _mm256_blendv_ps(sum, zero, mask);
+                                // `max` keeps its second operand on ties and NaN, as
+                                // the scalar `if value < 0.0 { 0.0 } else { value }`.
+                                let relu = _mm256_max_ps(zero, sum);
                                 let result = if RESIDUAL {
                                     let sk = _mm256_loadu_ps(sp.add(g * 8));
                                     let sc = _mm256_loadu_ps(scale.as_ptr().add(g * 8));
@@ -2385,8 +2013,7 @@ mod avx2 {
                         for (g, a) in acc.into_iter().enumerate() {
                             let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
                             let sum = _mm256_add_ps(a, b);
-                            let mask = _mm256_cmp_ps::<_CMP_LT_OQ>(sum, zero);
-                            let relu = _mm256_blendv_ps(sum, zero, mask);
+                            let relu = _mm256_max_ps(zero, sum);
                             let result = if RESIDUAL {
                                 let sk = _mm256_loadu_ps(sp.add(g * 8));
                                 let sc = _mm256_loadu_ps(scale.as_ptr().add(g * 8));
@@ -2586,210 +2213,6 @@ mod avx2 {
     });
     #[cfg(feature = "fma")]
     define_depthwise_reflect_3rows!(depthwise_reflect_3rows_fma, "avx2,fma", |acc, a, b| {
-        _mm256_fmadd_ps(a, b, acc)
-    });
-
-    macro_rules! define_depthwise_reflect {
-        ($name:ident, $features:literal, $mla:expr) => {
-            /// 3x3 depthwise convolution with reflected edges, splitting the
-            /// interior from the 1-pixel border.
-            ///
-            /// Interior pixels are processed 4 horizontally at a time per
-            /// 8-channel vector so the 9 kernel weights stay in registers
-            /// across the row and each horizontal neighbor load is reused.
-            ///
-            /// # Safety
-            ///
-            /// Caller guarantees the required x86 features, `side >= 2`,
-            /// `weight.len() == 9 * VECS * 8`, `bias.len() == VECS * 8`, and
-            /// `input.len() == out.len() == side * side * VECS * 8`.
-            #[cfg(test)]
-            #[target_feature(enable = $features)]
-            pub(super) unsafe fn $name<const VECS: usize>(
-                input: &[f32],
-                side: usize,
-                weight: &[f32],
-                bias: &[f32],
-                out: &mut [f32],
-            ) {
-                unsafe {
-                    let channels = VECS * 8;
-                    let zero = _mm256_setzero_ps();
-                    let mla = $mla;
-                    let mut bias_v = [zero; VECS];
-                    for (g, bv) in bias_v.iter_mut().enumerate() {
-                        *bv = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
-                    }
-                    let in_base = input.as_ptr();
-                    let w_base = weight.as_ptr();
-                    let out_base = out.as_mut_ptr();
-                    let row_stride = side * channels;
-
-                    let reflect = |at: usize| -> [usize; 3] {
-                        let before = if at == 0 { 1 } else { at - 1 };
-                        let after = if at + 1 == side { side - 2 } else { at + 1 };
-                        [before, at, after]
-                    };
-
-                    let pixel = |ys: [usize; 3], xs: [usize; 3], out_ptr: *mut f32| {
-                        let mut acc = bias_v;
-                        let mut k = 0usize;
-                        for y in ys {
-                            let row = y * side;
-                            for x in xs {
-                                let p_ptr = in_base.add((row + x) * channels);
-                                let kw_ptr = w_base.add(k * channels);
-                                for (g, a) in acc.iter_mut().enumerate() {
-                                    let val = _mm256_loadu_ps(p_ptr.add(g * 8));
-                                    let wt = _mm256_loadu_ps(kw_ptr.add(g * 8));
-                                    *a = mla(*a, val, wt);
-                                }
-                                k += 1;
-                            }
-                        }
-                        for (g, a) in acc.into_iter().enumerate() {
-                            _mm256_storeu_ps(out_ptr.add(g * 8), a);
-                        }
-                    };
-
-                    // Top row.
-                    let ys = reflect(0);
-                    for x in 0..side {
-                        pixel(ys, reflect(x), out_base.add(x * channels));
-                    }
-
-                    // Interior rows: left border, 4px sliding-window interior, right border.
-                    for y in 1..side - 1 {
-                        let row_out = out_base.add(y * row_stride);
-                        pixel([y - 1, y, y + 1], reflect(0), row_out);
-
-                        let r0_base = in_base.add((y - 1) * row_stride);
-                        let r1_base = in_base.add(y * row_stride);
-                        let r2_base = in_base.add((y + 1) * row_stride);
-                        let right_edge = side - 1;
-
-                        for (g, &bv) in bias_v.iter().enumerate() {
-                            let off = g * 8;
-                            let w0 = _mm256_loadu_ps(w_base.add(off));
-                            let w1 = _mm256_loadu_ps(w_base.add(channels + off));
-                            let w2 = _mm256_loadu_ps(w_base.add(2 * channels + off));
-                            let w3 = _mm256_loadu_ps(w_base.add(3 * channels + off));
-                            let w4 = _mm256_loadu_ps(w_base.add(4 * channels + off));
-                            let w5 = _mm256_loadu_ps(w_base.add(5 * channels + off));
-                            let w6 = _mm256_loadu_ps(w_base.add(6 * channels + off));
-                            let w7 = _mm256_loadu_ps(w_base.add(7 * channels + off));
-                            let w8 = _mm256_loadu_ps(w_base.add(8 * channels + off));
-
-                            let mut x = 1usize;
-                            while x + 4 <= right_edge {
-                                // Stream one pixel load at a time so live
-                                // registers stay at 9w + 1b + 4acc + 1p = 15/16
-                                // (zero stack spills on AVX2).
-                                let base = (x - 1) * channels + off;
-
-                                let p = _mm256_loadu_ps(r0_base.add(base));
-                                let mut a0 = mla(bv, p, w0);
-                                let p = _mm256_loadu_ps(r0_base.add(base + channels));
-                                a0 = mla(a0, p, w1);
-                                let mut a1 = mla(bv, p, w0);
-                                let p = _mm256_loadu_ps(r0_base.add(base + 2 * channels));
-                                a0 = mla(a0, p, w2);
-                                a1 = mla(a1, p, w1);
-                                let mut a2 = mla(bv, p, w0);
-                                let p = _mm256_loadu_ps(r0_base.add(base + 3 * channels));
-                                a1 = mla(a1, p, w2);
-                                a2 = mla(a2, p, w1);
-                                let mut a3 = mla(bv, p, w0);
-                                let p = _mm256_loadu_ps(r0_base.add(base + 4 * channels));
-                                a2 = mla(a2, p, w2);
-                                a3 = mla(a3, p, w1);
-                                let p = _mm256_loadu_ps(r0_base.add(base + 5 * channels));
-                                a3 = mla(a3, p, w2);
-
-                                let p = _mm256_loadu_ps(r1_base.add(base));
-                                a0 = mla(a0, p, w3);
-                                let p = _mm256_loadu_ps(r1_base.add(base + channels));
-                                a0 = mla(a0, p, w4);
-                                a1 = mla(a1, p, w3);
-                                let p = _mm256_loadu_ps(r1_base.add(base + 2 * channels));
-                                a0 = mla(a0, p, w5);
-                                a1 = mla(a1, p, w4);
-                                a2 = mla(a2, p, w3);
-                                let p = _mm256_loadu_ps(r1_base.add(base + 3 * channels));
-                                a1 = mla(a1, p, w5);
-                                a2 = mla(a2, p, w4);
-                                a3 = mla(a3, p, w3);
-                                let p = _mm256_loadu_ps(r1_base.add(base + 4 * channels));
-                                a2 = mla(a2, p, w5);
-                                a3 = mla(a3, p, w4);
-                                let p = _mm256_loadu_ps(r1_base.add(base + 5 * channels));
-                                a3 = mla(a3, p, w5);
-
-                                let p = _mm256_loadu_ps(r2_base.add(base));
-                                a0 = mla(a0, p, w6);
-                                let p = _mm256_loadu_ps(r2_base.add(base + channels));
-                                a0 = mla(a0, p, w7);
-                                a1 = mla(a1, p, w6);
-                                let p = _mm256_loadu_ps(r2_base.add(base + 2 * channels));
-                                a0 = mla(a0, p, w8);
-                                a1 = mla(a1, p, w7);
-                                a2 = mla(a2, p, w6);
-                                let p = _mm256_loadu_ps(r2_base.add(base + 3 * channels));
-                                a1 = mla(a1, p, w8);
-                                a2 = mla(a2, p, w7);
-                                a3 = mla(a3, p, w6);
-                                let p = _mm256_loadu_ps(r2_base.add(base + 4 * channels));
-                                a2 = mla(a2, p, w8);
-                                a3 = mla(a3, p, w7);
-                                let p = _mm256_loadu_ps(r2_base.add(base + 5 * channels));
-                                a3 = mla(a3, p, w8);
-
-                                let op = row_out.add(x * channels + off);
-                                _mm256_storeu_ps(op, a0);
-                                _mm256_storeu_ps(op.add(channels), a1);
-                                _mm256_storeu_ps(op.add(2 * channels), a2);
-                                _mm256_storeu_ps(op.add(3 * channels), a3);
-                                x += 4;
-                            }
-                            while x < right_edge {
-                                let base = (x - 1) * channels + off;
-                                let mut a = mla(bv, _mm256_loadu_ps(r0_base.add(base)), w0);
-                                a = mla(a, _mm256_loadu_ps(r0_base.add(base + channels)), w1);
-                                a = mla(a, _mm256_loadu_ps(r0_base.add(base + 2 * channels)), w2);
-                                a = mla(a, _mm256_loadu_ps(r1_base.add(base)), w3);
-                                a = mla(a, _mm256_loadu_ps(r1_base.add(base + channels)), w4);
-                                a = mla(a, _mm256_loadu_ps(r1_base.add(base + 2 * channels)), w5);
-                                a = mla(a, _mm256_loadu_ps(r2_base.add(base)), w6);
-                                a = mla(a, _mm256_loadu_ps(r2_base.add(base + channels)), w7);
-                                a = mla(a, _mm256_loadu_ps(r2_base.add(base + 2 * channels)), w8);
-                                _mm256_storeu_ps(row_out.add(x * channels + off), a);
-                                x += 1;
-                            }
-                        }
-
-                        pixel(
-                            [y - 1, y, y + 1],
-                            reflect(right_edge),
-                            row_out.add(right_edge * channels),
-                        );
-                    }
-
-                    // Bottom row.
-                    let ys = reflect(side - 1);
-                    let row_out = out_base.add((side - 1) * row_stride);
-                    for x in 0..side {
-                        pixel(ys, reflect(x), row_out.add(x * channels));
-                    }
-                }
-            }
-        };
-    }
-
-    define_depthwise_reflect!(depthwise_reflect, "avx2", |acc, a, b| {
-        _mm256_add_ps(acc, _mm256_mul_ps(a, b))
-    });
-    #[cfg(feature = "fma")]
-    define_depthwise_reflect!(depthwise_reflect_fma, "avx2,fma", |acc, a, b| {
         _mm256_fmadd_ps(a, b, acc)
     });
 
@@ -3096,32 +2519,16 @@ mod tests {
                 let x = rng.vec(side * side * channels);
                 let w = rng.vec(9 * channels);
                 let b = rng.vec(channels);
-                let mut want = vec![0.0; side * side * channels];
-                let mut got = vec![0.0; side * side * channels];
-                depthwise_reflect_scalar(&x, side, &w, &b, &mut want);
-                depthwise_reflect(&x, side, &w, &b, &mut got);
-                for i in 0..want.len() {
-                    assert_match(
-                        got[i],
-                        want[i],
-                        &format!("depthwise c={channels} side={side} idx={i}"),
-                    );
-                }
+                let mut want_row = vec![0.0; side * channels];
                 let mut got_row = vec![0.0; side * channels];
                 let row_len = side * channels;
                 for y in 0..side {
                     let top_y = if y == 0 { 1 } else { y - 1 };
                     let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
-                    depthwise_reflect_3rows(
-                        &x[top_y * row_len..(top_y + 1) * row_len],
-                        &x[y * row_len..(y + 1) * row_len],
-                        &x[bot_y * row_len..(bot_y + 1) * row_len],
-                        side,
-                        &w,
-                        &b,
-                        &mut got_row,
-                    );
-                    let want_row = &want[y * row_len..(y + 1) * row_len];
+                    let rows = [top_y, y, bot_y].map(|y| &x[y * row_len..(y + 1) * row_len]);
+                    let [top, mid, bot] = rows;
+                    depthwise_reflect_3rows(top, mid, bot, side, &w, &b, &mut got_row);
+                    depthwise_reflect_3rows_scalar(top, mid, bot, side, &w, &b, &mut want_row);
                     for i in 0..want_row.len() {
                         assert_match(
                             got_row[i],
