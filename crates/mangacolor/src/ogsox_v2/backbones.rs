@@ -660,7 +660,7 @@ impl ResBlock {
 fn stream_blocks<const C: usize>(
     blocks: &[ResBlock],
     side: usize,
-    rings: &mut [Vec<f32>],
+    rings: &mut [AlignedFloats],
     dw_row: &mut [f32],
     mode: Mode,
     known: Range<usize>,
@@ -695,7 +695,7 @@ fn needless(known: &Range<usize>, y: usize, later: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn advance<const C: usize>(
     blocks: &[ResBlock],
-    rings: &mut [Vec<f32>],
+    rings: &mut [AlignedFloats],
     repeats: &mut [[u64; 3]],
     dw_row: &mut [f32],
     mode: Mode,
@@ -869,13 +869,47 @@ impl Projection {
 /// A row of three channel differences per block, with a block either side.
 const D_ROW: usize = (TILE_BLOCKS + 2) * 3;
 
+/// Floats that start where an AVX2 vector may, so that no load of one crosses
+/// two cache lines.
+struct AlignedFloats {
+    /// Never grows, as that could move it.
+    data: Vec<f32>,
+    start: usize,
+}
+
+impl AlignedFloats {
+    fn zeros(len: usize) -> Self {
+        // Aligned buffers were slower on Apple's cores.
+        let align = if cfg!(target_arch = "x86_64") { 32 } else { 4 };
+        let mut data = vec![0.0; len + align / 4 - 1];
+        // Any offset is correct, only slower, should it not find one.
+        let start = data.as_ptr().align_offset(align).min(data.len() - len);
+        data.truncate(start + len);
+        Self { data, start }
+    }
+}
+
+impl std::ops::Deref for AlignedFloats {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        &self.data[self.start..]
+    }
+}
+
+impl std::ops::DerefMut for AlignedFloats {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.data[self.start..]
+    }
+}
+
 /// Buffers for one tile, reused over a page.
 pub(super) struct Scratch {
     /// Pooled maps, the only ones that are ever whole.
-    maps: [Vec<f32>; 2],
+    maps: [AlignedFloats; 2],
     /// See [`stream_blocks`]; `turbo` chains the most blocks, three.
-    rings: [Vec<f32>; 4],
-    dw_row: Vec<f32>,
+    rings: [AlignedFloats; 4],
+    dw_row: AlignedFloats,
     /// Channel differences of a tile's blocks inside a border of zeros.
     d: Vec<i32>,
     high_pass: Vec<i32>,
@@ -886,9 +920,9 @@ impl Scratch {
         // No row is longer than `turbo`'s, 64 blocks of 24 channels.
         const LONGEST_ROW: usize = TILE_BLOCKS * 24;
         Self {
-            maps: [vec![0.0; 1024 * 16], vec![0.0; 256 * 24]],
-            rings: std::array::from_fn(|_| vec![0.0; 3 * LONGEST_ROW]),
-            dw_row: vec![0.0; LONGEST_ROW],
+            maps: [1024 * 16, 256 * 24].map(AlignedFloats::zeros),
+            rings: std::array::from_fn(|_| AlignedFloats::zeros(3 * LONGEST_ROW)),
+            dw_row: AlignedFloats::zeros(LONGEST_ROW),
             d: vec![0; (TILE_BLOCKS + 2) * D_ROW],
             high_pass: vec![0; TILE_CELLS * 3],
         }
@@ -1257,7 +1291,7 @@ impl Stage {
         &self,
         side: usize,
         fill: impl FnMut(usize, &mut [f32]) -> u64,
-        rings: &mut [Vec<f32>],
+        rings: &mut [AlignedFloats],
         dw_row: &mut [f32],
         mode: Mode,
         mut pooled: Option<&mut [f32]>,
@@ -1858,6 +1892,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aligned_floats_have_the_length_asked_for() {
+        for len in [1, 7, 24, 6144] {
+            let floats = AlignedFloats::zeros(len);
+            assert_eq!(floats.len(), len);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(floats.as_ptr().align_offset(32), 0);
+        }
+    }
+
+    #[test]
     fn sums_over_a_tile_do_not_drift() {
         let row = [0.1f32; TILE_BLOCKS * 16];
         let (mut max, mut sum) = ([f32::NEG_INFINITY; 16], [0.0; 16]);
@@ -1938,8 +1982,9 @@ mod tests {
                 let start = |x: usize, y: usize| (x + y / 5) / run;
                 let palette = floats(80 * C);
                 let run_blocks = |tell: bool| {
-                    let mut rings: [Vec<f32>; 3] =
-                        std::array::from_fn(|_| vec![f32::NAN; 3 * side * C]);
+                    let mut rings: [AlignedFloats; 3] =
+                        std::array::from_fn(|_| AlignedFloats::zeros(3 * side * C));
+                    rings.iter_mut().for_each(|ring| ring.fill(f32::NAN));
                     let mut out = Vec::new();
                     stream_blocks::<C>(
                         &blocks,
