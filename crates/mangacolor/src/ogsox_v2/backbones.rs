@@ -235,7 +235,8 @@ pub(super) struct Moments {
     /// Mean of `max_d - min_d`.
     range_d: [f32; 3],
     /// Per row, a bit for each block the same as the one to its left.  The
-    /// networks need not compute such a column again.
+    /// networks need not compute such a column again.  [`Self::new`] compares
+    /// facts, which is all `turbo` reads.
     repeats: [u64; TILE_BLOCKS],
 }
 
@@ -277,11 +278,27 @@ impl Moments {
             var_d: std::array::from_fn(|i| variance(i + 3)),
             repeats: tile.each_ref().map(|row| {
                 (1..TILE_BLOCKS)
-                    .filter(|&x| row.repeats_left(x))
+                    .filter(|&x| row.facts[x] == row.facts[x - 1])
                     .fold(0, |bits, x| bits | 1 << x)
             }),
             range_d: ranges.map(|sum| sum as f32 * (INV_255 * CELL_WEIGHT)),
         }
+    }
+
+    /// Drop the repeats that `avx8` or `struct_v2` can tell apart.  Their
+    /// inputs must be filled in, which the integer-only pass does not do.
+    pub(super) fn for_every_backbone(mut self, tile: &Tile<'_>) -> Self {
+        for (repeats, row) in self.repeats.iter_mut().zip(tile) {
+            let mut left = *repeats;
+            while left != 0 {
+                let x = left.trailing_zeros() as usize;
+                if !row.repeats_left(x) {
+                    *repeats &= !(1 << x);
+                }
+                left &= left - 1;
+            }
+        }
+        self
     }
 }
 
@@ -1865,6 +1882,21 @@ mod tests {
         let row = blocks.row(0);
         let fresh: Vec<_> = (1..TILE_BLOCKS).filter(|&x| !row.repeats_left(x)).collect();
         assert_eq!(fresh, [2, 3, 5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn moments_from_facts_are_checked_before_the_other_backbones_use_them() {
+        let mut blocks = Blocks::default();
+        blocks.resize(TILE_CELLS);
+        let stale = std::array::from_fn(|y| blocks.row(y * TILE_BLOCKS));
+        let moments = Moments::new(&stale);
+        // The full pass finds that block 5 of the first row differs after all.
+        blocks.avx8[5][3] = 1.0;
+        let tile = std::array::from_fn(|y| blocks.row(y * TILE_BLOCKS));
+        let checked = moments.for_every_backbone(&tile);
+        assert_eq!(moments.repeats[0], !1);
+        assert_eq!(checked.repeats[0], !1 & !(0b11 << 5));
+        assert_eq!(checked.repeats[1], !1);
     }
 
     /// Two chained blocks over a map with runs of equal columns must not depend

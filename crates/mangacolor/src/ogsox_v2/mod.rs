@@ -1200,7 +1200,10 @@ fn tile_vector_with_moments(
     scratch: &mut Scratch,
 ) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
-    let moments = moments.copied().unwrap_or_else(|| Moments::new(tile));
+    let moments = moments
+        .copied()
+        .unwrap_or_else(|| Moments::new(tile))
+        .for_every_backbone(tile);
     // `struct_v2` last: its buffers push the tile out of the L2 cache.
     model
         .avx8
