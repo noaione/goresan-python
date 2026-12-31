@@ -800,6 +800,20 @@ pub(super) fn max_sum_row(row: &[f32], max: &mut [f32], sum: &mut [f32]) {
             }
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: slice lengths were checked above and NEON is part of the
+        // aarch64 baseline.
+        unsafe {
+            match channels {
+                16 => return neon::max_sum_row::<4>(row, max, sum),
+                24 => return neon::max_sum_row::<6>(row, max, sum),
+                32 => return neon::max_sum_row::<8>(row, max, sum),
+                48 => return neon::max_sum_row::<12>(row, max, sum),
+                _ => {}
+            }
+        }
+    }
     for pixel in row.chunks_exact(channels) {
         for c in 0..channels {
             max[c] = max[c].max(pixel[c]);
@@ -1460,6 +1474,38 @@ mod neon {
                         vst1q_f32(op.add(g * 4), result);
                     }
                 }
+            }
+        }
+    }
+
+    /// Update per-channel `max` and running `sum` over a row in ascending order.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `max.len() == sum.len() == VECS * 4`, and `row.len()`
+    /// is a multiple of `VECS * 4`.
+    pub(super) unsafe fn max_sum_row<const VECS: usize>(
+        row: &[f32],
+        max: &mut [f32],
+        sum: &mut [f32],
+    ) {
+        // SAFETY: the caller guarantees the lengths.
+        unsafe {
+            let load = |from: *const f32| -> [float32x4_t; VECS] {
+                std::array::from_fn(|g| vld1q_f32(from.add(g * 4)))
+            };
+            let (mut max_v, mut sum_v) = (load(max.as_ptr()), load(sum.as_ptr()));
+            for pixel in row.chunks_exact(VECS * 4) {
+                let values = load(pixel.as_ptr());
+                for g in 0..VECS {
+                    // Ignores NaN, like `f32::max`.
+                    max_v[g] = vmaxnmq_f32(max_v[g], values[g]);
+                    sum_v[g] = vaddq_f32(sum_v[g], values[g]);
+                }
+            }
+            for g in 0..VECS {
+                vst1q_f32(max.as_mut_ptr().add(g * 4), max_v[g]);
+                vst1q_f32(sum.as_mut_ptr().add(g * 4), sum_v[g]);
             }
         }
     }
@@ -2741,6 +2787,23 @@ mod tests {
                     assert_match(got[i], want[i], &label);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn max_sum_row_matches_scalar_bit_for_bit() {
+        let mut rng = Stream(0x2468_ace0_1357_9bdf);
+        for channels in [16usize, 24, 32, 48] {
+            let row = rng.vec(7 * channels);
+            let (mut max, mut sum) = (rng.vec(channels), rng.vec(channels));
+            let (mut want_max, mut want_sum) = (max.clone(), sum.clone());
+            for (i, &value) in row.iter().enumerate() {
+                want_max[i % channels] = want_max[i % channels].max(value);
+                want_sum[i % channels] += value;
+            }
+            max_sum_row(&row, &mut max, &mut sum);
+            assert_eq!(max, want_max, "c={channels}");
+            assert_eq!(sum, want_sum, "c={channels}");
         }
     }
 
