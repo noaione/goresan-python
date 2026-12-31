@@ -2,7 +2,8 @@ use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
 use super::super::backbones::{
-    BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock, TILE_BLOCKS,
+    BlockRowMut, Facts, HIGH_PASS_UNIT, INV_255, INV_4080, LUMA, SOFT_CLAMP, Stem, StemBlock,
+    TILE_BLOCKS,
 };
 use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
 use super::{
@@ -1115,48 +1116,63 @@ pub(super) unsafe fn max_sum_row<const VECS: usize>(row: &[f32], max: &mut [f32]
     }
 }
 
-/// Vectorized `limit * (d * inv_mhp) / (|d * inv_mhp| + limit)` across a
-/// row of 3-channel differences (24 floats = 8 triples per step).
+/// See [`super::struct_inputs_row`].
 ///
 /// # Safety
 ///
-/// Caller guarantees AVX2 and `d.len() == out.len()`.
+/// Caller guarantees AVX2, and per block in `facts` one entry in `struct_max`,
+/// three in `d` and `high_pass` and 29 in `out`, for at most 64 blocks.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn soft_clamp_row(
-    d: &[[f32; 3]],
-    [m0, m1, m2]: [f32; 3],
-    limit: f32,
-    out: &mut [[f32; 3]],
+pub(super) unsafe fn struct_inputs_row(
+    facts: &[Facts],
+    struct_max: &[[f32; 8]],
+    d: &[i32],
+    high_pass: &[i32],
+    [i0, i1, i2]: [f32; 3],
+    repeats: u64,
+    out: &mut [f32],
 ) {
-    let count = d.len() * 3;
-    let src = d.as_ptr() as *const f32;
-    let dst = out.as_mut_ptr() as *mut f32;
-    let lim_v = _mm256_set1_ps(limit);
-    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
-    let k0 = _mm256_setr_ps(m0, m1, m2, m0, m1, m2, m0, m1);
-    let k1 = _mm256_setr_ps(m2, m0, m1, m2, m0, m1, m2, m0);
-    let k2 = _mm256_setr_ps(m1, m2, m0, m1, m2, m0, m1, m2);
-    let ks = [k0, k1, k2];
-
-    let mut i = 0usize;
-    while i + 24 <= count {
-        for (j, &k) in ks.iter().enumerate() {
-            unsafe {
-                let v = _mm256_mul_ps(_mm256_loadu_ps(src.add(i + j * 8)), k);
-                let denom = _mm256_add_ps(_mm256_and_ps(v, abs_mask), lim_v);
-                let res = _mm256_div_ps(_mm256_mul_ps(lim_v, v), denom);
-                _mm256_storeu_ps(dst.add(i + j * 8), res);
-            }
-        }
-        i += 24;
-    }
-    while i < count {
-        let m = [m0, m1, m2][i % 3];
+    let three = _mm_setr_epi32(-1, -1, -1, 0);
+    let (sum, value) = (INV_4080, INV_255);
+    let units = _mm256_setr_ps(sum, sum, sum, value, value, value, value, value);
+    let inv_deviation = _mm_setr_ps(i0, i1, i2, 0.0);
+    let limit = _mm_set1_ps(SOFT_CLAMP);
+    let sign = _mm_set1_ps(-0.0);
+    let mut columns = Columns::new(facts.len(), repeats);
+    while let Some([x]) = columns.next::<1>() {
+        let small = facts[x].small.as_flattened();
+        // SAFETY: twelve values are readable, the mask keeps the other loads
+        // inside their triple, and every store ends at or before the 29th
+        // value and overwrites what the one before it had to spare.
         unsafe {
-            let v = *src.add(i) * m;
-            *dst.add(i) = limit * v / (v.abs() + limit);
+            let triple =
+                |from: &[i32]| _mm_cvtepi32_ps(_mm_maskload_epi32(from.as_ptr().add(x * 3), three));
+            let first = _mm256_cvtepi16_epi32(_mm_loadu_si128(small.as_ptr().cast()));
+            let first = _mm256_mul_ps(_mm256_cvtepi32_ps(first), units);
+            let last = _mm_cvtepi16_epi32(_mm_loadl_epi64(small.as_ptr().add(8).cast()));
+            let last = _mm_mul_ps(_mm_cvtepi32_ps(last), _mm_set1_ps(value));
+
+            let parts = _mm256_castps256_ps128(first);
+            let parts = _mm_mul_ps(parts, _mm_setr_ps(LUMA[0], LUMA[1], LUMA[2], 0.0));
+            let luma = _mm_add_ss(parts, _mm_shuffle_ps::<1>(parts, parts));
+            let luma = _mm_add_ss(luma, _mm_shuffle_ps::<2>(parts, parts));
+
+            let d = _mm_mul_ps(triple(d), _mm_set1_ps(sum));
+            let ratio = _mm_mul_ps(d, inv_deviation);
+            let clamped = _mm_div_ps(
+                _mm_mul_ps(limit, ratio),
+                _mm_add_ps(_mm_andnot_ps(sign, ratio), limit),
+            );
+            let distance = _mm_mul_ps(triple(high_pass), _mm_set1_ps(HIGH_PASS_UNIT));
+
+            let out = out.as_mut_ptr().add(x * 29);
+            _mm256_storeu_ps(out, first);
+            _mm_storeu_ps(out.add(8), last);
+            _mm_storeu_ps(out.add(12), _mm_mul_ps(d, _mm_shuffle_ps::<0>(luma, luma)));
+            _mm_storeu_ps(out.add(15), distance);
+            _mm_storeu_ps(out.add(18), clamped);
+            _mm256_storeu_ps(out.add(21), _mm256_loadu_ps(struct_max[x].as_ptr()));
         }
-        i += 1;
     }
 }
 

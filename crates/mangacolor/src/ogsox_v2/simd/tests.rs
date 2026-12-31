@@ -968,3 +968,30 @@ fn tile_statistics_match_scalar() {
         super::moments_row_portable(&facts)
     );
 }
+
+#[test]
+fn struct_inputs_match_scalar_bit_for_bit() {
+    let mut rng = Stream(0x1656_67b1_9e37_79f9);
+    for round in 0..50 {
+        let facts = random_facts(&mut rng);
+        let struct_max: Vec<[f32; 8]> = (0..64)
+            .map(|_| std::array::from_fn(|_| rng.next()))
+            .collect();
+        let d: Vec<i32> = (0..192)
+            .map(|_| (rng.next() / 3.0 * 4080.0) as i32)
+            .collect();
+        let high_pass: Vec<i32> = d.iter().map(|d| d.abs() * 36).collect();
+        let inv_deviation = std::array::from_fn(|_| rng.next().abs() * 40.0);
+        let repeats = if round % 2 == 0 {
+            0
+        } else {
+            0b110_0000 | 1 << 63
+        };
+        // What no block writes has to stay.
+        let (mut got, mut want) = (vec![77.0; 64 * 29], vec![77.0; 64 * 29]);
+        let (f, s, d, h) = (&facts, &struct_max, &d, &high_pass);
+        super::struct_inputs_row(f, s, d, h, inv_deviation, repeats, &mut got);
+        super::struct_inputs_row_scalar(f, s, d, h, inv_deviation, repeats, &mut want);
+        assert_eq!(got, want, "round {round}");
+    }
+}

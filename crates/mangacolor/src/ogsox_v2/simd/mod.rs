@@ -23,7 +23,10 @@ pub(super) use quant::{
 
 use crate::math::{dense_transposed, relu_in_place};
 
-use super::backbones::{BlockRowMut, Facts, Stem, StemBlock, TILE_BLOCKS, VECTOR};
+use super::backbones::{
+    BlockRowMut, Facts, HIGH_PASS_UNIT, INV_4080, LUMA, SOFT_CLAMP, Stem, StemBlock, TILE_BLOCKS,
+    VECTOR, fresh, soft_clamp,
+};
 use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
 
 /// Empty skip/scale slices for the non-residual call shape.
@@ -1336,21 +1339,54 @@ pub(super) fn max_sum_row(row: &[f32], max: &mut [f32], sum: &mut [f32]) {
     }
 }
 
-/// Compute `limit * (d * inv_mhp) / (|d * inv_mhp| + limit)` for a row of
-/// 3-channel differences.
-pub(super) fn soft_clamp_row(d: &[[f32; 3]], inv_mhp: [f32; 3], limit: f32, out: &mut [[f32; 3]]) {
-    assert_eq!(d.len(), out.len());
+/// Fill the 29 Stage-1 inputs of `struct_v2` for the blocks not in `repeats`.
+/// `inv_deviation` scales the channel differences in `d` before their clamp.
+pub(super) fn struct_inputs_row(
+    facts: &[Facts],
+    struct_max: &[[f32; 8]],
+    d: &[i32],
+    high_pass: &[i32],
+    inv_deviation: [f32; 3],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let count = facts.len();
+    assert_eq!(struct_max.len(), count);
+    assert_eq!([d.len(), high_pass.len()], [count * 3; 2]);
+    assert_eq!(out.len(), count * 29);
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
-        // SAFETY: slice lengths were checked above and AVX2 was detected.
-        unsafe { avx2::soft_clamp_row(d, inv_mhp, limit, out) };
+        // SAFETY: AVX2 was detected and slice lengths were checked above.
+        unsafe {
+            avx2::struct_inputs_row(facts, struct_max, d, high_pass, inv_deviation, repeats, out);
+        }
         return;
     }
-    for (src, dst) in d.iter().zip(out.iter_mut()) {
+    struct_inputs_row_scalar(facts, struct_max, d, high_pass, inv_deviation, repeats, out);
+}
+
+fn struct_inputs_row_scalar(
+    facts: &[Facts],
+    struct_max: &[[f32; 8]],
+    d: &[i32],
+    high_pass: &[i32],
+    inv_deviation: [f32; 3],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let (d, high_pass) = (d.as_chunks::<3>().0, high_pass.as_chunks::<3>().0);
+    for x in fresh(repeats, facts.len()) {
+        let out = &mut out[x * 29..][..29];
+        let scaled = facts[x].scaled();
+        let luma = LUMA[0] * scaled[0] + LUMA[1] * scaled[1] + LUMA[2] * scaled[2];
+        out[..12].copy_from_slice(&scaled);
         for i in 0..3 {
-            let v = src[i] * inv_mhp[i];
-            dst[i] = limit * v / (v.abs() + limit);
+            let d = d[x][i] as f32 * INV_4080;
+            out[12 + i] = d * luma;
+            out[15 + i] = high_pass[x][i] as f32 * HIGH_PASS_UNIT;
+            out[18 + i] = soft_clamp(d * inv_deviation[i], SOFT_CLAMP);
         }
+        out[21..].copy_from_slice(&struct_max[x]);
     }
 }
 

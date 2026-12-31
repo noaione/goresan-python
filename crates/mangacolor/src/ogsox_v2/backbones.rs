@@ -105,7 +105,7 @@ impl Facts {
 
     /// `small` as `(mean_rgb, max_d, min_d, quarter_mid)` over unit pixels.
     #[inline]
-    fn scaled(&self) -> [f32; 12] {
+    pub(super) fn scaled(&self) -> [f32; 12] {
         let small = self.small.as_flattened();
         std::array::from_fn(|i| f32::from(small[i]) * if i < 3 { INV_4080 } else { INV_255 })
     }
@@ -505,7 +505,7 @@ fn emit_ring_ready(
 }
 
 /// The columns a set of [`Moments::repeats`] leaves to compute.
-fn fresh(repeats: u64, side: usize) -> impl Iterator<Item = usize> {
+pub(super) fn fresh(repeats: u64, side: usize) -> impl Iterator<Item = usize> {
     (0..side).filter(move |x| repeats >> x & 1 == 0)
 }
 
@@ -833,7 +833,7 @@ fn silu_in_place(values: &mut [f32]) {
     }
 }
 
-fn soft_clamp(value: f32, limit: f32) -> f32 {
+pub(super) fn soft_clamp(value: f32, limit: f32) -> f32 {
     limit * value / (value.abs() + limit)
 }
 
@@ -1571,7 +1571,11 @@ impl StructV2 {
 
 // How far each block sits from the mean of its 3x3 neighbourhood, which holds
 // 4, 6 or 9 blocks.  In units of a 36th, that is exact.
-const HIGH_PASS_UNIT: f32 = INV_4080 / 36.0;
+pub(super) const HIGH_PASS_UNIT: f32 = INV_4080 / 36.0;
+/// The graph's own BT.601 weights, unlike goresan's BT.709 luma.
+pub(super) const LUMA: [f32; 3] = [0.299, 0.587, 0.114];
+/// Limit of the channel differences over their deviation.
+pub(super) const SOFT_CLAMP: f32 = 15.0;
 
 /// Fill the channel differences and the high pass of a tile, and return the 12
 /// page-context features of `struct_v2`.
@@ -1668,26 +1672,18 @@ fn stem_input_row(
     repeats: u64,
     input: &mut [f32],
 ) {
-    let mut d_row = [[0.0f32; 3]; TILE_BLOCKS];
-    let mut clamped = [[0.0f32; 3]; TILE_BLOCKS];
     let d = &d[(y + 1) * D_ROW + 3..][..TILE_BLOCKS * 3];
-    for (out, &d) in d_row.as_flattened_mut().iter_mut().zip(d) {
-        *out = d as f32 * INV_4080;
-    }
-    let clamp_scale = std::array::from_fn(|i| 1.0 / (context[6 + i] + 0.008));
-    simd::soft_clamp_row(&d_row, clamp_scale, 15.0, &mut clamped);
-    let high_pass = high_pass[y * TILE_BLOCKS * 3..].as_chunks::<3>().0;
-    for x in fresh(repeats, TILE_BLOCKS) {
-        let input = &mut input[x * 29..][..29];
-        let scaled = row.facts[x].scaled();
-        // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
-        let luma = 0.299 * scaled[0] + 0.587 * scaled[1] + 0.114 * scaled[2];
-        input[..12].copy_from_slice(&scaled);
-        input[12..15].copy_from_slice(&d_row[x].map(|d| d * luma));
-        input[15..18].copy_from_slice(&high_pass[x].map(|v| v as f32 * HIGH_PASS_UNIT));
-        input[18..21].copy_from_slice(&clamped[x]);
-        input[21..29].copy_from_slice(&row.struct_max[x]);
-    }
+    let high_pass = &high_pass[y * TILE_BLOCKS * 3..][..TILE_BLOCKS * 3];
+    let inv_deviation = std::array::from_fn(|i| 1.0 / (context[6 + i] + 0.008));
+    simd::struct_inputs_row(
+        row.facts,
+        row.struct_max,
+        d,
+        high_pass,
+        inv_deviation,
+        repeats,
+        input,
+    );
 }
 
 #[derive(Debug, Clone)]
