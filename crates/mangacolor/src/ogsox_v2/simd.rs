@@ -1472,9 +1472,9 @@ mod neon {
                     let sp = skip_base.wrapping_add(at[px] * outputs);
                     for g in 0..OUT_VECS {
                         let sum = vaddq_f32(acc[px][g], bias_v[g]);
-                        // Matches scalar `if value < 0.0 { 0.0 } else { value }`
-                        // bit for bit, including -0.0 and NaN.
-                        let relu = vbslq_f32(vcltq_f32(sum, zero), zero, sum);
+                        // Keeps NaN, as the scalar `if value < 0.0 { 0.0 } else
+                        // { value }`, and `acc` starts at 0.0, so no sum is -0.0.
+                        let relu = vmaxq_f32(sum, zero);
                         let result = if RESIDUAL {
                             mla(vld1q_f32(sp.add(g * 4)), scale_v[g], relu)
                         } else {
