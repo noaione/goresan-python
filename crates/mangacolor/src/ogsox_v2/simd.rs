@@ -200,15 +200,52 @@ pub(super) fn is_low_chroma(
     is_low_chroma_scalar(pixels, channels, max_delta, max_stray)
 }
 
-/// `out = relu(conv1x1(input, weight, bias))` over `pixels` positions.
+/// The columns of a row still to compute, in ascending order.
+struct Columns(u64);
+
+impl Columns {
+    /// All of `count` columns but those in `repeats`.
+    fn new(count: usize, repeats: u64) -> Self {
+        assert!((1..=64).contains(&count));
+        Self(!repeats & (u64::MAX >> (64 - count)))
+    }
+
+    /// The next `N` columns.  The last ones may name a column again, which is
+    /// cheaper than a loop for the rest.
+    #[inline(always)]
+    fn next<const N: usize>(&mut self) -> Option<[usize; N]> {
+        if self.0 == 0 {
+            return None;
+        }
+        // Neighbours, the usual case, need no search for each.
+        let first = self.0.trailing_zeros() as usize;
+        let run = (1 << N) - 1;
+        if self.0 >> first & run == run {
+            self.0 &= !(run << first);
+            return Some(std::array::from_fn(|i| first + i));
+        }
+        let mut last = first;
+        Some(std::array::from_fn(|_| {
+            if self.0 != 0 {
+                last = self.0.trailing_zeros() as usize;
+                self.0 &= self.0 - 1;
+            }
+            last
+        }))
+    }
+}
+
+/// `out = relu(conv1x1(input, weight, bias))` over a row of at most 64 pixels.
 ///
-/// `weight` is stored transposed as `(inputs, outputs)`.
+/// `weight` is stored transposed as `(inputs, outputs)`.  Columns in `repeats`
+/// may be left as they were.
 pub(super) fn conv_relu(
     input: &[f32],
     weight: &[f32],
     outputs: usize,
     inputs: usize,
     bias: &[f32],
+    repeats: u64,
     out: &mut [f32],
 ) {
     assert_eq!(weight.len(), inputs * outputs);
@@ -229,8 +266,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -241,8 +278,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -253,8 +290,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -265,8 +302,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -292,8 +329,8 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            &[],
-                            &[],
+                            [&[]; 2],
+                            repeats,
                             out,
                         );
                         return;
@@ -303,8 +340,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -317,8 +354,8 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            &[],
-                            &[],
+                            [&[]; 2],
+                            repeats,
                             out,
                         );
                         return;
@@ -328,8 +365,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -342,8 +379,8 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            &[],
-                            &[],
+                            [&[]; 2],
+                            repeats,
                             out,
                         );
                         return;
@@ -353,8 +390,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -367,8 +404,8 @@ pub(super) fn conv_relu(
                             weight,
                             inputs,
                             bias,
-                            &[],
-                            &[],
+                            [&[]; 2],
+                            repeats,
                             out,
                         );
                         return;
@@ -378,8 +415,8 @@ pub(super) fn conv_relu(
                         weight,
                         inputs,
                         bias,
-                        &[],
-                        &[],
+                        [&[]; 2],
+                        repeats,
                         out,
                     );
                     return;
@@ -389,28 +426,29 @@ pub(super) fn conv_relu(
         }
     }
 
-    conv_relu_scalar(input, weight, outputs, inputs, bias, out);
+    conv_relu_scalar(input, weight, outputs, inputs, bias, repeats, out);
 }
 
-/// `out = skip + scale * relu(conv1x1(input, weight, bias))` over `pixels`.
+/// `out = skip + scale * relu(conv1x1(input, weight, bias))` over a row, as
+/// [`conv_relu`].
 ///
 /// Fuses the residual add/scale so the tensor is written once instead of
 /// making a second pass over `input` and `out`.
 pub(super) fn conv_relu_residual(
     input: &[f32],
     weight: &[f32],
-    inputs: usize,
     bias: &[f32],
     skip: &[f32],
     scale: &[f32],
+    repeats: u64,
     out: &mut [f32],
 ) {
     let channels = scale.len();
-    assert_eq!(weight.len(), inputs * channels);
+    assert_eq!(weight.len(), channels * channels);
     assert_eq!(bias.len(), channels);
     assert_eq!(skip.len(), out.len());
-    let count = input.len() / inputs;
-    assert_eq!(input.len(), count * inputs);
+    let count = input.len() / channels;
+    assert_eq!(input.len(), count * channels);
     assert_eq!(out.len(), count * channels);
 
     #[cfg(target_arch = "aarch64")]
@@ -421,25 +459,49 @@ pub(super) fn conv_relu_residual(
             match channels {
                 16 => {
                     neon::conv_relu_batched::<4, 4, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
                 24 => {
                     neon::conv_relu_batched::<6, 4, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
                 32 => {
                     neon::conv_relu_batched::<8, 2, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
                 48 => {
                     neon::conv_relu_batched::<12, 2, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
@@ -460,12 +522,24 @@ pub(super) fn conv_relu_residual(
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::conv_relu_batched_fma::<2, 4, true>(
-                            input, weight, inputs, bias, skip, scale, out,
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
                         );
                         return;
                     }
                     avx2::conv_relu_batched::<2, 4, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
@@ -473,12 +547,24 @@ pub(super) fn conv_relu_residual(
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::conv_relu_batched_fma::<3, 3, true>(
-                            input, weight, inputs, bias, skip, scale, out,
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
                         );
                         return;
                     }
                     avx2::conv_relu_batched::<3, 3, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
@@ -486,12 +572,24 @@ pub(super) fn conv_relu_residual(
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::conv_relu_batched_fma::<4, 2, true>(
-                            input, weight, inputs, bias, skip, scale, out,
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
                         );
                         return;
                     }
                     avx2::conv_relu_batched::<4, 2, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
@@ -499,12 +597,24 @@ pub(super) fn conv_relu_residual(
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::conv_relu_batched_fma::<6, 1, true>(
-                            input, weight, inputs, bias, skip, scale, out,
+                            input,
+                            weight,
+                            channels,
+                            bias,
+                            [skip, scale],
+                            repeats,
+                            out,
                         );
                         return;
                     }
                     avx2::conv_relu_batched::<6, 1, true>(
-                        input, weight, inputs, bias, skip, scale, out,
+                        input,
+                        weight,
+                        channels,
+                        bias,
+                        [skip, scale],
+                        repeats,
+                        out,
                     );
                     return;
                 }
@@ -513,7 +623,7 @@ pub(super) fn conv_relu_residual(
         }
     }
 
-    conv_relu_residual_scalar(input, weight, inputs, bias, skip, scale, out);
+    conv_relu_residual_scalar(input, weight, bias, skip, scale, repeats, out);
 }
 
 /// Per-channel maximum and mean over `data` when an AVX2 kernel covers `max.len()`.
@@ -569,23 +679,21 @@ pub(super) fn deviation(data: &[f32], mean: &[f32], out: &mut [f32]) -> bool {
 /// multi-block streaming pipelines (3-row L1d/L2 rings) share one kernel with
 /// zero full-tile intermediates.
 ///
-/// `weight` is stored as `(9, channels)`.
+/// `weight` is stored as `(9, channels)`.  Columns in `repeats` may be left as
+/// they were.
 pub(super) fn depthwise_reflect_3rows(
-    top: &[f32],
-    mid: &[f32],
-    bot: &[f32],
+    rows: [&[f32]; 3],
     side: usize,
     weight: &[f32],
     bias: &[f32],
+    repeats: u64,
     out: &mut [f32],
 ) {
     let channels = bias.len();
     let row_len = side * channels;
     assert!(side >= 2);
     assert_eq!(weight.len(), 9 * channels);
-    assert_eq!(top.len(), row_len);
-    assert_eq!(mid.len(), row_len);
-    assert_eq!(bot.len(), row_len);
+    assert!(rows.iter().all(|row| row.len() == row_len));
     assert_eq!(out.len(), row_len);
 
     #[cfg(target_arch = "x86_64")]
@@ -600,44 +708,44 @@ pub(super) fn depthwise_reflect_3rows(
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::depthwise_reflect_3rows_fma::<2>(
-                            top, mid, bot, side, weight, bias, out,
+                            rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<2>(top, mid, bot, side, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<2>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 24 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::depthwise_reflect_3rows_fma::<3>(
-                            top, mid, bot, side, weight, bias, out,
+                            rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<3>(top, mid, bot, side, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<3>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 32 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::depthwise_reflect_3rows_fma::<4>(
-                            top, mid, bot, side, weight, bias, out,
+                            rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<4>(top, mid, bot, side, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<4>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 48 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
                         avx2::depthwise_reflect_3rows_fma::<6>(
-                            top, mid, bot, side, weight, bias, out,
+                            rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<6>(top, mid, bot, side, weight, bias, out);
+                    avx2::depthwise_reflect_3rows::<6>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 _ => {}
@@ -652,19 +760,19 @@ pub(super) fn depthwise_reflect_3rows(
         unsafe {
             match channels {
                 16 => {
-                    neon::depthwise_reflect_3rows::<4>(top, mid, bot, side, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<4>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 24 => {
-                    neon::depthwise_reflect_3rows::<6>(top, mid, bot, side, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<6>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 32 => {
-                    neon::depthwise_reflect_3rows::<8>(top, mid, bot, side, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<8>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 48 => {
-                    neon::depthwise_reflect_3rows::<12>(top, mid, bot, side, weight, bias, out);
+                    neon::depthwise_reflect_3rows::<12>(rows, side, weight, bias, repeats, out);
                     return;
                 }
                 _ => {}
@@ -672,7 +780,7 @@ pub(super) fn depthwise_reflect_3rows(
         }
     }
 
-    depthwise_reflect_3rows_scalar(top, mid, bot, side, weight, bias, out);
+    depthwise_reflect_3rows_scalar(rows, side, weight, bias, repeats, out);
 }
 
 /// Update per-channel `max` and running `sum` over one row in ascending order.
@@ -764,47 +872,44 @@ fn conv_relu_scalar(
     outputs: usize,
     inputs: usize,
     bias: &[f32],
+    repeats: u64,
     out: &mut [f32],
 ) {
-    for (x, y) in input
-        .chunks_exact(inputs)
-        .zip(out.chunks_exact_mut(outputs))
-    {
-        dense_transposed(x, weight, outputs, inputs, bias, y);
-        relu_in_place(y);
+    let mut columns = Columns::new(out.len() / outputs, repeats);
+    while let Some([x]) = columns.next() {
+        let out = &mut out[x * outputs..][..outputs];
+        let input = &input[x * inputs..][..inputs];
+        dense_transposed(input, weight, outputs, inputs, bias, out);
+        relu_in_place(out);
     }
 }
 
 fn conv_relu_residual_scalar(
     input: &[f32],
     weight: &[f32],
-    inputs: usize,
     bias: &[f32],
     skip: &[f32],
     scale: &[f32],
+    repeats: u64,
     out: &mut [f32],
 ) {
     let channels = scale.len();
-    for ((x, y), skip) in input
-        .chunks_exact(inputs)
-        .zip(out.chunks_exact_mut(channels))
-        .zip(skip.chunks_exact(channels))
-    {
-        dense_transposed(x, weight, channels, inputs, bias, y);
-        relu_in_place(y);
-        for ((out, skip), scale) in y.iter_mut().zip(skip).zip(scale) {
-            *out = skip + scale * *out;
+    conv_relu_scalar(input, weight, channels, channels, bias, repeats, out);
+    let mut columns = Columns::new(out.len() / channels, repeats);
+    while let Some([x]) = columns.next() {
+        let out = &mut out[x * channels..][..channels];
+        for ((value, skip), scale) in out.iter_mut().zip(&skip[x * channels..]).zip(scale) {
+            *value = skip + scale * *value;
         }
     }
 }
 
 fn depthwise_reflect_3rows_scalar(
-    top: &[f32],
-    mid: &[f32],
-    bot: &[f32],
+    rows: [&[f32]; 3],
     side: usize,
     weight: &[f32],
     bias: &[f32],
+    repeats: u64,
     out: &mut [f32],
 ) {
     let channels = bias.len();
@@ -813,8 +918,10 @@ fn depthwise_reflect_3rows_scalar(
         let after = if at + 1 == side { side - 2 } else { at + 1 };
         [before, at, after]
     };
-    let rows = [top, mid, bot];
     for (x, out) in out.chunks_exact_mut(channels).enumerate() {
+        if repeats >> x & 1 == 1 {
+            continue;
+        }
         out.copy_from_slice(bias);
         let mut kernel = weight.chunks_exact(channels);
         for row in rows {
@@ -833,7 +940,7 @@ mod neon {
     use std::arch::aarch64::*;
 
     use super::super::backbones::{Facts, Stem, StemBlock};
-    use super::is_low_chroma_scalar;
+    use super::{Columns, is_low_chroma_scalar};
 
     /// Multiply-accumulate matching scalar order by default, or fused when
     /// the `fma` feature is enabled.
@@ -1147,8 +1254,8 @@ mod neon {
         weight: &[f32],
         inputs: usize,
         bias: &[f32],
-        skip: &[f32],
-        scale: &[f32],
+        [skip, scale]: [&[f32]; 2],
+        repeats: u64,
         out: &mut [f32],
     ) {
         let outputs = OUT_VECS * 4;
@@ -1164,13 +1271,13 @@ mod neon {
             }
         }
 
-        let mut p = 0usize;
+        let mut columns = Columns::new(count, repeats);
         let w_base = weight.as_ptr();
         let in_base = input.as_ptr();
         let out_base = out.as_mut_ptr();
         let skip_base = skip.as_ptr();
 
-        while p + PIXELS <= count {
+        while let Some(at) = columns.next::<PIXELS>() {
             let mut acc = [[zero; OUT_VECS]; PIXELS];
             let mut c = 0usize;
             while c + 4 <= inputs {
@@ -1179,7 +1286,7 @@ mod neon {
                     // lanes directly without scalar broadcasts.
                     let mut xv = [zero; PIXELS];
                     for (px, slot) in xv.iter_mut().enumerate() {
-                        *slot = vld1q_f32(in_base.add((p + px) * inputs + c));
+                        *slot = vld1q_f32(in_base.add(at[px] * inputs + c));
                     }
                     let wp = w_base.add(c * outputs);
                     for g in 0..OUT_VECS {
@@ -1216,7 +1323,7 @@ mod neon {
                 unsafe {
                     let mut xv = [zero; PIXELS];
                     for (px, slot) in xv.iter_mut().enumerate() {
-                        *slot = vld1q_dup_f32(in_base.add((p + px) * inputs + c));
+                        *slot = vld1q_dup_f32(in_base.add(at[px] * inputs + c));
                     }
                     let wp = w_base.add(c * outputs);
                     for g in 0..OUT_VECS {
@@ -1229,8 +1336,8 @@ mod neon {
                 c += 1;
             }
             for (px, row) in acc.into_iter().enumerate() {
-                let op = unsafe { out_base.add((p + px) * outputs) };
-                let sp = unsafe { skip_base.add((p + px) * outputs) };
+                let op = unsafe { out_base.add(at[px] * outputs) };
+                let sp = unsafe { skip_base.add(at[px] * outputs) };
                 for (g, ((a, &b), &sc)) in row.into_iter().zip(&bias_v).zip(&scale_v).enumerate() {
                     unsafe {
                         let sum = vaddq_f32(a, b);
@@ -1248,39 +1355,6 @@ mod neon {
                     }
                 }
             }
-            p += PIXELS;
-        }
-
-        // Remaining pixels (< PIXELS).
-        while p < count {
-            let mut acc = [zero; OUT_VECS];
-            for c in 0..inputs {
-                unsafe {
-                    let xv = vld1q_dup_f32(in_base.add(p * inputs + c));
-                    let wp = w_base.add(c * outputs);
-                    for (g, a) in acc.iter_mut().enumerate() {
-                        let wv = vld1q_f32(wp.add(g * 4));
-                        *a = mla(*a, wv, xv);
-                    }
-                }
-            }
-            let op = unsafe { out_base.add(p * outputs) };
-            let sp = unsafe { skip_base.add(p * outputs) };
-            for (g, ((a, &b), &sc)) in acc.into_iter().zip(&bias_v).zip(&scale_v).enumerate() {
-                unsafe {
-                    let sum = vaddq_f32(a, b);
-                    let mask = vcltq_f32(sum, zero);
-                    let relu = vbslq_f32(mask, zero, sum);
-                    let result = if RESIDUAL {
-                        let sk = vld1q_f32(sp.add(g * 4));
-                        mla(sk, sc, relu)
-                    } else {
-                        relu
-                    };
-                    vst1q_f32(op.add(g * 4), result);
-                }
-            }
-            p += 1;
         }
     }
 
@@ -1290,12 +1364,11 @@ mod neon {
     /// `bias.len() == VECS * 4`, and `top`, `mid`, `bot`, `out` all have
     /// length `side * VECS * 4`.
     pub(super) unsafe fn depthwise_reflect_3rows<const VECS: usize>(
-        top: &[f32],
-        mid: &[f32],
-        bot: &[f32],
+        [top, mid, bot]: [&[f32]; 3],
         side: usize,
         weight: &[f32],
         bias: &[f32],
+        repeats: u64,
         out: &mut [f32],
     ) {
         let channels = VECS * 4;
@@ -1311,7 +1384,7 @@ mod neon {
         };
         let rows = [top.as_ptr(), mid.as_ptr(), bot.as_ptr()];
         let w_base = weight.as_ptr();
-        for x in 0..side {
+        for x in (0..side).filter(|x| repeats >> x & 1 == 0) {
             let xs = reflect(x);
             let mut acc = bias_v;
             let mut k = 0usize;
@@ -1344,7 +1417,7 @@ mod avx2 {
 
     use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
     use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
-    use super::is_low_chroma_scalar;
+    use super::{Columns, is_low_chroma_scalar};
 
     /// The shuffle that gathers `channel` of sixteen RGB pixels in one 128-bit
     /// lane from that lane's `chunk`-th 16 bytes; other bytes are zeroed.
@@ -1951,8 +2024,8 @@ mod avx2 {
                 weight: &[f32],
                 inputs: usize,
                 bias: &[f32],
-                skip: &[f32],
-                scale: &[f32],
+                [skip, scale]: [&[f32]; 2],
+                repeats: u64,
                 out: &mut [f32],
             ) {
                 unsafe {
@@ -1960,13 +2033,13 @@ mod avx2 {
                     let count = out.len() / outputs;
                     let mla = $mla;
 
-                    let mut p = 0usize;
+                    let mut columns = Columns::new(count, repeats);
                     let w_base = weight.as_ptr();
                     let in_base = input.as_ptr();
                     let out_base = out.as_mut_ptr();
                     let skip_base = skip.as_ptr();
 
-                    while p + PIXELS <= count {
+                    while let Some(at) = columns.next::<PIXELS>() {
                         let mut acc = [[_mm256_setzero_ps(); OUT_VECS]; PIXELS];
                         for c in 0..inputs {
                             let wp = w_base.add(c * outputs);
@@ -1977,7 +2050,7 @@ mod avx2 {
                             let w: [__m256; OUT_VECS] =
                                 std::array::from_fn(|g| _mm256_loadu_ps(wp.add(g * 8)));
                             for (px, row) in acc.iter_mut().enumerate() {
-                                let xv = _mm256_broadcast_ss(&*in_base.add((p + px) * inputs + c));
+                                let xv = _mm256_broadcast_ss(&*in_base.add(at[px] * inputs + c));
                                 for (sum, &wv) in row.iter_mut().zip(&w) {
                                     *sum = mla(*sum, wv, xv);
                                 }
@@ -1985,8 +2058,8 @@ mod avx2 {
                         }
                         let zero = _mm256_setzero_ps();
                         for (px, row) in acc.into_iter().enumerate() {
-                            let op = out_base.add((p + px) * outputs);
-                            let sp = skip_base.add((p + px) * outputs);
+                            let op = out_base.add(at[px] * outputs);
+                            let sp = skip_base.add(at[px] * outputs);
                             for (g, a) in row.into_iter().enumerate() {
                                 let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
                                 let sum = _mm256_add_ps(a, b);
@@ -2003,37 +2076,6 @@ mod avx2 {
                                 _mm256_storeu_ps(op.add(g * 8), result);
                             }
                         }
-                        p += PIXELS;
-                    }
-
-                    // Remaining pixels (< PIXELS).
-                    while p < count {
-                        let mut acc = [_mm256_setzero_ps(); OUT_VECS];
-                        for c in 0..inputs {
-                            let xv = _mm256_broadcast_ss(&*in_base.add(p * inputs + c));
-                            let wp = w_base.add(c * outputs);
-                            for (g, a) in acc.iter_mut().enumerate() {
-                                let wv = _mm256_loadu_ps(wp.add(g * 8));
-                                *a = mla(*a, wv, xv);
-                            }
-                        }
-                        let zero = _mm256_setzero_ps();
-                        let op = out_base.add(p * outputs);
-                        let sp = skip_base.add(p * outputs);
-                        for (g, a) in acc.into_iter().enumerate() {
-                            let b = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
-                            let sum = _mm256_add_ps(a, b);
-                            let relu = _mm256_max_ps(zero, sum);
-                            let result = if RESIDUAL {
-                                let sk = _mm256_loadu_ps(sp.add(g * 8));
-                                let sc = _mm256_loadu_ps(scale.as_ptr().add(g * 8));
-                                mla(sk, sc, relu)
-                            } else {
-                                relu
-                            };
-                            _mm256_storeu_ps(op.add(g * 8), result);
-                        }
-                        p += 1;
                     }
                 }
             }
@@ -2064,12 +2106,11 @@ mod avx2 {
             /// `top`, `mid`, `bot`, `out` all have length `side * VECS * 8`.
             #[target_feature(enable = $features)]
             pub(super) unsafe fn $name<const VECS: usize>(
-                top: &[f32],
-                mid: &[f32],
-                bot: &[f32],
+                [top, mid, bot]: [&[f32]; 3],
                 side: usize,
                 weight: &[f32],
                 bias: &[f32],
+                repeats: u64,
                 out: &mut [f32],
             ) {
                 unsafe {
@@ -2129,7 +2170,12 @@ mod avx2 {
                         let w8 = _mm256_loadu_ps(w_base.add(8 * channels + off));
 
                         let mut x = 1usize;
-                        while x + 4 <= right_edge {
+                        loop {
+                            // The next column to compute, or the end.
+                            x += (!repeats >> x).trailing_zeros() as usize;
+                            if x + 4 > right_edge {
+                                break;
+                            }
                             let base = (x - 1) * channels + off;
 
                             let p = _mm256_loadu_ps(r0_base.add(base));
@@ -2197,6 +2243,10 @@ mod avx2 {
                             x += 4;
                         }
                         while x < right_edge {
+                            if repeats >> x & 1 == 1 {
+                                x += 1;
+                                continue;
+                            }
                             let base = (x - 1) * channels + off;
                             let mut a = mla(bv, _mm256_loadu_ps(r0_base.add(base)), w0);
                             a = mla(a, _mm256_loadu_ps(r0_base.add(base + channels)), w1);
@@ -2440,8 +2490,8 @@ mod tests {
                 let b = rng.vec(outputs);
                 let mut want = vec![0.0; pixels * outputs];
                 let mut got = vec![0.0; pixels * outputs];
-                conv_relu_scalar(&x, &w, outputs, inputs, &b, &mut want);
-                conv_relu(&x, &w, outputs, inputs, &b, &mut got);
+                conv_relu_scalar(&x, &w, outputs, inputs, &b, 0, &mut want);
+                conv_relu(&x, &w, outputs, inputs, &b, 0, &mut got);
                 for i in 0..want.len() {
                     assert_match(
                         got[i],
@@ -2465,8 +2515,8 @@ mod tests {
                 let scale = rng.vec(channels);
                 let mut want = vec![0.0; pixels * channels];
                 let mut got = vec![0.0; pixels * channels];
-                conv_relu_residual_scalar(&x, &w, channels, &b, &skip, &scale, &mut want);
-                conv_relu_residual(&x, &w, channels, &b, &skip, &scale, &mut got);
+                conv_relu_residual_scalar(&x, &w, &b, &skip, &scale, 0, &mut want);
+                conv_relu_residual(&x, &w, &b, &skip, &scale, 0, &mut got);
                 for i in 0..want.len() {
                     assert_match(
                         got[i],
@@ -2493,9 +2543,8 @@ mod tests {
                     let top_y = if y == 0 { 1 } else { y - 1 };
                     let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
                     let rows = [top_y, y, bot_y].map(|y| &x[y * row_len..(y + 1) * row_len]);
-                    let [top, mid, bot] = rows;
-                    depthwise_reflect_3rows(top, mid, bot, side, &w, &b, &mut got_row);
-                    depthwise_reflect_3rows_scalar(top, mid, bot, side, &w, &b, &mut want_row);
+                    depthwise_reflect_3rows(rows, side, &w, &b, 0, &mut got_row);
+                    depthwise_reflect_3rows_scalar(rows, side, &w, &b, 0, &mut want_row);
                     for i in 0..want_row.len() {
                         assert_match(
                             got_row[i],

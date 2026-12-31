@@ -207,6 +207,9 @@ pub(super) struct Moments {
     var_d: [f32; 3],
     /// Mean of `max_d - min_d`.
     range_d: [f32; 3],
+    /// Per row, a bit for each block of the same single colour as the one to
+    /// its left.  The networks need not compute such a column again.
+    repeats: [u64; TILE_BLOCKS],
 }
 
 impl Moments {
@@ -245,6 +248,12 @@ impl Moments {
             var_rgb: std::array::from_fn(variance),
             mean_d: std::array::from_fn(|i| mean(i + 3)),
             var_d: std::array::from_fn(|i| variance(i + 3)),
+            repeats: tile.each_ref().map(|row| {
+                let solid = |x: usize| row.facts[x].solid;
+                (1..TILE_BLOCKS)
+                    .filter(|&x| solid(x).is_some() && solid(x) == solid(x - 1))
+                    .fold(0, |bits, x| bits | 1 << x)
+            }),
             range_d: ranges.map(|sum| sum as f32 * (INV_255 * CELL_WEIGHT)),
         }
     }
@@ -309,9 +318,16 @@ impl Dense {
         out
     }
 
-    /// Apply to every pixel with an explicit bias, then ReLU.
-    fn conv_relu_with_bias(&self, input: &[f32], bias: &[f32], out: &mut [f32]) {
-        simd::conv_relu(input, &self.weight, self.outputs, self.inputs, bias, out);
+    /// Apply to every pixel of a row with an explicit bias, then ReLU.
+    fn conv_relu_with_bias<const C: usize>(
+        &self,
+        input: &[f32],
+        bias: &[f32],
+        repeats: u64,
+        out: &mut [f32],
+    ) {
+        simd::conv_relu(input, &self.weight, C, self.inputs, bias, repeats, out);
+        fill_repeats::<C>(out, repeats);
     }
 }
 
@@ -424,6 +440,29 @@ fn emit_ring_ready(
     }
 }
 
+/// The columns a set of [`Moments::repeats`] leaves to compute.
+fn fresh(repeats: u64, side: usize) -> impl Iterator<Item = usize> {
+    (0..side).filter(move |x| repeats >> x & 1 == 0)
+}
+
+/// The columns that still equal the one to their left after a 3x3 convolution
+/// whose rows all repeat `repeats`.  Reflected edges only read known columns.
+fn blur_repeats(repeats: u64, side: usize) -> u64 {
+    let same = repeats | 1;
+    same & (same << 1 | 1) & (same >> 1 | 1 << (side - 1)) & !1
+}
+
+/// Copy into each column in `repeats` the one to its left.
+fn fill_repeats<const C: usize>(row: &mut [f32], repeats: u64) {
+    let row = row.as_chunks_mut::<C>().0;
+    let mut left = repeats;
+    while left != 0 {
+        let x = left.trailing_zeros() as usize;
+        row[x] = row[x - 1];
+        left &= left - 1;
+    }
+}
+
 impl ResBlock {
     fn read(reader: &mut Reader, channels: usize) -> Result<Self> {
         Ok(Self {
@@ -434,59 +473,67 @@ impl ResBlock {
         })
     }
 
+    /// Columns in `repeats` get the output of the one to their left.
     #[inline]
-    fn apply_row(
+    fn apply_row<const C: usize>(
         &self,
-        top: &[f32],
-        mid: &[f32],
-        bot: &[f32],
-        side: usize,
+        rows: [&[f32]; 3],
+        repeats: u64,
         dw_row: &mut [f32],
         out_row: &mut [f32],
     ) {
-        let channels = self.pointwise.inputs;
         simd::depthwise_reflect_3rows(
-            top,
-            mid,
-            bot,
-            side,
+            rows,
+            dw_row.len() / C,
             &self.depthwise,
             &self.depthwise_bias,
+            repeats,
             dw_row,
         );
         simd::conv_relu_residual(
             dw_row,
             &self.pointwise.weight,
-            channels,
             &self.pointwise.bias,
-            mid,
+            rows[1],
             &self.scale,
+            repeats,
             out_row,
         );
+        fill_repeats::<C>(out_row, repeats);
     }
 }
 
 /// Run residual blocks over a `side x side` map one row at a time.
 ///
-/// `fill` writes a row of the input and `emit` receives each row of the output.
+/// `fill` writes a row of the input, and returns which columns repeat the one to
+/// their left, and `emit` receives each row of the output.
 /// `rings` holds three rows of every block's input and one of the output, which
 /// is all that ever exists of the maps in between.  Output rows in `known` are
 /// not emitted, nor is anything computed that only they need.
-fn stream_blocks(
+fn stream_blocks<const C: usize>(
     blocks: &[ResBlock],
     side: usize,
     rings: &mut [Vec<f32>],
     dw_row: &mut [f32],
     known: Range<usize>,
-    mut fill: impl FnMut(usize, &mut [f32]),
+    mut fill: impl FnMut(usize, &mut [f32]) -> u64,
     emit: &mut dyn FnMut(usize, &[f32]),
 ) {
-    let row_len = side * blocks[0].scale.len();
+    let row_len = side * C;
+    let mut repeats = [[0; 3]; 4];
     for y in 0..side {
         if !needless(&known, y, blocks.len()) {
-            fill(y, &mut rings[0][y % 3 * row_len..][..row_len]);
+            repeats[0][y % 3] = fill(y, &mut rings[0][y % 3 * row_len..][..row_len]);
         }
-        advance(blocks, side, rings, &mut dw_row[..row_len], &known, y, emit);
+        advance::<C>(
+            blocks,
+            rings,
+            &mut repeats,
+            &mut dw_row[..row_len],
+            &known,
+            y,
+            emit,
+        );
     }
 }
 
@@ -496,17 +543,20 @@ fn needless(known: &Range<usize>, y: usize, later: usize) -> bool {
 }
 
 /// Run every row that became ready once row `y` of `rings[0]` was written.
-fn advance(
+fn advance<const C: usize>(
     blocks: &[ResBlock],
-    side: usize,
     rings: &mut [Vec<f32>],
+    repeats: &mut [[u64; 3]],
     dw_row: &mut [f32],
     known: &Range<usize>,
     y: usize,
     emit: &mut dyn FnMut(usize, &[f32]),
 ) {
-    let row_len = dw_row.len();
+    let (row_len, side) = (dw_row.len(), dw_row.len() / C);
     let ([block, later @ ..], [ring, rings @ ..]) = (blocks, rings) else {
+        return;
+    };
+    let [same, repeats @ ..] = repeats else {
         return;
     };
     emit_ring_ready(ring, row_len, y, side, |y, top, mid, bot| {
@@ -514,10 +564,13 @@ fn advance(
         let out = &mut rings[0][slot..slot + row_len];
         let needless = needless(known, y, later.len());
         if !needless {
-            block.apply_row(top, mid, bot, side, dw_row, out);
+            let around = y.saturating_sub(1)..=(y + 1).min(side - 1);
+            let same = blur_repeats(around.fold(!0, |all, y| all & same[y % 3]), side);
+            block.apply_row::<C>([top, mid, bot], same, dw_row, out);
+            repeats[0][y % 3] = same;
         }
         if !later.is_empty() {
-            advance(later, side, rings, dw_row, known, y, emit);
+            advance::<C>(later, rings, repeats, dw_row, known, y, emit);
         } else if !needless {
             emit(y, out);
         }
@@ -778,13 +831,16 @@ impl Avx8 {
         let known = above.as_ref().map_or(0..0, |_| SharedRows::LOWER);
         let mut upper = above.unwrap_or_else(SharedRows::new);
         let below = shared.insert(SharedRows::new());
-        stream_blocks(
+        stream_blocks::<16>(
             &self.blocks,
             TILE_BLOCKS,
             rings,
             dw_row,
             known,
-            |y, row| row.copy_from_slice(tile[y].avx8),
+            |y, row| {
+                row.copy_from_slice(tile[y].avx8);
+                moments.repeats[y]
+            },
             &mut |y, row| {
                 if SharedRows::LOWER.contains(&y) {
                     upper.add(y, row);
@@ -917,18 +973,22 @@ impl Turbo {
         // the rows, instead of keeping the whole map for a second pass.
         let mut row_means = [[0.0f32; 24]; TILE_BLOCKS];
         let mut variance = [0.0f32; 24];
-        stream_blocks(
+        stream_blocks::<24>(
             &self.blocks,
             TILE_BLOCKS,
             rings,
             dw_row,
             0..0,
             |y, row| {
-                for (facts, input) in tile[y].facts.iter().zip(in_row.as_chunks_mut::<10>().0) {
+                let repeats = moments.repeats[y];
+                for x in fresh(repeats, TILE_BLOCKS) {
+                    let (facts, input) = (&tile[y].facts[x], &mut in_row[x * 10..][..10]);
                     input[..9].copy_from_slice(&facts.scaled()[..9]);
                     input[9] = f32::from(facts.green_range) * INV_255;
                 }
-                self.stem.conv_relu_with_bias(&in_row, &tile_bias, row);
+                self.stem
+                    .conv_relu_with_bias::<24>(&in_row, &tile_bias, repeats, row);
+                repeats
             },
             &mut |y, row| {
                 let mean = &mut row_means[y];
@@ -998,14 +1058,14 @@ impl Stage {
     fn eval<const C: usize>(
         &self,
         side: usize,
-        fill: impl FnMut(usize, &mut [f32]),
+        fill: impl FnMut(usize, &mut [f32]) -> u64,
         rings: &mut [Vec<f32>],
         dw_row: &mut [f32],
         mut pooled: Option<&mut [f32]>,
     ) -> [[f32; C]; 2] {
         let mut max = [f32::NEG_INFINITY; C];
         let mut sum = [0.0f32; C];
-        stream_blocks(
+        stream_blocks::<C>(
             std::slice::from_ref(&self.residual),
             side,
             rings,
@@ -1024,11 +1084,11 @@ impl Stage {
     }
 
     /// Project a row of an earlier stage's pooled `map`.
-    fn project_row(&self, map: &[f32], y: usize, out: &mut [f32]) {
+    fn project_row<const C: usize>(&self, map: &[f32], y: usize, out: &mut [f32]) {
         let row_len = out.len() / self.project.outputs * self.project.inputs;
         let row = &map[y * row_len..][..row_len];
         self.project
-            .conv_relu_with_bias(row, &self.project.bias, out);
+            .conv_relu_with_bias::<C>(row, &self.project.bias, 0, out);
     }
 }
 
@@ -1142,8 +1202,15 @@ impl StructV2 {
         let mut stage1: [[f32; 16]; 2] = first.eval(
             64,
             |y, row| {
-                stem_input_row(&tile[y], &context, y, d, high_pass, &mut in_row);
-                first.project.conv_relu_with_bias(&in_row, &tile_bias, row);
+                // The high pass reads the neighbours of each block.
+                let around = y.saturating_sub(1)..=(y + 1).min(TILE_BLOCKS - 1);
+                let same = around.fold(!0, |all, y| all & moments.repeats[y]);
+                let repeats = blur_repeats(same, TILE_BLOCKS);
+                stem_input_row(&tile[y], &context, y, d, high_pass, repeats, &mut in_row);
+                first
+                    .project
+                    .conv_relu_with_bias::<16>(&in_row, &tile_bias, repeats, row);
+                repeats
             },
             rings,
             dw_row,
@@ -1151,21 +1218,30 @@ impl StructV2 {
         );
         let stage2: [[f32; 24]; 2] = second.eval(
             32,
-            |y, row| second.project_row(even, y, row),
+            |y, row| {
+                second.project_row::<24>(even, y, row);
+                0
+            },
             rings,
             dw_row,
             Some(odd),
         );
         let mut stage3: [[f32; 32]; 2] = third.eval(
             16,
-            |y, row| third.project_row(odd, y, row),
+            |y, row| {
+                third.project_row::<32>(odd, y, row);
+                0
+            },
             rings,
             dw_row,
             Some(even),
         );
         let stage4: [[f32; 48]; 2] = fourth.eval(
             8,
-            |y, row| fourth.project_row(even, y, row),
+            |y, row| {
+                fourth.project_row::<48>(even, y, row);
+                0
+            },
             rings,
             dw_row,
             None,
@@ -1268,13 +1344,15 @@ fn high_pass_context(
     context
 }
 
-/// Fill the folded 29 input channels of `struct_v2` for one row of blocks.
+/// Fill the folded 29 input channels of `struct_v2` for the blocks of one row
+/// that are not in `repeats`.
 fn stem_input_row(
     row: &BlockRow<'_>,
     context: &[f32; 12],
     y: usize,
     d: &[i32],
     high_pass: &[i32],
+    repeats: u64,
     input: &mut [f32],
 ) {
     let mut d_row = [[0.0f32; 3]; TILE_BLOCKS];
@@ -1286,7 +1364,8 @@ fn stem_input_row(
     let clamp_scale = std::array::from_fn(|i| 1.0 / (context[6 + i] + 0.008));
     simd::soft_clamp_row(&d_row, clamp_scale, 15.0, &mut clamped);
     let high_pass = high_pass[y * TILE_BLOCKS * 3..].as_chunks::<3>().0;
-    for (x, input) in input.as_chunks_mut::<29>().0.iter_mut().enumerate() {
+    for x in fresh(repeats, TILE_BLOCKS) {
+        let input = &mut input[x * 29..][..29];
         let scaled = row.facts[x].scaled();
         // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
         let luma = 0.299 * scaled[0] + 0.587 * scaled[1] + 0.114 * scaled[2];
@@ -1376,5 +1455,65 @@ mod tests {
         assert_eq!(max, [0.1; 16]);
         assert!((naive - want).abs() > 1e-2, "{naive}");
         assert!(sum.iter().all(|sum| (sum - want).abs() < 2e-3), "{sum:?}");
+    }
+
+    /// Two chained blocks over a map with runs of equal columns must not depend
+    /// on being told about the runs.
+    #[test]
+    fn repeated_columns_match_computed_ones() {
+        const C: usize = 16;
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        let mut floats = |count: usize| -> Box<[f32]> {
+            (0..count)
+                .map(|_| next() as f32 / (1 << 23) as f32 - 1.0)
+                .collect()
+        };
+        let blocks: [ResBlock; 2] = std::array::from_fn(|_| ResBlock {
+            scale: floats(C),
+            depthwise: floats(9 * C),
+            depthwise_bias: floats(C),
+            pointwise: Dense {
+                inputs: C,
+                outputs: C,
+                weight: floats(C * C),
+                bias: floats(C),
+            },
+        });
+        for side in [2, 5, 16, 64] {
+            for run in [2, 7, 20, 64] {
+                // Runs that shift by a column now and then, so rows differ.
+                let start = |x: usize, y: usize| (x + y / 5) / run;
+                let palette = floats(80 * C);
+                let run_blocks = |tell: bool| {
+                    let mut rings: [Vec<f32>; 3] =
+                        std::array::from_fn(|_| vec![f32::NAN; 3 * side * C]);
+                    let mut out = Vec::new();
+                    stream_blocks::<C>(
+                        &blocks,
+                        side,
+                        &mut rings,
+                        &mut vec![0.0; side * C],
+                        0..0,
+                        |y, row| {
+                            for (x, pixel) in row.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+                                pixel.copy_from_slice(&palette[start(x, y) * C..][..C]);
+                            }
+                            (1..side)
+                                .filter(|&x| tell && start(x, y) == start(x - 1, y))
+                                .fold(0, |bits, x| bits | 1 << x)
+                        },
+                        &mut |_, row| out.extend(row.iter().map(|v| v.to_bits())),
+                    );
+                    out
+                };
+                let want = run_blocks(false);
+                assert_eq!(want.len(), side * side * C);
+                assert!(run_blocks(true) == want, "side {side} run {run}");
+            }
+        }
     }
 }
