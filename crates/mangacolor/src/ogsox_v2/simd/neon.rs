@@ -1600,6 +1600,23 @@ pub(super) unsafe fn conv_relu_residual_i8<const CHUNKS4: usize, const PIX: usiz
     true
 }
 
+/// Exact per-channel sum and sum of squares of one 64-block `i16` plane.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {
+    unsafe {
+        let mut sum = vdupq_n_s32(0);
+        let mut squares = vdupq_n_s32(0);
+        for chunk in data.as_chunks::<8>().0 {
+            // SAFETY: `chunk` is eight readable `i16`s.
+            let values = vld1q_s16(chunk.as_ptr());
+            sum = vaddq_s32(sum, vaddl_s16(vget_low_s16(values), vget_high_s16(values)));
+            squares = vmlal_s16(squares, vget_low_s16(values), vget_low_s16(values));
+            squares = vmlal_high_s16(squares, values, values);
+        }
+        (vaddvq_s32(sum), vaddvq_s32(squares))
+    }
+}
+
 /// Per-channel maximum and mean over `data`, preserving ascending per-channel
 /// summation order.
 #[target_feature(enable = "neon")]

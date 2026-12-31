@@ -258,9 +258,9 @@ impl Moments {
             }
             for (i, plane) in planes.iter().enumerate() {
                 // 64 squares of at most 4080 fit in `i32`.
-                let square = |&value: &i16| i32::from(value) * i32::from(value);
-                sums[i] += i64::from(plane.iter().map(|&value| i32::from(value)).sum::<i32>());
-                squares[i] += i64::from(plane.iter().map(square).sum::<i32>());
+                let (sum, square) = simd::sum_squares_i16(plane);
+                sums[i] += i64::from(sum);
+                squares[i] += i64::from(square);
             }
         }
         const CELLS: i64 = TILE_CELLS as i64;

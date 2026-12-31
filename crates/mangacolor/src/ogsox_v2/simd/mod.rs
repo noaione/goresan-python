@@ -793,6 +793,26 @@ pub(super) fn head_lse_exp_sum(
     }
 }
 
+/// Exact sum and sum of squares of a 64-block `i16` plane.
+pub(super) fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64 and `data` has fixed length 64.
+        return unsafe { neon::sum_squares_i16(data) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut sum = 0i32;
+        let mut squares = 0i32;
+        for &value in data {
+            let value = i32::from(value);
+            sum += value;
+            squares += value * value;
+        }
+        (sum, squares)
+    }
+}
+
 /// Per-channel maximum and mean over `data` when a SIMD kernel covers
 /// `max.len()`.
 pub(super) fn max_mean(data: &[f32], max: &mut [f32], mean: &mut [f32]) -> bool {
