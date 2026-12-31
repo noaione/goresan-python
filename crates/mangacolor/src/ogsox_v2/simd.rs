@@ -2537,15 +2537,16 @@ mod avx2 {
                         let mut acc = [[_mm256_setzero_ps(); OUT_VECS]; PIXELS];
                         for c in 0..inputs {
                             let wp = w_base.add(c * outputs);
-                            for g in 0..OUT_VECS {
-                                // Keep one weight vector live at a time so
-                                // `OUT_VECS = 3, PIXELS = 4` (12 acc + 1 w +
-                                // 1 x = 14 regs) never spills on AVX2.
-                                let wv = _mm256_loadu_ps(wp.add(g * 8));
-                                for (px, row) in acc.iter_mut().enumerate() {
-                                    let xv =
-                                        _mm256_broadcast_ss(&*in_base.add((p + px) * inputs + c));
-                                    row[g] = mla(row[g], wv, xv);
+                            // `OUT_VECS = 3, PIXELS = 4` fills all sixteen
+                            // registers: 12 sums, 3 weights and 1 input.
+                            // Loading each value once keeps the loop bound by
+                            // its multiplies instead of its loads.
+                            let w: [__m256; OUT_VECS] =
+                                std::array::from_fn(|g| _mm256_loadu_ps(wp.add(g * 8)));
+                            for (px, row) in acc.iter_mut().enumerate() {
+                                let xv = _mm256_broadcast_ss(&*in_base.add((p + px) * inputs + c));
+                                for (sum, &wv) in row.iter_mut().zip(&w) {
+                                    *sum = mla(*sum, wv, xv);
                                 }
                             }
                         }
