@@ -56,17 +56,25 @@ pub struct OgsoxV2Model {
     turbo: Turbo,
     struct_v2: StructV2,
     head: Head,
+    /// Packed fixed-point weights for the two 3 -> 8 stems.
+    joint_q13: Option<simd::JointStemQ13>,
     /// The released weights pass the calibrated turbo-only early-exit gates.
     cascade_enabled: bool,
 }
 
 impl OgsoxV2Model {
     pub(crate) fn read(reader: &mut weights::Reader) -> Result<Self> {
+        let avx8 = Avx8::read(reader)?;
+        let turbo = Turbo::read(reader)?;
+        let struct_v2 = StructV2::read(reader)?;
+        let head = Head::read(reader)?;
+        let joint_q13 = simd::JointStemQ13::from_stems(&avx8.stem, &struct_v2.stem);
         Ok(Self {
-            avx8: Avx8::read(reader)?,
-            turbo: Turbo::read(reader)?,
-            struct_v2: StructV2::read(reader)?,
-            head: Head::read(reader)?,
+            avx8,
+            turbo,
+            struct_v2,
+            head,
+            joint_q13,
             cascade_enabled: false,
         })
     }
@@ -300,6 +308,7 @@ fn fill_direct_tile<'a>(
     page: &Page,
     x: usize,
     y: usize,
+    mode: Mode,
     ints_only: bool,
     tile: &'a mut Blocks,
 ) -> Tile<'a> {
@@ -313,7 +322,7 @@ fn fill_direct_tile<'a>(
             continue;
         }
         let _ = ints_only;
-        stem_row(model, page, from, tile, slots);
+        stem_row(model, page, from, mode, tile, slots);
     }
     std::array::from_fn(|dy| tile.row(dy * TILE_BLOCKS))
 }
@@ -442,7 +451,7 @@ fn try_hi_res_budget(
                 }),
                 None => {
                     let mut out = [0.0f32; VECTOR];
-                    let view = fill_direct_tile(model, page, tx, ty, true, tile);
+                    let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, true, tile);
                     tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
                     out
                 }
@@ -488,7 +497,7 @@ fn try_hi_res_budget(
                     }
                 }
                 None => {
-                    let view = fill_direct_tile(model, page, tx, ty, false, tile);
+                    let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, false, tile);
                     tile_vector_with(
                         model,
                         &view,
@@ -538,7 +547,7 @@ fn try_hi_res_budget(
                     }
                 }
                 None => {
-                    let view = fill_direct_tile(model, page, tx, ty, false, tile);
+                    let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, false, tile);
                     tile_vector_with(model, &view, &mut None, Mode::Fast, None, scratch)
                 }
             };
@@ -749,6 +758,7 @@ fn visit_tiles<R>(
     above: &mut Blocks,
     below: &mut Blocks,
     shared: &mut Vec<Option<SharedRows>>,
+    mode: Mode,
     ints_only: bool,
     mut visit: impl FnMut(&Tile<'_>, Option<[u8; 3]>, &mut Option<SharedRows>) -> R,
 ) -> Vec<R> {
@@ -796,7 +806,7 @@ fn visit_tiles<R>(
                     stem_ints_row(page, from, out.facts_row_mut(at + left..end));
                     continue;
                 }
-                stem_row(model, page, from, out, at + left..end);
+                stem_row(model, page, from, mode, out, at + left..end);
             }
             let view: Tile<'_> = std::array::from_fn(|block_y| {
                 if block_y >= kept {
@@ -841,6 +851,7 @@ fn tile_vectors_with(
         above,
         below,
         shared,
+        mode,
         false,
         |view, solid, slot| {
             let reuse = reuse_turbo.map(|vectors| &vectors[index]);
@@ -917,6 +928,7 @@ fn tile_turbo_vectors_config(
             above,
             below,
             shared,
+            mode,
             true,
             |view, solid, slot| {
                 let (vector, chroma) = match solid {
@@ -1020,6 +1032,7 @@ fn stem_row(
     model: &OgsoxV2Model,
     page: &Page,
     (x, y): (usize, usize),
+    mode: Mode,
     out: &mut Blocks,
     slots: Range<usize>,
 ) {
@@ -1031,6 +1044,9 @@ fn stem_row(
         y,
         &model.avx8.stem,
         &model.struct_v2.stem,
+        (mode == Mode::Fast)
+            .then_some(model.joint_q13.as_ref())
+            .flatten(),
         out.row_mut(slots),
     );
 }
@@ -1098,7 +1114,14 @@ mod tests {
                     for x in tile_starts(width, stride) {
                         for dy in 0..TILE_BLOCKS {
                             let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
-                            stem_row(&model, &page, (x, y + dy * BLOCK), &mut tile, slots);
+                            stem_row(
+                                &model,
+                                &page,
+                                (x, y + dy * BLOCK),
+                                Mode::Fp32,
+                                &mut tile,
+                                slots,
+                            );
                         }
                         let tile = std::array::from_fn(|y| tile.row(y * TILE_BLOCKS));
                         expected.push(tile_vector(&model, &tile, &mut None, &mut scratch));

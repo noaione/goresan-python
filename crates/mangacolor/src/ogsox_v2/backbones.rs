@@ -321,6 +321,7 @@ struct Dense {
     outputs: usize,
     weight: Box<[f32]>,
     bias: Box<[f32]>,
+    quant_i16: Option<simd::QuantI16>,
 }
 
 impl Dense {
@@ -330,6 +331,7 @@ impl Dense {
             outputs,
             weight: transpose(&reader.floats(outputs * inputs)?, outputs, inputs),
             bias: reader.floats(outputs)?,
+            quant_i16: None,
         })
     }
 
@@ -353,6 +355,25 @@ impl Dense {
     ) {
         simd::conv_relu(input, &self.weight, C, self.inputs, bias, repeats, out);
         fill_repeats::<C>(out, repeats);
+    }
+
+    /// Apply to every pixel of a row, using INT16 weights in fast mode.
+    fn conv_relu_with_bias_mode<const C: usize>(
+        &self,
+        input: &[f32],
+        bias: &[f32],
+        repeats: u64,
+        mode: Mode,
+        out: &mut [f32],
+    ) {
+        if mode == Mode::Fast
+            && let Some(quant) = &self.quant_i16
+            && simd::conv_relu_i16(input, bias, repeats, quant, out)
+        {
+            fill_repeats::<C>(out, repeats);
+            return;
+        }
+        self.conv_relu_with_bias::<C>(input, bias, repeats, out);
     }
 }
 
@@ -976,13 +997,16 @@ impl Turbo {
             }
             folded[9 * 24 + o] = raw_w[o * 22 + 21];
         }
+        let folded = folded.into_boxed_slice();
+        let stem = Dense {
+            inputs: 10,
+            outputs: 24,
+            weight: folded.clone(),
+            bias: raw_b,
+            quant_i16: Some(simd::QuantI16::from_weight_io(&folded, 10, 24)),
+        };
         Ok(Self {
-            stem: Dense {
-                inputs: 10,
-                outputs: 24,
-                weight: folded.into_boxed_slice(),
-                bias: raw_b,
-            },
+            stem,
             stem_mean_d,
             blocks: [
                 ResBlock::read(reader, 24)?,
@@ -1044,7 +1068,7 @@ impl Turbo {
                     input[9] = f32::from(facts.green_range) * INV_255;
                 }
                 self.stem
-                    .conv_relu_with_bias::<24>(&in_row, &tile_bias, repeats, row);
+                    .conv_relu_with_bias_mode::<24>(&in_row, &tile_bias, repeats, mode, row);
                 repeats
             },
             &mut |y, row| {
@@ -1219,12 +1243,14 @@ impl StructV2 {
             }
             bias[o] = (f64::from(raw_b[o]) + sbias) as f32;
         }
+        let folded = folded.into_boxed_slice();
         let stage1 = Stage {
             project: Dense {
                 inputs: 29,
                 outputs: 16,
-                weight: folded.into_boxed_slice(),
+                weight: folded.clone(),
                 bias: bias.into_boxed_slice(),
+                quant_i16: Some(simd::QuantI16::from_weight_io(&folded, 29, 16)),
             },
             project_i8: None,
             residual: ResBlock::read(reader, 16)?,
@@ -1281,7 +1307,7 @@ impl StructV2 {
                 stem_input_row(&tile[y], &context, y, d, high_pass, repeats, &mut in_row);
                 first
                     .project
-                    .conv_relu_with_bias::<16>(&in_row, &tile_bias, repeats, row);
+                    .conv_relu_with_bias_mode::<16>(&in_row, &tile_bias, repeats, mode, row);
                 repeats
             },
             rings,
@@ -1659,6 +1685,7 @@ mod tests {
                     outputs: C,
                     weight,
                     bias: floats(C),
+                    quant_i16: None,
                 },
                 pointwise_i8,
             }

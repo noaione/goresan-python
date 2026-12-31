@@ -18,7 +18,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - OGSOX v2 detection is much faster on large pages: non-overlapping 256 px
   primary tiles with an exact overlapping re-check near the decision and tint
-  boundaries, dynamic per-row INT8 residual kernels on aarch64 dotprod CPUs,
+  boundaries, dynamic per-row INT8 residual and stage-projection kernels on
+  aarch64 dotprod CPUs, INT16 stem projections, fixed-point Q2.13 pixel stems,
   a turbo-only early exit for clear color and gray pages, and a tile budget for
   pages with more than 80 non-solid tiles. `score()` and `tile_features()` keep
   the exact float32 overlapping result; clear early-exit pages report

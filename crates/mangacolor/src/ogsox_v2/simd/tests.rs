@@ -381,7 +381,7 @@ fn stem_block_matches_scalar() {
             let mut row = super::super::backbones::Blocks::default();
             row.resize(flat.len());
             let out = row.row_mut(0..flat.len());
-            stem_row(&frame, width, channels, 0, 0, &stem_a, &stem_b, out);
+            stem_row(&frame, width, channels, 0, 0, &stem_a, &stem_b, None, out);
             for i in 0..flat.len() {
                 let (got, x) = (row.block(i), i * 4);
                 let want = stem_block_scalar(&frame, width, channels, x, 0, &stem_a, &stem_b);
@@ -406,7 +406,7 @@ fn stem_block_matches_scalar() {
         let mut row = super::super::backbones::Blocks::default();
         row.resize(6);
         let out = row.row_mut(0..6);
-        stem_row(&frame, width, channels, 0, 0, &stem_a, &stem_b, out);
+        stem_row(&frame, width, channels, 0, 0, &stem_a, &stem_b, None, out);
         for i in 0..6 {
             let want = stem_block_scalar(&frame, width, channels, i * 4, 0, &stem_a, &stem_b);
             let got = row.block(i);
@@ -554,6 +554,121 @@ fn conv_relu_i8_matches_i8_reference() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn conv_relu_i16_tracks_float32() {
+    let mut rng = Stream(0x5151_2345_6789_abcd);
+    for (inputs, outputs) in [(10usize, 24usize), (29, 16)] {
+        for pixels in [1usize, 2, 3, 5, 8, 13] {
+            let x: Vec<f32> = rng
+                .vec(pixels * inputs)
+                .into_iter()
+                .map(|v| v / 3.0)
+                .collect();
+            let w: Vec<f32> = rng
+                .vec(inputs * outputs)
+                .into_iter()
+                .map(|v| v / 3.0)
+                .collect();
+            let b: Vec<f32> = rng.vec(outputs).into_iter().map(|v| v / 3.0).collect();
+            let quant = QuantI16::from_weight_io(&w, inputs, outputs);
+            let mut want = vec![0.0f32; pixels * outputs];
+            conv_relu_scalar(&x, &w, outputs, inputs, &b, 0, &mut want);
+            let mut got = vec![0.0f32; pixels * outputs];
+            if !conv_relu_i16(&x, &b, 0, &quant, &mut got) {
+                continue;
+            }
+            for i in 0..want.len() {
+                let tolerance = 0.02 * want[i].abs().max(1.0);
+                assert!(
+                    (got[i] - want[i]).abs() <= tolerance,
+                    "inputs={inputs} outputs={outputs} px={pixels} idx={i}: got {} want {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn q13_stem_matches_float_stem() {
+    let mut rng = Stream(0x0123_4567_89ab_cdef);
+    let mut make_stem = || {
+        let mut bytes = Vec::new();
+        for _ in 0..32 {
+            let value = rng.next() / 3.0;
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        Stem::read(&mut crate::weights::Reader::new("s", &bytes)).expect("stem")
+    };
+    let avx8 = make_stem();
+    let struct_v2 = make_stem();
+    let q13 = JointStemQ13::from_stems(&avx8, &struct_v2).expect("small weights fit q13");
+    let width = 64usize;
+    let height = 16usize;
+    let frame: Vec<u8> = (0..width * height * 3)
+        .map(|i| {
+            let x = (i / 3) % width;
+            let y = (i / 3) / width;
+            ((x * 13 + y * 7 + (x * y) % 97) & 0xff) as u8
+        })
+        .collect();
+    let mut without = super::super::backbones::Blocks::default();
+    let mut with = super::super::backbones::Blocks::default();
+    let count = width / 4;
+    without.resize(count);
+    with.resize(count);
+    stem_row(
+        &frame,
+        width,
+        3,
+        0,
+        0,
+        &avx8,
+        &struct_v2,
+        None,
+        without.row_mut(0..count),
+    );
+    stem_row(
+        &frame,
+        width,
+        3,
+        0,
+        0,
+        &avx8,
+        &struct_v2,
+        Some(&q13),
+        with.row_mut(0..count),
+    );
+    for i in 0..count {
+        let (a, b) = (without.block(i), with.block(i));
+        assert_eq!(a.facts, b.facts, "block {i} facts");
+        for k in 0..16 {
+            assert!(
+                (a.avx8[k] - b.avx8[k]).abs() <= 2e-3,
+                "block {i} avx8[{k}]: {} vs {}",
+                a.avx8[k],
+                b.avx8[k]
+            );
+        }
+        for k in 0..8 {
+            assert!(
+                (a.avx8_mean[k] - b.avx8_mean[k]).abs() <= 2e-3,
+                "block {i} avx8_mean[{k}]: {} vs {}",
+                a.avx8_mean[k],
+                b.avx8_mean[k]
+            );
+            assert!(
+                (a.struct_max[k] - b.struct_max[k]).abs() <= 2e-3,
+                "block {i} struct_max[{k}]: {} vs {}",
+                a.struct_max[k],
+                b.struct_max[k]
+            );
         }
     }
 }

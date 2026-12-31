@@ -14,7 +14,8 @@ mod avx2;
 mod neon;
 
 pub(super) use quant::{
-    Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantRefs, conv_relu_i8, conv_relu_residual_i8,
+    I16_QMAX, JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI8, QuantI16, QuantRefs,
+    conv_relu_i8, conv_relu_i16, conv_relu_residual_i8,
 };
 
 use crate::math::{dense_transposed, relu_in_place};
@@ -33,15 +34,29 @@ pub(super) fn stem_row(
     y: usize,
     avx8_stem: &Stem,
     struct_stem: &Stem,
+    joint_q13: Option<&JointStemQ13>,
     mut out: BlockRowMut<'_>,
 ) {
     #[cfg(target_arch = "aarch64")]
     if channels == 3 || channels == 4 {
         // SAFETY: `Page::padded` guarantees each block is in bounds and NEON is
         // part of aarch64.
-        unsafe { neon::stem_row(pixels, width, channels, x, y, avx8_stem, struct_stem, out) };
+        unsafe {
+            neon::stem_row(
+                pixels,
+                width,
+                channels,
+                x,
+                y,
+                avx8_stem,
+                struct_stem,
+                joint_q13,
+                out,
+            );
+        }
         return;
     }
+    let _ = joint_q13;
     #[cfg(target_arch = "x86_64")]
     if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
         #[cfg(feature = "fma")]
@@ -186,6 +201,7 @@ fn stem_block(
         y,
         avx8_stem,
         struct_stem,
+        None,
         out.row_mut(0..1),
     );
     out.block(0)

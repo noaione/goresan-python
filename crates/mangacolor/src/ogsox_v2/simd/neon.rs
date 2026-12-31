@@ -2,7 +2,10 @@ use std::arch::aarch64::*;
 
 use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
 use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
-use super::{Columns, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantRefs, is_low_chroma_scalar};
+use super::{
+    Columns, I16_QMAX, JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI16, QuantRefs,
+    is_low_chroma_scalar,
+};
 
 /// Multiply-accumulate matching scalar order by default, or fused when
 /// the `fma` feature is enabled.
@@ -97,6 +100,81 @@ impl StemVectors {
     }
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn eval_rgb_block_q13(
+    row_base: *const u8,
+    row_bytes: usize,
+    channels: usize,
+    q13: &JointStemQ13,
+) -> ([float32x4_t; 2], [float32x4_t; 2], [float32x4_t; 2]) {
+    let (avx_wr, avx_wg, avx_wb, avx_b) = unsafe {
+        (
+            vld1q_s16(q13.w_r.as_ptr()),
+            vld1q_s16(q13.w_g.as_ptr()),
+            vld1q_s16(q13.w_b.as_ptr()),
+            vld1q_s16(q13.bias.as_ptr()),
+        )
+    };
+    let (str_wr, str_wg, str_wb, str_b) = unsafe {
+        (
+            vld1q_s16(q13.w_r.as_ptr().add(8)),
+            vld1q_s16(q13.w_g.as_ptr().add(8)),
+            vld1q_s16(q13.w_b.as_ptr().add(8)),
+            vld1q_s16(q13.bias.as_ptr().add(8)),
+        )
+    };
+    let mut avx_max = vdupq_n_s16(0);
+    let mut str_max = vdupq_n_s16(0);
+    let mut avx_sum_lo = vdupq_n_u32(0);
+    let mut avx_sum_hi = vdupq_n_u32(0);
+    for dy in 0..4 {
+        let row = unsafe { row_base.add(dy * row_bytes) };
+        for dx in 0..4 {
+            let px = unsafe { row.add(dx * channels) };
+            let (r, g, b) = unsafe {
+                (
+                    i16::from(*px) << 7,
+                    i16::from(*px.add(1)) << 7,
+                    i16::from(*px.add(2)) << 7,
+                )
+            };
+            let (r, g, b) = (vdupq_n_s16(r), vdupq_n_s16(g), vdupq_n_s16(b));
+            let at = vaddq_s16(
+                vaddq_s16(avx_b, vqrdmulhq_s16(r, avx_wr)),
+                vaddq_s16(vqrdmulhq_s16(g, avx_wg), vqrdmulhq_s16(b, avx_wb)),
+            );
+            let aa = vabsq_s16(at);
+            avx_max = vmaxq_s16(avx_max, aa);
+            let au = vreinterpretq_u16_s16(aa);
+            avx_sum_lo = vaddw_u16(avx_sum_lo, vget_low_u16(au));
+            avx_sum_hi = vaddw_high_u16(avx_sum_hi, au);
+            let st = vaddq_s16(
+                vaddq_s16(str_b, vqrdmulhq_s16(r, str_wr)),
+                vaddq_s16(vqrdmulhq_s16(g, str_wg), vqrdmulhq_s16(b, str_wb)),
+            );
+            str_max = vmaxq_s16(str_max, vabsq_s16(st));
+        }
+    }
+    let inv_q = vdupq_n_f32(1.0 / 8192.0);
+    let inv_16q = vdupq_n_f32(1.0 / (8192.0 * 16.0));
+    let am = vreinterpretq_u16_s16(avx_max);
+    let sm = vreinterpretq_u16_s16(str_max);
+    let avx_max = [
+        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(am))), inv_q),
+        vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(am)), inv_q),
+    ];
+    let avx_avg = [
+        vmulq_f32(vcvtq_f32_u32(avx_sum_lo), inv_16q),
+        vmulq_f32(vcvtq_f32_u32(avx_sum_hi), inv_16q),
+    ];
+    let str_max = [
+        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(sm))), inv_q),
+        vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(sm)), inv_q),
+    ];
+    (avx_max, avx_avg, str_max)
+}
+
 /// Reduce a row of 4x4 blocks of interleaved RGB or RGBA pixels, taking the
 /// same shortcuts as the AVX2 kernel and repeating any block, not only a
 /// solid one, that equals the one before it.
@@ -114,6 +192,7 @@ pub(super) unsafe fn stem_row(
     y: usize,
     avx8_stem: &Stem,
     struct_stem: &Stem,
+    joint_q13: Option<&JointStemQ13>,
     mut out: BlockRowMut<'_>,
 ) {
     const X: u8 = 0xff;
@@ -254,6 +333,20 @@ pub(super) unsafe fn stem_row(
                     out.set(col, &block);
                     continue;
                 }
+            }
+
+            if let Some(q13) = joint_q13 {
+                let (a_max, a_abs_mean, s_max) =
+                    eval_rgb_block_q13(row_base.add(col * 4 * channels), row_bytes, channels, q13);
+                let colors = [
+                    vdupq_n_f32(mean[0]),
+                    vdupq_n_f32(mean[1]),
+                    vdupq_n_f32(mean[2]),
+                ];
+                let a_mean = avx8.eval::<0>(colors);
+                block = finish(a_max, a_abs_mean, a_mean, s_max);
+                out.set(col, &block);
+                continue;
             }
 
             let units = planes.map(|v| {
@@ -881,6 +974,166 @@ unsafe fn conv1x1_neon_dotprod_block<
                 } else {
                     vst1q_f32(out_ptr.add(base), relu);
                 }
+            }
+        }
+    }
+}
+
+/// Quantize one row of floats into symmetric `i16`, returning the scale.
+#[target_feature(enable = "neon")]
+unsafe fn quantize_row_i16(input: &[f32], max_abs: f32, q_ptr: *mut i16) {
+    let n = input.len();
+    let inv = I16_QMAX / max_abs;
+    let vinv = vdupq_n_f32(inv);
+    let vmax = vdupq_n_s32(I16_QMAX as i32);
+    let vmin = vdupq_n_s32(-(I16_QMAX as i32));
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let lo = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(input.as_ptr().add(i)), vinv));
+            let hi = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(input.as_ptr().add(i + 4)), vinv));
+            let lo = vminq_s32(vmaxq_s32(lo, vmin), vmax);
+            let hi = vminq_s32(vmaxq_s32(hi, vmin), vmax);
+            vst1q_s16(q_ptr.add(i), vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)));
+        }
+        i += 8;
+    }
+    while i < n {
+        let q = (unsafe { *input.get_unchecked(i) } * inv)
+            .round()
+            .clamp(-I16_QMAX, I16_QMAX) as i16;
+        unsafe { *q_ptr.add(i) = q };
+        i += 1;
+    }
+}
+
+/// One row of a stem projection through symmetric `i16` weights and NEON
+/// `vmlal_s16`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn conv_relu_i16<
+    const INPUTS: usize,
+    const CHUNKS_OUT8: usize,
+    const PIX: usize,
+>(
+    input: &[f32],
+    bias: &[f32],
+    repeats: u64,
+    quant: &QuantI16,
+    out: &mut [f32],
+) -> bool {
+    let c_out = CHUNKS_OUT8 * 8;
+    let n_pixels = out.len() / c_out;
+    if n_pixels == 0 {
+        return true;
+    }
+    let n_elems = n_pixels * INPUTS;
+    if n_elems > Q_STACK_CAP {
+        return false;
+    }
+    let input = &input[..n_elems];
+    let mut max_abs = 0.0f32;
+    let mut i = 0usize;
+    while i + 8 <= n_elems {
+        let (a, b) = unsafe {
+            (
+                vabsq_f32(vld1q_f32(input.as_ptr().add(i))),
+                vabsq_f32(vld1q_f32(input.as_ptr().add(i + 4))),
+            )
+        };
+        let m = unsafe { vmaxq_f32(a, b) };
+        max_abs = max_abs.max(unsafe { vmaxvq_f32(m) });
+        i += 8;
+    }
+    while i < n_elems {
+        let v = input[i];
+        if !v.is_finite() {
+            return false;
+        }
+        max_abs = max_abs.max(v.abs());
+        i += 1;
+    }
+    if !max_abs.is_finite() {
+        return false;
+    }
+    if max_abs == 0.0 {
+        let out_ptr = out.as_mut_ptr();
+        for p in 0..n_pixels {
+            for (co, &b) in bias.iter().enumerate() {
+                unsafe {
+                    *out_ptr.add(p * c_out + co) = b.max(0.0);
+                }
+            }
+        }
+        return true;
+    }
+    let mut q_stack = std::mem::MaybeUninit::<[i16; Q_STACK_CAP]>::uninit();
+    let q_ptr = q_stack.as_mut_ptr().cast::<i16>();
+    unsafe { quantize_row_i16(input, max_abs, q_ptr) };
+    let q_buf: &[i16] = unsafe { std::slice::from_raw_parts(q_ptr, n_elems) };
+    let x_scale = max_abs / I16_QMAX;
+    let mut eff_scale = [0.0f32; 48];
+    for co in 0..c_out {
+        eff_scale[co] = x_scale * quant.w_scale[co];
+    }
+    let mut columns = Columns::new(n_pixels, repeats);
+    while let Some(at) = columns.next::<PIX>() {
+        unsafe {
+            conv_relu_i16_block::<INPUTS, CHUNKS_OUT8, PIX>(
+                q_buf, at, bias, &eff_scale, &quant.w, out,
+            );
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_relu_i16_block<const INPUTS: usize, const CHUNKS_OUT8: usize, const PIX: usize>(
+    q_in: &[i16],
+    at: [usize; PIX],
+    bias: &[f32],
+    eff_scale: &[f32],
+    w: &[i16],
+    out: &mut [f32],
+) {
+    let c_out = CHUNKS_OUT8 * 8;
+    let zero = vdupq_n_s32(0);
+    let mut acc_lo = [[zero; CHUNKS_OUT8]; PIX];
+    let mut acc_hi = [[zero; CHUNKS_OUT8]; PIX];
+    let q_base = q_in.as_ptr();
+    let w_base = w.as_ptr();
+    for ci in 0..INPUTS {
+        let mut xs = [vdupq_n_s16(0); PIX];
+        for (px, slot) in xs.iter_mut().enumerate() {
+            let q = unsafe { *q_base.add(at[px] * INPUTS + ci) };
+            *slot = vdupq_n_s16(q);
+        }
+        for g in 0..CHUNKS_OUT8 {
+            let wv = unsafe { vld1q_s16(w_base.add(ci * c_out + g * 8)) };
+            let wlo = vget_low_s16(wv);
+            for (px, &xv) in xs.iter().enumerate() {
+                acc_lo[px][g] = vmlal_s16(acc_lo[px][g], vget_low_s16(xv), wlo);
+                acc_hi[px][g] = vmlal_high_s16(acc_hi[px][g], xv, wv);
+            }
+        }
+    }
+    let out_ptr = out.as_mut_ptr();
+    let zero_f = vdupq_n_f32(0.0);
+    for px in 0..PIX {
+        let base = at[px] * c_out;
+        for g in 0..CHUNKS_OUT8 {
+            let co = g * 8;
+            unsafe {
+                let es_lo = vld1q_f32(eff_scale.as_ptr().add(co));
+                let es_hi = vld1q_f32(eff_scale.as_ptr().add(co + 4));
+                let b_lo = vld1q_f32(bias.as_ptr().add(co));
+                let b_hi = vld1q_f32(bias.as_ptr().add(co + 4));
+                let lo = vfmaq_f32(b_lo, vcvtq_f32_s32(acc_lo[px][g]), es_lo);
+                let hi = vfmaq_f32(b_hi, vcvtq_f32_s32(acc_hi[px][g]), es_hi);
+                let lo = vmaxnmq_f32(lo, zero_f);
+                let hi = vmaxnmq_f32(hi, zero_f);
+                vst1q_f32(out_ptr.add(base + co), lo);
+                vst1q_f32(out_ptr.add(base + co + 4), hi);
             }
         }
     }

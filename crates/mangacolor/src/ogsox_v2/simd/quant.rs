@@ -120,6 +120,133 @@ pub(crate) fn conv_relu_residual_i8(
     false
 }
 
+/// Largest magnitude of symmetrically quantized `i16` values.  With at most
+/// 29 inputs, `QMAX * QMAX * 29` still fits in `i32`.
+pub(crate) const I16_QMAX: f32 = 8191.0;
+
+/// Symmetric per-output-channel `i16` weights for the stem projections.
+#[derive(Debug, Clone)]
+pub(crate) struct QuantI16 {
+    pub(crate) w: Box<[i16]>,
+    pub(crate) w_scale: Box<[f32]>,
+}
+
+impl QuantI16 {
+    pub(crate) fn from_weight_io(weight: &[f32], c_in: usize, c_out: usize) -> Self {
+        assert!(c_in > 0 && c_out > 0 && c_out.is_multiple_of(8));
+        let len = c_in * c_out;
+        assert!(weight.len() >= len);
+        let mut w = vec![0i16; len];
+        let mut w_scale = vec![0.0f32; c_out];
+        for co in 0..c_out {
+            let mut amax = 0.0f32;
+            for ci in 0..c_in {
+                amax = amax.max(weight[ci * c_out + co].abs());
+            }
+            if amax > 0.0 {
+                let scale = amax / I16_QMAX;
+                let inv = I16_QMAX / amax;
+                w_scale[co] = scale;
+                for ci in 0..c_in {
+                    w[ci * c_out + co] = (weight[ci * c_out + co] * inv)
+                        .round()
+                        .clamp(-I16_QMAX, I16_QMAX) as i16;
+                }
+            }
+        }
+        Self {
+            w: w.into_boxed_slice(),
+            w_scale: w_scale.into_boxed_slice(),
+        }
+    }
+}
+
+const STEM_Q13_SCALE: f32 = 8192.0;
+const STEM_Q13_WEIGHT_SCALE: f32 = STEM_Q13_SCALE * (256.0 / 255.0);
+const STEM_Q13_MAX_ABS_SUM: f32 = 3.5;
+
+/// Packed 16-channel `Q2.13` fixed-point weights for evaluating the two
+/// `3 -> 8` stems over a textured block in NEON `i16`.
+#[derive(Debug, Clone)]
+pub(crate) struct JointStemQ13 {
+    pub(crate) w_r: [i16; 16],
+    pub(crate) w_g: [i16; 16],
+    pub(crate) w_b: [i16; 16],
+    pub(crate) bias: [i16; 16],
+}
+
+impl JointStemQ13 {
+    pub(crate) fn from_stems(
+        avx8: &super::super::backbones::Stem,
+        struct_v2: &super::super::backbones::Stem,
+    ) -> Option<Self> {
+        let mut w_r = [0i16; 16];
+        let mut w_g = [0i16; 16];
+        let mut w_b = [0i16; 16];
+        let mut bias = [0i16; 16];
+        for (base, stem) in [(0usize, avx8), (8usize, struct_v2)] {
+            let ([wr, wg, wb], bi) = stem.weights();
+            for c in 0..8 {
+                let (r, g, b, bb) = (wr[c], wg[c], wb[c], bi[c]);
+                if !r.is_finite()
+                    || !g.is_finite()
+                    || !b.is_finite()
+                    || !bb.is_finite()
+                    || bb.abs() + r.abs() + g.abs() + b.abs() > STEM_Q13_MAX_ABS_SUM
+                {
+                    return None;
+                }
+                w_r[base + c] = (r * STEM_Q13_WEIGHT_SCALE).round() as i16;
+                w_g[base + c] = (g * STEM_Q13_WEIGHT_SCALE).round() as i16;
+                w_b[base + c] = (b * STEM_Q13_WEIGHT_SCALE).round() as i16;
+                bias[base + c] = (bb * STEM_Q13_SCALE).round() as i16;
+            }
+        }
+        Some(Self {
+            w_r,
+            w_g,
+            w_b,
+            bias,
+        })
+    }
+}
+
+/// `out = relu(bias + quant_i16(input) * q)` over one row.  Returns `false`
+/// when no INT16 kernel handled it.
+pub(crate) fn conv_relu_i16(
+    input: &[f32],
+    bias: &[f32],
+    repeats: u64,
+    quant: &QuantI16,
+    out: &mut [f32],
+) -> bool {
+    let c_out = bias.len();
+    assert!(c_out > 0 && c_out.is_multiple_of(8));
+    let c_in = quant.w.len() / c_out;
+    assert!(c_in > 0);
+    assert_eq!(quant.w_scale.len(), c_out);
+    assert_eq!(out.len() % c_out, 0);
+    let count = out.len() / c_out;
+    assert_eq!(input.len(), count * c_in);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64 and slice lengths were checked above.
+        return unsafe {
+            match (c_in, c_out) {
+                (10, 24) => {
+                    super::neon::conv_relu_i16::<10, 3, 2>(input, bias, repeats, quant, out)
+                }
+                (29, 16) => {
+                    super::neon::conv_relu_i16::<29, 2, 4>(input, bias, repeats, quant, out)
+                }
+                _ => false,
+            }
+        };
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// `out = relu(bias + quant(input) * q)` over one row, for rectangular
 /// pointwise projections.  Returns `false` when no INT8 kernel handled it.
 pub(crate) fn conv_relu_i8(
