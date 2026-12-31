@@ -966,6 +966,21 @@ pub(super) fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected, and the kernel stops at the shorter
+            // of the two slices.
+            unsafe {
+                match channels {
+                    16 => avx2::pool_row::<2>(row, size, out),
+                    24 => avx2::pool_row::<3>(row, size, out),
+                    32 => avx2::pool_row::<4>(row, size, out),
+                    48 => avx2::pool_row::<6>(row, size, out),
+                    _ => return false,
+                }
+            }
+            return true;
+        }
         let _ = (row, size, channels, out);
         false
     }
@@ -1006,45 +1021,53 @@ pub(super) fn depthwise_reflect_3rows(
                 16 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_3rows_fma::<2>(
+                        avx2::depthwise_reflect_3rows_fma::<2, false>(
                             rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<2>(rows, side, weight, bias, repeats, out);
+                    avx2::depthwise_reflect_3rows::<2, false>(
+                        rows, side, weight, bias, repeats, out,
+                    );
                     return;
                 }
                 24 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_3rows_fma::<3>(
+                        avx2::depthwise_reflect_3rows_fma::<3, false>(
                             rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<3>(rows, side, weight, bias, repeats, out);
+                    avx2::depthwise_reflect_3rows::<3, false>(
+                        rows, side, weight, bias, repeats, out,
+                    );
                     return;
                 }
                 32 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_3rows_fma::<4>(
+                        avx2::depthwise_reflect_3rows_fma::<4, false>(
                             rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<4>(rows, side, weight, bias, repeats, out);
+                    avx2::depthwise_reflect_3rows::<4, false>(
+                        rows, side, weight, bias, repeats, out,
+                    );
                     return;
                 }
                 48 => {
                     #[cfg(feature = "fma")]
                     if has_fma {
-                        avx2::depthwise_reflect_3rows_fma::<6>(
+                        avx2::depthwise_reflect_3rows_fma::<6, false>(
                             rows, side, weight, bias, repeats, out,
                         );
                         return;
                     }
-                    avx2::depthwise_reflect_3rows::<6>(rows, side, weight, bias, repeats, out);
+                    avx2::depthwise_reflect_3rows::<6, false>(
+                        rows, side, weight, bias, repeats, out,
+                    );
                     return;
                 }
                 _ => {}
@@ -1123,6 +1146,21 @@ pub(super) fn depthwise_reflect_3rows_no_bias_range(
                         rows, side, weight, repeats, out,
                     ));
                 }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        use avx2::depthwise_reflect_3rows_fma as depthwise;
+        // SAFETY: slice lengths and `side >= 2` were checked above, and AVX2
+        // and FMA were detected.
+        unsafe {
+            match channels {
+                16 => return Some(depthwise::<2, true>(rows, side, weight, &[], repeats, out)),
+                24 => return Some(depthwise::<3, true>(rows, side, weight, &[], repeats, out)),
+                32 => return Some(depthwise::<4, true>(rows, side, weight, &[], repeats, out)),
+                48 => return Some(depthwise::<6, true>(rows, side, weight, &[], repeats, out)),
                 _ => {}
             }
         }

@@ -753,28 +753,50 @@ macro_rules! define_depthwise_reflect_3rows {
         /// vector, streaming one pixel load at a time so live registers
         /// stay at 15/16 (zero stack spills on AVX2).
         ///
+        /// With `RANGE` there is no bias, which leaves two registers for the
+        /// smallest and largest output it then returns.
+        ///
         /// # Safety
         ///
         /// Caller guarantees the required x86 features, `side >= 2`,
-        /// `weight.len() == 9 * VECS * 8`, `bias.len() == VECS * 8`, and
+        /// `weight.len() == 9 * VECS * 8`, `bias.len() == VECS * 8`
+        /// unless `RANGE`, and
         /// `top`, `mid`, `bot`, `out` all have length `side * VECS * 8`.
         #[target_feature(enable = $features)]
-        pub(super) unsafe fn $name<const VECS: usize>(
+        pub(super) unsafe fn $name<const VECS: usize, const RANGE: bool>(
             [top, mid, bot]: [&[f32]; 3],
             side: usize,
             weight: &[f32],
             bias: &[f32],
             repeats: u64,
             out: &mut [f32],
-        ) {
+        ) -> (f32, f32) {
             unsafe {
                 let channels = VECS * 8;
                 let zero = _mm256_setzero_ps();
                 let mla = $mla;
                 let mut bias_v = [zero; VECS];
-                for (g, bv) in bias_v.iter_mut().enumerate() {
-                    *bv = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                if !RANGE {
+                    for (g, bv) in bias_v.iter_mut().enumerate() {
+                        *bv = _mm256_loadu_ps(bias.as_ptr().add(g * 8));
+                    }
                 }
+                let start = |bias, p, w| {
+                    if RANGE {
+                        _mm256_mul_ps(p, w)
+                    } else {
+                        mla(bias, p, w)
+                    }
+                };
+                let mut low = _mm256_set1_ps(f32::INFINITY);
+                let mut high = _mm256_set1_ps(f32::NEG_INFINITY);
+                let mut store = |to: *mut f32, v: __m256| {
+                    if RANGE {
+                        low = _mm256_min_ps(low, v);
+                        high = _mm256_max_ps(high, v);
+                    }
+                    _mm256_storeu_ps(to, v);
+                };
                 let r0_base = top.as_ptr();
                 let r1_base = mid.as_ptr();
                 let r2_base = bot.as_ptr();
@@ -788,7 +810,7 @@ macro_rules! define_depthwise_reflect_3rows {
                 };
 
                 let rows = [r0_base, r1_base, r2_base];
-                let pixel = |xs: [usize; 3], out_ptr: *mut f32| {
+                let mut pixel = |xs: [usize; 3], out_ptr: *mut f32| {
                     let mut acc = bias_v;
                     let mut k = 0usize;
                     for r_ptr in rows {
@@ -804,12 +826,13 @@ macro_rules! define_depthwise_reflect_3rows {
                         }
                     }
                     for (g, a) in acc.into_iter().enumerate() {
-                        _mm256_storeu_ps(out_ptr.add(g * 8), a);
+                        store(out_ptr.add(g * 8), a);
                     }
                 };
 
-                pixel(reflect(0), row_out);
                 let right_edge = side - 1;
+                pixel(reflect(0), row_out);
+                pixel(reflect(right_edge), row_out.add(right_edge * channels));
 
                 for (g, &bv) in bias_v.iter().enumerate() {
                     let off = g * 8;
@@ -833,18 +856,18 @@ macro_rules! define_depthwise_reflect_3rows {
                         let base = (x - 1) * channels + off;
 
                         let p = _mm256_loadu_ps(r0_base.add(base));
-                        let mut a0 = mla(bv, p, w0);
+                        let mut a0 = start(bv, p, w0);
                         let p = _mm256_loadu_ps(r0_base.add(base + channels));
                         a0 = mla(a0, p, w1);
-                        let mut a1 = mla(bv, p, w0);
+                        let mut a1 = start(bv, p, w0);
                         let p = _mm256_loadu_ps(r0_base.add(base + 2 * channels));
                         a0 = mla(a0, p, w2);
                         a1 = mla(a1, p, w1);
-                        let mut a2 = mla(bv, p, w0);
+                        let mut a2 = start(bv, p, w0);
                         let p = _mm256_loadu_ps(r0_base.add(base + 3 * channels));
                         a1 = mla(a1, p, w2);
                         a2 = mla(a2, p, w1);
-                        let mut a3 = mla(bv, p, w0);
+                        let mut a3 = start(bv, p, w0);
                         let p = _mm256_loadu_ps(r0_base.add(base + 4 * channels));
                         a2 = mla(a2, p, w2);
                         a3 = mla(a3, p, w1);
@@ -890,10 +913,10 @@ macro_rules! define_depthwise_reflect_3rows {
                         a3 = mla(a3, p, w8);
 
                         let op = row_out.add(x * channels + off);
-                        _mm256_storeu_ps(op, a0);
-                        _mm256_storeu_ps(op.add(channels), a1);
-                        _mm256_storeu_ps(op.add(2 * channels), a2);
-                        _mm256_storeu_ps(op.add(3 * channels), a3);
+                        store(op, a0);
+                        store(op.add(channels), a1);
+                        store(op.add(2 * channels), a2);
+                        store(op.add(3 * channels), a3);
                         x += 4;
                     }
                     while x < right_edge {
@@ -902,7 +925,7 @@ macro_rules! define_depthwise_reflect_3rows {
                             continue;
                         }
                         let base = (x - 1) * channels + off;
-                        let mut a = mla(bv, _mm256_loadu_ps(r0_base.add(base)), w0);
+                        let mut a = start(bv, _mm256_loadu_ps(r0_base.add(base)), w0);
                         a = mla(a, _mm256_loadu_ps(r0_base.add(base + channels)), w1);
                         a = mla(a, _mm256_loadu_ps(r0_base.add(base + 2 * channels)), w2);
                         a = mla(a, _mm256_loadu_ps(r1_base.add(base)), w3);
@@ -911,12 +934,20 @@ macro_rules! define_depthwise_reflect_3rows {
                         a = mla(a, _mm256_loadu_ps(r2_base.add(base)), w6);
                         a = mla(a, _mm256_loadu_ps(r2_base.add(base + channels)), w7);
                         a = mla(a, _mm256_loadu_ps(r2_base.add(base + 2 * channels)), w8);
-                        _mm256_storeu_ps(row_out.add(x * channels + off), a);
+                        store(row_out.add(x * channels + off), a);
                         x += 1;
                     }
                 }
-
-                pixel(reflect(right_edge), row_out.add(right_edge * channels));
+                if !RANGE {
+                    return (0.0, 0.0);
+                }
+                let mut lanes = [[0.0f32; 8]; 2];
+                _mm256_storeu_ps(lanes[0].as_mut_ptr(), low);
+                _mm256_storeu_ps(lanes[1].as_mut_ptr(), high);
+                (
+                    lanes[0].into_iter().fold(f32::INFINITY, f32::min),
+                    lanes[1].into_iter().fold(f32::NEG_INFINITY, f32::max),
+                )
             }
         }
     };
@@ -1361,3 +1392,32 @@ define_conv_relu_i16_prequant!(
     "avx2,fma,avx512vnni,avx512vl",
     |acc, x, w| _mm256_dpwssd_epi32(acc, x, w)
 );
+
+/// Add every `size` pixels of `row` to one pixel of `out`, in order.
+///
+/// # Safety
+///
+/// Caller guarantees AVX2, and that `out` holds one pixel of `VECS * 8`
+/// channels for every `size` whole pixels of `row`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn pool_row<const VECS: usize>(row: &[f32], size: usize, out: &mut [f32]) {
+    let channels = VECS * 8;
+    for (out, pixels) in out
+        .chunks_exact_mut(channels)
+        .zip(row.chunks_exact(size * channels))
+    {
+        // SAFETY: every pixel is `VECS * 8` floats long.
+        unsafe {
+            let load = |from: &[f32], g: usize| _mm256_loadu_ps(from.as_ptr().add(g * 8));
+            let mut sums: [__m256; VECS] = std::array::from_fn(|g| load(out, g));
+            for pixel in pixels.chunks_exact(channels) {
+                for (g, sum) in sums.iter_mut().enumerate() {
+                    *sum = _mm256_add_ps(*sum, load(pixel, g));
+                }
+            }
+            for (g, sum) in sums.into_iter().enumerate() {
+                _mm256_storeu_ps(out.as_mut_ptr().add(g * 8), sum);
+            }
+        }
+    }
+}

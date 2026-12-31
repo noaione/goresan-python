@@ -285,6 +285,32 @@ fn depthwise_reflect_computes_every_column_not_repeated() {
 }
 
 #[test]
+fn depthwise_range_covers_every_computed_column() {
+    const SIDE: usize = 19;
+    let mut rng = Stream(0x5a5a_1234_8765_a5a5);
+    for channels in [16usize, 24, 32, 48] {
+        let x = rng.vec(3 * SIDE * channels);
+        let rows = [0, 1, 2].map(|y| &x[y * SIDE * channels..][..SIDE * channels]);
+        let w = rng.vec(9 * channels);
+        let zeros = vec![0.0; channels];
+        for repeats in [0u64, 0b110_0100] {
+            let mut want = vec![0.0; SIDE * channels];
+            depthwise_reflect_3rows_scalar(rows, SIDE, &w, &zeros, 0, &mut want);
+            let mut got = vec![f32::NAN; SIDE * channels];
+            let range = depthwise_reflect_3rows_no_bias_range(rows, SIDE, &w, repeats, &mut got);
+            let mut seen = (f32::INFINITY, f32::NEG_INFINITY);
+            for i in (0..got.len()).filter(|i| repeats >> (i / channels) & 1 == 0) {
+                assert_match(got[i], want[i], &format!("c={channels} idx={i}"));
+                seen = (seen.0.min(got[i]), seen.1.max(got[i]));
+            }
+            if let Some(range) = range {
+                assert_eq!(range, seen, "c={channels} repeats={repeats:b}");
+            }
+        }
+    }
+}
+
+#[test]
 fn max_sum_row_matches_scalar_bit_for_bit() {
     let mut rng = Stream(0x2468_ace0_1357_9bdf);
     for channels in [16usize, 24, 32, 48] {
@@ -693,7 +719,6 @@ fn q13_stem_matches_float_stem() {
 }
 
 #[test]
-#[cfg(target_arch = "aarch64")]
 fn top_mean_and_pool_row_match_scalar_bit_for_bit() {
     use super::super::backbones::top_mean_scalar;
     let mut rng = Stream(0x2468_1357_ace0_9bdf);
@@ -702,7 +727,9 @@ fn top_mean_and_pool_row_match_scalar_bit_for_bit() {
             let data = rng.vec(pixels * channels);
             for k in [4usize, 8] {
                 let mut got = vec![0.0f32; channels];
-                assert!(top_mean(&data, channels, k, &mut got));
+                if !top_mean(&data, channels, k, &mut got) {
+                    continue;
+                }
                 let want: Vec<f32> = match (channels, k) {
                     (16, 4) => top_mean_scalar::<16, 4>(&data).to_vec(),
                     (16, 8) => top_mean_scalar::<16, 8>(&data).to_vec(),
@@ -741,7 +768,9 @@ fn top_mean_and_pool_row_match_scalar_bit_for_bit() {
                     }
                 }
                 let mut got = init;
-                assert!(pool_row(&row, size, channels, &mut got));
+                if !pool_row(&row, size, channels, &mut got) {
+                    continue;
+                }
                 for i in 0..got.len() {
                     assert_eq!(
                         got[i].to_bits(),
