@@ -10,6 +10,8 @@ pub(crate) const Q_STACK_CAP: usize = 64 * 48;
 #[derive(Debug, Clone)]
 pub(crate) struct QuantI8 {
     pub(crate) w_packed: Box<[i8]>,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) w_i16: Box<[i16]>,
     pub(crate) w_scale: Box<[f32]>,
     pub(crate) w_col_sum_scaled: Box<[f32]>,
 }
@@ -61,8 +63,27 @@ impl QuantI8 {
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = &mut packed;
+        #[cfg(target_arch = "x86_64")]
+        let mut packed_i16 = vec![0i16; len];
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n_pairs = c_in / 2;
+            let n_j8 = c_out / 8;
+            for kp in 0..n_pairs {
+                for j in 0..n_j8 {
+                    let base = (kp * n_j8 + j) * 16;
+                    for lane in 0..8 {
+                        let co = j * 8 + lane;
+                        packed_i16[base + lane * 2] = i16::from(q[(2 * kp) * c_out + co]);
+                        packed_i16[base + lane * 2 + 1] = i16::from(q[(2 * kp + 1) * c_out + co]);
+                    }
+                }
+            }
+        }
         Self {
             w_packed: packed.into_boxed_slice(),
+            #[cfg(target_arch = "x86_64")]
+            w_i16: packed_i16.into_boxed_slice(),
             w_scale: scale.into_boxed_slice(),
             w_col_sum_scaled: col_sum_scaled.into_boxed_slice(),
         }
@@ -91,10 +112,14 @@ pub(crate) fn conv_relu_residual_i8_with_bounds(
     assert_eq!(input.len(), count * channels);
     assert_eq!(out.len(), count * channels);
     assert_eq!(quant.w_packed.len(), channels * channels);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(quant.w_i16.len(), channels * channels);
     assert_eq!(quant.w_scale.len(), channels);
     assert_eq!(quant.w_col_sum_scaled.len(), channels);
     let refs = QuantRefs {
         w_packed: &quant.w_packed,
+        #[cfg(target_arch = "x86_64")]
+        w_x86: &quant.w_i16,
         w_scale: &quant.w_scale,
         w_col_sum_scaled: &quant.w_col_sum_scaled,
     };
@@ -114,6 +139,30 @@ pub(crate) fn conv_relu_residual_i8_with_bounds(
                 ),
                 48 => super::neon::conv_relu_residual_i8::<12, 2>(
                     input, bias, skip, scale, repeats, refs, bounds, out,
+                ),
+                _ => unreachable!(),
+            }
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(channels, 16 | 24 | 32 | 48)
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: AVX2+FMA were detected and slice lengths were checked above.
+        return unsafe {
+            match channels {
+                16 => super::avx2::conv_relu_residual_i8::<2>(
+                    input, bias, skip, scale, refs, bounds, out,
+                ),
+                24 => super::avx2::conv_relu_residual_i8::<3>(
+                    input, bias, skip, scale, refs, bounds, out,
+                ),
+                32 => super::avx2::conv_relu_residual_i8::<4>(
+                    input, bias, skip, scale, refs, bounds, out,
+                ),
+                48 => super::avx2::conv_relu_residual_i8::<6>(
+                    input, bias, skip, scale, refs, bounds, out,
                 ),
                 _ => unreachable!(),
             }
@@ -305,6 +354,8 @@ pub(crate) fn conv_relu_i8(
     assert_eq!(input.len(), count * c_in);
     let refs = QuantRefs {
         w_packed: &quant.w_packed,
+        #[cfg(target_arch = "x86_64")]
+        w_x86: &quant.w_i16,
         w_scale: &quant.w_scale,
         w_col_sum_scaled: &quant.w_col_sum_scaled,
     };
@@ -327,6 +378,8 @@ pub(crate) fn conv_relu_i8(
 #[derive(Clone, Copy)]
 pub(crate) struct QuantRefs<'a> {
     pub w_packed: &'a [i8],
+    #[cfg(target_arch = "x86_64")]
+    pub w_x86: &'a [i16],
     pub w_scale: &'a [f32],
     pub w_col_sum_scaled: &'a [f32],
 }

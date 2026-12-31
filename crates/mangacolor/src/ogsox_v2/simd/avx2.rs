@@ -1011,3 +1011,152 @@ pub(super) unsafe fn soft_clamp_row(
         i += 1;
     }
 }
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_row_i8_avx2(
+    input: &[f32],
+    n_elems: usize,
+    inv_scale: f32,
+    off: f32,
+    q_ptr: *mut i8,
+) {
+    unsafe {
+        let inv = _mm256_set1_ps(inv_scale);
+        let off_v = _mm256_set1_ps(off);
+        let v128 = _mm256_set1_epi32(128);
+        let mut i = 0usize;
+        while i + 8 <= n_elems {
+            let x = _mm256_loadu_ps(input.as_ptr().add(i));
+            let q = _mm256_sub_epi32(_mm256_cvtps_epi32(_mm256_fmadd_ps(x, inv, off_v)), v128);
+            let lo = _mm256_castsi256_si128(q);
+            let hi = _mm256_extracti128_si256::<1>(q);
+            let s16 = _mm_packs_epi32(lo, hi);
+            let s8 = _mm_packs_epi16(s16, s16);
+            std::ptr::write_unaligned(q_ptr.add(i).cast::<u64>(), _mm_cvtsi128_si64(s8) as u64);
+            i += 8;
+        }
+        while i < n_elems {
+            let q = (input[i].mul_add(inv_scale, off).round_ties_even() as i32 - 128)
+                .clamp(-128, 127) as i8;
+            *q_ptr.add(i) = q;
+            i += 1;
+        }
+    }
+}
+
+/// Exact AVX2 i16 pair dot product (`vpmaddwd`) fallback for the dynamic
+/// `u8 x i8` residual pointwise convolution when AVX-VNNI is unavailable.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn conv_relu_residual_i8<const OUT_GROUPS: usize>(
+    input: &[f32],
+    bias: &[f32],
+    skip: &[f32],
+    scale: &[f32],
+    quant: super::quant::QuantRefs<'_>,
+    bounds: Option<(f32, f32)>,
+    out: &mut [f32],
+) -> bool {
+    let channels = scale.len();
+    let c_out = OUT_GROUPS * 8;
+    if channels != c_out {
+        return false;
+    }
+    let n_pixels = out.len() / c_out;
+    if n_pixels == 0 {
+        return true;
+    }
+    let n_elems = n_pixels * channels;
+    if n_elems > super::quant::Q_STACK_CAP {
+        return false;
+    }
+    let input = &input[..n_elems];
+    let (x_min, x_max) = match bounds {
+        Some(bounds) => bounds,
+        None => unsafe {
+            let mut vmin = _mm256_set1_ps(f32::INFINITY);
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 8 <= n_elems {
+                let v = _mm256_loadu_ps(input.as_ptr().add(i));
+                vmin = _mm256_min_ps(vmin, v);
+                vmax = _mm256_max_ps(vmax, v);
+                i += 8;
+            }
+            let mut min_arr = [0.0f32; 8];
+            let mut max_arr = [0.0f32; 8];
+            _mm256_storeu_ps(min_arr.as_mut_ptr(), vmin);
+            _mm256_storeu_ps(max_arr.as_mut_ptr(), vmax);
+            let mut min = min_arr[0];
+            let mut max = max_arr[0];
+            for k in 1..8 {
+                min = min.min(min_arr[k]);
+                max = max.max(max_arr[k]);
+            }
+            while i < n_elems {
+                min = min.min(input[i]);
+                max = max.max(input[i]);
+                i += 1;
+            }
+            (min, max)
+        },
+    };
+    let range = x_max - x_min;
+    if !x_min.is_finite() || !x_max.is_finite() || !range.is_finite() {
+        return false;
+    }
+    let x_scale = range * (1.0 / 255.0);
+    let inv_scale = 255.0 / range;
+    if range <= 0.0 || !inv_scale.is_finite() || x_scale == 0.0 {
+        return false;
+    }
+    let off = (-f64::from(x_min) * f64::from(inv_scale)) as f32;
+    if !off.is_finite() || off.abs() >= super::quant::QUANT_OFF_SAFE_MAX {
+        return false;
+    }
+    let mut q_stack = std::mem::MaybeUninit::<[i8; super::quant::Q_STACK_CAP]>::uninit();
+    let q_ptr = q_stack.as_mut_ptr().cast::<i8>();
+    unsafe {
+        quantize_row_i8_avx2(input, n_elems, inv_scale, off, q_ptr);
+    }
+    let x_scale_v = _mm256_set1_ps(x_scale);
+    let x_bias_v = _mm256_set1_ps(x_min + 128.0 * x_scale);
+    let zero = _mm256_setzero_ps();
+    let w = quant.w_x86;
+    let k_pairs = channels / 2;
+    for p in 0..n_pixels {
+        let mut acc = [_mm256_setzero_si256(); OUT_GROUPS];
+        for kp in 0..k_pairs {
+            let q0 = unsafe { *q_ptr.add(p * channels + 2 * kp) } as i16;
+            let q1 = unsafe { *q_ptr.add(p * channels + 2 * kp + 1) } as i16;
+            let pair = (q0 as u16 as u32) | ((q1 as u16 as u32) << 16);
+            let a = _mm256_set1_epi32(pair as i32);
+            let base = kp * OUT_GROUPS * 16;
+            for g in 0..OUT_GROUPS {
+                let wv = unsafe { _mm256_loadu_si256(w.as_ptr().add(base + g * 16).cast()) };
+                acc[g] = _mm256_add_epi32(acc[g], _mm256_madd_epi16(a, wv));
+            }
+        }
+        for (g, &value) in acc.iter().enumerate() {
+            let co = g * 8;
+            let es = unsafe {
+                _mm256_mul_ps(x_scale_v, _mm256_loadu_ps(quant.w_scale.as_ptr().add(co)))
+            };
+            let eb = unsafe {
+                _mm256_fmadd_ps(
+                    x_bias_v,
+                    _mm256_loadu_ps(quant.w_col_sum_scaled.as_ptr().add(co)),
+                    _mm256_loadu_ps(bias.as_ptr().add(co)),
+                )
+            };
+            let pre = _mm256_fmadd_ps(_mm256_cvtepi32_ps(value), es, eb);
+            let relu = _mm256_max_ps(pre, zero);
+            let sk = unsafe { _mm256_loadu_ps(skip.as_ptr().add(p * channels + co)) };
+            let sc = unsafe { _mm256_loadu_ps(scale.as_ptr().add(co)) };
+            let res = _mm256_fmadd_ps(sc, relu, sk);
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(p * channels + co), res) };
+        }
+    }
+    true
+}
