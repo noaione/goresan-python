@@ -913,3 +913,58 @@ fn conv_relu_i16_prequant_matches_integer_reference() {
         }
     }
 }
+
+/// Blocks whose `small` values reach their limits, with runs of equal ones and
+/// pairs that differ in one field only.
+fn random_facts(rng: &mut Stream) -> [Facts; 64] {
+    let mut facts = [Facts::default(); 64];
+    for x in 0..64 {
+        let mut value = |limit: f32| (rng.next() / 3.0 * limit).round() as i16;
+        facts[x] = Facts {
+            small: [
+                std::array::from_fn(|_| value(4080.0).abs()),
+                std::array::from_fn(|_| value(255.0)),
+                std::array::from_fn(|_| value(255.0)),
+                std::array::from_fn(|_| value(510.0).abs()),
+            ],
+            solid: None,
+            green_range: (x % 3) as u8,
+        };
+        match x {
+            5 | 6 | 40 | 63 => facts[x] = facts[x - 1],
+            20 => {
+                facts[x] = facts[x - 1];
+                facts[x].green_range += 1;
+            }
+            21..33 => {
+                facts[x] = facts[x - 1];
+                facts[x].small.as_flattened_mut()[x - 21] ^= 1;
+            }
+            _ => {}
+        }
+    }
+    facts[50].small = [[4080, 0, 4080], [255; 3], [-255; 3], [510; 3]];
+    facts
+}
+
+#[test]
+fn tile_statistics_match_scalar() {
+    let mut rng = Stream(0x5bd1_e995_9e37_79b9);
+    for _ in 0..50 {
+        let facts = random_facts(&mut rng);
+        let got = super::moments_row(&facts);
+        assert_eq!(got, super::moments_row_portable(&facts));
+        let repeats = [5, 6, 40, 63].iter().fold(0u64, |bits, x| bits | 1 << x);
+        assert_eq!(got.repeats, repeats);
+    }
+    // The largest sums there can be.
+    let mut facts = [Facts::solid([255, 0, 255]); 64];
+    for facts in &mut facts {
+        facts.small[1] = [255; 3];
+        facts.small[2] = [-255; 3];
+    }
+    assert_eq!(
+        super::moments_row(&facts),
+        super::moments_row_portable(&facts)
+    );
+}

@@ -1,9 +1,13 @@
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
-use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
+use super::super::backbones::{
+    BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock, TILE_BLOCKS,
+};
 use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
-use super::{Columns, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI16, QuantRefs, is_low_chroma_scalar};
+use super::{
+    Columns, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI16, QuantRefs, RowMoments, is_low_chroma_scalar,
+};
 
 /// The shuffle that gathers `channel` of sixteen RGB pixels in one 128-bit
 /// lane from that lane's `chunk`-th 16 bytes; other bytes are zeroed.
@@ -1457,5 +1461,111 @@ pub(super) unsafe fn pool_row<const VECS: usize>(row: &[f32], size: usize, out: 
                 _mm256_storeu_ps(out.as_mut_ptr().add(g * 8), sum);
             }
         }
+    }
+}
+
+/// `(r, g, r, ..)` minus `(g, b, b, ..)` of the pixel sums in the low lanes.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn channel_differences(rgb: __m128i) -> __m128i {
+    let of = _mm_setr_epi8(0, 1, 2, 3, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let from = _mm_setr_epi8(2, 3, 4, 5, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    _mm_sub_epi16(_mm_shuffle_epi8(rgb, of), _mm_shuffle_epi8(rgb, from))
+}
+
+/// The first and the last eight of the twelve values in `facts.small`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn small_values(facts: &Facts) -> [__m128i; 2] {
+    let small = facts.small.as_flattened();
+    // SAFETY: twelve values are readable.
+    [0, 4].map(|at| unsafe { _mm_loadu_si128(small.as_ptr().add(at).cast()) })
+}
+
+/// See [`RowMoments`].
+#[target_feature(enable = "avx2")]
+pub(super) fn moments_row(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
+    let mut sums = _mm256_setzero_si256();
+    let mut squares = _mm256_setzero_si256();
+    // 64 ranges of at most 510 fit in `i16`.
+    let mut ranges = _mm_setzero_si128();
+    let mut repeats = 0u64;
+    let mut before = [_mm_setzero_si128(); 2];
+    let mut green_range = 0;
+    for (x, facts) in facts.iter().enumerate() {
+        let small = small_values(facts);
+        let [low, high] = small;
+        // `(r, g, b)`, then their differences.
+        let differences = _mm_slli_si128::<6>(channel_differences(low));
+        let values = _mm_blend_epi16::<0b111>(differences, low);
+        sums = _mm256_add_epi32(sums, _mm256_cvtepi16_epi32(values));
+        // Zero upper halves, so `madd` squares one value per lane.
+        let sizes = _mm256_cvtepu16_epi32(_mm_abs_epi16(values));
+        squares = _mm256_add_epi32(squares, _mm256_madd_epi16(sizes, sizes));
+        let range = _mm_sub_epi16(_mm_srli_si128::<6>(low), _mm_srli_si128::<4>(high));
+        ranges = _mm_add_epi16(ranges, range);
+        // Whether a block is solid, and its colour, follows from the rest.
+        let changed = _mm_or_si128(
+            _mm_xor_si128(low, before[0]),
+            _mm_xor_si128(high, before[1]),
+        );
+        let same = _mm_testz_si128(changed, changed) == 1 && facts.green_range == green_range;
+        repeats |= u64::from(same) << x;
+        (before, green_range) = (small, facts.green_range);
+    }
+    let mut lanes = [[0i32; 8]; 2];
+    let mut range_lanes = [0i16; 8];
+    // SAFETY: every destination is as wide as its vector.
+    unsafe {
+        _mm256_storeu_si256(lanes[0].as_mut_ptr().cast(), sums);
+        _mm256_storeu_si256(lanes[1].as_mut_ptr().cast(), squares);
+        _mm_storeu_si128(range_lanes.as_mut_ptr().cast(), ranges);
+    }
+    RowMoments {
+        sums: std::array::from_fn(|i| lanes[0][i]),
+        squares: std::array::from_fn(|i| lanes[1][i]),
+        ranges: std::array::from_fn(|i| range_lanes[i]),
+        repeats: repeats & !1,
+    }
+}
+
+/// One row of the separable integer high-pass distance over 64 blocks.
+///
+/// `above`, `here` and `below` are padded by one triple on each side, and
+/// `inside` is the size of a neighbourhood away from the left and right edge.
+#[target_feature(enable = "avx2")]
+pub(super) fn high_pass_row(
+    above: &[i32],
+    here: &[i32],
+    below: &[i32],
+    inside: i32,
+    out: &mut [i32],
+) {
+    const OUT: usize = TILE_BLOCKS * 3;
+    const PADDED: usize = OUT + 6;
+    assert!([above, here, below].iter().all(|row| row.len() == PADDED));
+    assert_eq!(out.len(), OUT);
+    let mut column = [0i32; PADDED];
+    for (((sum, above), here), below) in column.iter_mut().zip(above).zip(here).zip(below) {
+        *sum = above + here + below;
+    }
+    let (count, factor) = (_mm256_set1_epi32(inside), _mm256_set1_epi32(36 / inside));
+    for (i, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        // SAFETY: the last load ends at `OUT + 6`, the padded length.
+        unsafe {
+            let load =
+                |from: &[i32], at: usize| _mm256_loadu_si256(from.as_ptr().add(i * 8 + at).cast());
+            let sum = _mm256_add_epi32(load(&column, 0), load(&column, 3));
+            let sum = _mm256_add_epi32(sum, load(&column, 6));
+            let distance = _mm256_sub_epi32(_mm256_mullo_epi32(count, load(here, 3)), sum);
+            let distance = _mm256_mullo_epi32(_mm256_abs_epi32(distance), factor);
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), distance);
+        }
+    }
+    // The first and last block have a third fewer neighbours.
+    let count = inside / 3 * 2;
+    for i in [0, 1, 2, OUT - 3, OUT - 2, OUT - 1] {
+        let sum = column[i] + column[i + 3] + column[i + 6];
+        out[i] = (count * here[i + 3] - sum).abs() * (36 / count);
     }
 }

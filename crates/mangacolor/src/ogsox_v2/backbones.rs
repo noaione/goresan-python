@@ -248,24 +248,16 @@ impl Moments {
         let mut sums = [0i64; 6];
         let mut squares = [0i64; 6];
         let mut ranges = [0i32; 3];
-        for row in tile {
-            // One plane per value, so the sums vectorize.
-            let mut planes = [[0i16; TILE_BLOCKS]; 6];
-            for (x, facts) in row.facts.iter().enumerate() {
-                let [[red, green, blue], max_d, min_d, _] = facts.small;
-                let values = [red, green, blue, red - green, green - blue, red - blue];
-                for (plane, value) in planes.iter_mut().zip(values) {
-                    plane[x] = value;
-                }
-                for i in 0..3 {
-                    ranges[i] += i32::from(max_d[i] - min_d[i]);
-                }
+        let mut repeats = [0u64; TILE_BLOCKS];
+        for (row, repeats) in tile.iter().zip(&mut repeats) {
+            let row = simd::moments_row(row.facts);
+            *repeats = row.repeats;
+            for i in 0..6 {
+                sums[i] += i64::from(row.sums[i]);
+                squares[i] += i64::from(row.squares[i]);
             }
-            for (i, plane) in planes.iter().enumerate() {
-                // 64 squares of at most 4080 fit in `i32`.
-                let (sum, square) = simd::sum_squares_i16(plane);
-                sums[i] += i64::from(sum);
-                squares[i] += i64::from(square);
+            for i in 0..3 {
+                ranges[i] += i32::from(row.ranges[i]);
             }
         }
         const CELLS: i64 = TILE_CELLS as i64;
@@ -279,11 +271,7 @@ impl Moments {
             var_rgb: std::array::from_fn(variance),
             mean_d: std::array::from_fn(|i| mean(i + 3)),
             var_d: std::array::from_fn(|i| variance(i + 3)),
-            repeats: tile.each_ref().map(|row| {
-                (1..TILE_BLOCKS)
-                    .filter(|&x| row.facts[x] == row.facts[x - 1])
-                    .fold(0, |bits, x| bits | 1 << x)
-            }),
+            repeats,
             range_d: ranges.map(|sum| sum as f32 * (INV_255 * CELL_WEIGHT)),
         }
     }

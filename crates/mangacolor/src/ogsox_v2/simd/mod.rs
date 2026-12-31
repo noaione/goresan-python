@@ -23,7 +23,7 @@ pub(super) use quant::{
 
 use crate::math::{dense_transposed, relu_in_place};
 
-use super::backbones::{BlockRowMut, Facts, Stem, StemBlock, VECTOR};
+use super::backbones::{BlockRowMut, Facts, Stem, StemBlock, TILE_BLOCKS, VECTOR};
 use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
 
 /// Empty skip/scale slices for the non-residual call shape.
@@ -796,6 +796,55 @@ pub(super) fn head_lse_exp_sum(
     }
 }
 
+/// What `Moments` adds up over a row of 64 blocks.
+#[derive(Debug, PartialEq)]
+pub(super) struct RowMoments {
+    /// Of `(r, g, b, r - g, g - b, r - b)`, from the pixel sums of each block.
+    pub sums: [i32; 6],
+    pub squares: [i32; 6],
+    /// Of `max_d - min_d`.
+    pub ranges: [i16; 3],
+    /// A bit for each block with the same facts as the one to its left.
+    pub repeats: u64,
+}
+
+pub(super) fn moments_row(facts: &[Facts]) -> RowMoments {
+    let facts = facts.as_array().expect("a row of a tile");
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected.
+        return unsafe { avx2::moments_row(facts) };
+    }
+    moments_row_portable(facts)
+}
+
+fn moments_row_portable(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
+    // One plane per value, so the sums vectorize.
+    let mut planes = [[0i16; TILE_BLOCKS]; 6];
+    // 64 ranges of at most 510 fit in `i16`.
+    let mut ranges = [0i16; 3];
+    for (x, facts) in facts.iter().enumerate() {
+        let [[red, green, blue], max_d, min_d, _] = facts.small;
+        let values = [red, green, blue, red - green, green - blue, red - blue];
+        for (plane, value) in planes.iter_mut().zip(values) {
+            plane[x] = value;
+        }
+        for i in 0..3 {
+            ranges[i] += max_d[i] - min_d[i];
+        }
+    }
+    // 64 squares of at most 4080 fit in `i32`.
+    let totals = planes.each_ref().map(sum_squares_i16);
+    RowMoments {
+        sums: totals.map(|(sum, _)| sum),
+        squares: totals.map(|(_, square)| square),
+        ranges,
+        repeats: (1..TILE_BLOCKS)
+            .filter(|&x| facts[x] == facts[x - 1])
+            .fold(0, |bits, x| bits | 1 << x),
+    }
+}
+
 /// One row of the separable integer high-pass distance over 64 blocks.
 pub(super) fn high_pass_row(
     above: &[i32],
@@ -808,6 +857,12 @@ pub(super) fn high_pass_row(
     {
         // SAFETY: NEON is part of aarch64; the kernel validates row lengths.
         unsafe { neon::high_pass_row(above, here, below, inside, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected; the kernel validates row lengths.
+        unsafe { avx2::high_pass_row(above, here, below, inside, out) };
+        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
