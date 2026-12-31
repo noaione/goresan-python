@@ -22,6 +22,7 @@ pub const VECTOR: usize = 33 + 65 + 33;
 pub const FOLDS: usize = 5;
 
 const CELL_WEIGHT: f32 = 1.0 / TILE_CELLS as f32;
+const ROW_WEIGHT: f32 = 1.0 / TILE_BLOCKS as f32;
 pub(super) const INV_255: f32 = 1.0 / 255.0;
 pub(super) const INV_4080: f32 = 1.0 / (16.0 * 255.0);
 
@@ -369,17 +370,6 @@ impl ResBlock {
     }
 
     #[inline]
-    fn weights(&self) -> simd::ResBlockWeights<'_> {
-        simd::ResBlockWeights {
-            depthwise: &self.depthwise,
-            depthwise_bias: &self.depthwise_bias,
-            pointwise: &self.pointwise.weight,
-            pointwise_bias: &self.pointwise.bias,
-            scale: &self.scale,
-        }
-    }
-
-    #[inline]
     fn apply_row(
         &self,
         top: &[f32],
@@ -409,28 +399,51 @@ impl ResBlock {
             out_row,
         );
     }
+}
 
-    /// Run `ResBlock` row-by-row in L1d, fusing `max_mean` and an optional
-    /// `avg_pool` pass straight onto each freshly-written output row.
-    fn apply_with_stats<const C: usize>(
-        &self,
-        input: &[f32],
-        side: usize,
-        row_scratch: &mut [f32],
-        out: &mut [f32],
-        pool: Option<(&mut [f32], usize)>,
-    ) -> [[f32; C]; 2] {
-        let row_len = side * C;
-        let dw_row = &mut row_scratch[..row_len];
-        let mut max = [f32::NEG_INFINITY; C];
-        let mut sum = [0.0f32; C];
-        simd::resblock_with_stats(self.weights(), input, side, dw_row, out, &mut max, &mut sum);
-        if let Some((pooled, size)) = pool {
-            avg_pool(out, side, size, C, pooled);
-        }
-        let inv = 1.0 / (side * side) as f32;
-        [max, sum.map(|s| s * inv)]
+/// Run residual blocks over a `side x side` map one row at a time.
+///
+/// `fill` writes a row of the input and `emit` receives each row of the output.
+/// `rings` holds three rows of every block's input and one of the output, which
+/// is all that ever exists of the maps in between.
+fn stream_blocks(
+    blocks: &[ResBlock],
+    side: usize,
+    rings: &mut [Vec<f32>],
+    dw_row: &mut [f32],
+    mut fill: impl FnMut(usize, &mut [f32]),
+    emit: &mut dyn FnMut(usize, &[f32]),
+) {
+    let row_len = side * blocks[0].scale.len();
+    for y in 0..side {
+        fill(y, &mut rings[0][y % 3 * row_len..][..row_len]);
+        advance(blocks, side, rings, &mut dw_row[..row_len], y, emit);
     }
+}
+
+/// Run every row that became ready once row `y` of `rings[0]` was written.
+fn advance(
+    blocks: &[ResBlock],
+    side: usize,
+    rings: &mut [Vec<f32>],
+    dw_row: &mut [f32],
+    y: usize,
+    emit: &mut dyn FnMut(usize, &[f32]),
+) {
+    let row_len = dw_row.len();
+    let ([block, later @ ..], [ring, rings @ ..]) = (blocks, rings) else {
+        return;
+    };
+    emit_ring_ready(ring, row_len, y, side, |y, top, mid, bot| {
+        let slot = if later.is_empty() { 0 } else { y % 3 * row_len };
+        let out = &mut rings[0][slot..slot + row_len];
+        block.apply_row(top, mid, bot, side, dw_row, out);
+        if later.is_empty() {
+            emit(y, out);
+        } else {
+            advance(later, side, rings, dw_row, y, emit);
+        }
+    });
 }
 
 /// Mean over `size x size` cells.
@@ -576,15 +589,11 @@ const D_ROW: usize = (TILE_BLOCKS + 2) * 3;
 
 /// Buffers for one tile, reused over a page.
 pub(super) struct Scratch {
-    input: Vec<f32>,
-    a: Vec<f32>,
-    b: Vec<f32>,
-    c: Vec<f32>,
-    /// Single row buffer for streaming `ResBlock` depthwise output in L1d.
-    row: Vec<f32>,
-    /// Three 3-row rings for streaming `Turbo`'s `stem -> b0 -> b1 -> b2`
-    /// pipeline (and `Avx8`'s `b0 -> b1`) through L2 without full-tile writes.
-    rings: [Vec<f32>; 3],
+    /// Pooled maps, the only ones that are ever whole.
+    maps: [Vec<f32>; 2],
+    /// See [`stream_blocks`]; `turbo` chains the most blocks, three.
+    rings: [Vec<f32>; 4],
+    dw_row: Vec<f32>,
     /// Channel differences of a tile's blocks inside a border of zeros.
     d: Vec<i32>,
     high_pass: Vec<i32>,
@@ -592,14 +601,12 @@ pub(super) struct Scratch {
 
 impl Scratch {
     pub(super) fn new() -> Self {
+        // No row is longer than `turbo`'s, 64 blocks of 24 channels.
+        const LONGEST_ROW: usize = TILE_BLOCKS * 24;
         Self {
-            input: vec![0.0; TILE_CELLS * 29],
-            a: vec![0.0; TILE_CELLS * 24],
-            // Max needed: StructV2 stage 2 projected (32x32x24) = 24,576 floats.
-            b: vec![0.0; 1024 * 24],
-            c: vec![0.0; TILE_CELLS * 24],
-            row: vec![0.0; TILE_BLOCKS * 48],
-            rings: std::array::from_fn(|_| vec![0.0; 3 * TILE_BLOCKS * 24]),
+            maps: [vec![0.0; 1024 * 16], vec![0.0; 256 * 24]],
+            rings: std::array::from_fn(|_| vec![0.0; 3 * LONGEST_ROW]),
+            dw_row: vec![0.0; LONGEST_ROW],
             d: vec![0; (TILE_BLOCKS + 2) * D_ROW],
             high_pass: vec![0; TILE_CELLS * 3],
         }
@@ -629,11 +636,13 @@ impl Avx8 {
         scratch: &mut Scratch,
         out: &mut [f32],
     ) {
-        const ROW_LEN: usize = TILE_BLOCKS * 16;
         let Scratch {
-            a, b, row, rings, ..
+            maps: [middle, coarse],
+            rings,
+            dw_row,
+            ..
         } = scratch;
-        let input = tile.each_ref().map(|row| row.avx8);
+        let (middle, coarse) = (&mut middle[..256 * 16], &mut coarse[..16 * 16]);
         let mut abs_mean = [0.0f32; 8];
         for mean in tile.iter().flat_map(|row| row.avx8_mean) {
             for (sum, mean) in abs_mean.iter_mut().zip(mean) {
@@ -641,53 +650,24 @@ impl Avx8 {
             }
         }
 
-        // Stream blocks[0] into a 3-row ring (12 KB), feed blocks[1]
-        // immediately, and fuse max_mean + avg_pool(4x4) on every output row.
-        let dw_row = &mut row[..ROW_LEN];
-        let ring0 = &mut rings[0][..3 * ROW_LEN];
-        let middle = &mut a[..256 * 16];
         let mut max0 = [f32::NEG_INFINITY; 16];
         let mut sum0 = [0.0f32; 16];
-        let mut out_row = [0.0f32; ROW_LEN];
-        let ran_fused = simd::avx8_pipeline(
-            [self.blocks[0].weights(), self.blocks[1].weights()],
-            &input,
+        stream_blocks(
+            &self.blocks,
+            TILE_BLOCKS,
+            rings,
             dw_row,
-            ring0,
-            &mut out_row,
-            &mut max0,
-            &mut sum0,
-            middle,
+            |y, row| row.copy_from_slice(tile[y].avx8),
+            &mut |y, row| {
+                simd::max_sum_row(row, &mut max0, &mut sum0);
+                avg_pool_row_accum(row, y, 4, 16, middle);
+            },
         );
-        if !ran_fused {
-            for y in 0..TILE_BLOCKS {
-                let top_y = if y == 0 { 1 } else { y - 1 };
-                let bot_y = if y + 1 == TILE_BLOCKS {
-                    TILE_BLOCKS - 2
-                } else {
-                    y + 1
-                };
-                let slot = (y % 3) * ROW_LEN;
-                self.blocks[0].apply_row(
-                    input[top_y],
-                    input[y],
-                    input[bot_y],
-                    TILE_BLOCKS,
-                    dw_row,
-                    &mut ring0[slot..slot + ROW_LEN],
-                );
-                emit_ring_ready(ring0, ROW_LEN, y, TILE_BLOCKS, |out_y, t, m, bt| {
-                    self.blocks[1].apply_row(t, m, bt, TILE_BLOCKS, dw_row, &mut out_row);
-                    simd::max_sum_row(&out_row, &mut max0, &mut sum0);
-                    avg_pool_row_accum(&out_row, out_y, 4, 16, middle);
-                });
-            }
-        }
         let mean0 = sum0.map(|s| s * CELL_WEIGHT);
-        avg_pool(middle, 16, 4, 16, &mut b[..16 * 16]);
+        avg_pool(middle, 16, 4, 16, coarse);
 
         let [max1, mean1] = max_mean::<16>(middle);
-        let [max2, mean2] = max_mean::<16>(&b[..16 * 16]);
+        let [max2, mean2] = max_mean::<16>(coarse);
         let mut features = [0.0f32; 112];
         features[0..16].copy_from_slice(&max0);
         features[16..32].copy_from_slice(&mean0);
@@ -768,26 +748,13 @@ impl Turbo {
         scratch: &mut Scratch,
         out: &mut [f32],
     ) {
-        const FULL: usize = TILE_CELLS * 24;
         let Scratch {
-            input,
-            a,
-            b,
-            c,
-            row,
+            maps: [middle, coarse],
             rings,
+            dw_row,
             ..
         } = scratch;
-
-        let input = &mut input[..TILE_CELLS * 10];
-        for (facts, input) in tile
-            .iter()
-            .flat_map(|row| row.facts)
-            .zip(input.as_chunks_mut::<10>().0)
-        {
-            input[..9].copy_from_slice(&facts.scaled()[..9]);
-            input[9] = f32::from(facts.green_range) * INV_255;
-        }
+        let (middle, coarse) = (&mut middle[..256 * 24], &mut coarse[..16 * 24]);
         let mean_d = moments.mean_d;
 
         let mut tile_bias = [0.0f32; 24];
@@ -798,78 +765,38 @@ impl Turbo {
                 - self.stem_mean_d[2][o] * mean_d[2];
         }
 
-        // Stream stem -> b0 -> b1 -> b2 through three 3-row rings (54 KB total
-        // in L2 instead of three 384 KB full-tile intermediates) in one
-        // dispatched AVX2 frame (avoiding per-row XMM6-15 prologue overhead).
-        const ROW_LEN: usize = TILE_BLOCKS * 24;
-        let dw_row = &mut row[..ROW_LEN];
-        let fine = &mut c[..FULL];
-        let middle = &mut a[..256 * 24];
-        let coarse = &mut b[..16 * 24];
+        let mut in_row = [0.0f32; TILE_BLOCKS * 10];
         let mut max0 = [f32::NEG_INFINITY; 24];
-        let mut sum0 = [0.0f32; 24];
-        let ran_fused = simd::turbo_pipeline(
-            &self.stem.weight,
-            &tile_bias,
-            [
-                self.blocks[0].weights(),
-                self.blocks[1].weights(),
-                self.blocks[2].weights(),
-            ],
-            input,
+        // The deviation needs the mean first, so take both per row and combine
+        // the rows, instead of keeping the whole map for a second pass.
+        let mut row_means = [[0.0f32; 24]; TILE_BLOCKS];
+        let mut variance = [0.0f32; 24];
+        stream_blocks(
+            &self.blocks,
             TILE_BLOCKS,
-            dw_row,
             rings,
-            fine,
-            &mut max0,
-            &mut sum0,
+            dw_row,
+            |y, row| {
+                for (facts, input) in tile[y].facts.iter().zip(in_row.as_chunks_mut::<10>().0) {
+                    input[..9].copy_from_slice(&facts.scaled()[..9]);
+                    input[9] = f32::from(facts.green_range) * INV_255;
+                }
+                self.stem.conv_relu_with_bias(&in_row, &tile_bias, row);
+            },
+            &mut |y, row| {
+                let mean = &mut row_means[y];
+                simd::max_sum_row(row, &mut max0, mean);
+                *mean = mean.map(|sum| sum * ROW_WEIGHT);
+                for (sum, deviation) in variance.iter_mut().zip(deviation(row, mean)) {
+                    *sum += deviation * deviation;
+                }
+                avg_pool_row_accum(row, y, 4, 24, middle);
+            },
         );
-        if !ran_fused {
-            const IN_ROW: usize = TILE_BLOCKS * 10;
-            let [r_stem, r_b0, r_b1] = rings;
-            let (r_stem, r_b0, r_b1) = (
-                &mut r_stem[..3 * ROW_LEN],
-                &mut r_b0[..3 * ROW_LEN],
-                &mut r_b1[..3 * ROW_LEN],
-            );
-            for y in 0..TILE_BLOCKS {
-                let s_slot = (y % 3) * ROW_LEN;
-                self.stem.conv_relu_with_bias(
-                    &input[y * IN_ROW..(y + 1) * IN_ROW],
-                    &tile_bias,
-                    &mut r_stem[s_slot..s_slot + ROW_LEN],
-                );
-                emit_ring_ready(r_stem, ROW_LEN, y, TILE_BLOCKS, |y0, t0, m0, b0| {
-                    let slot0 = (y0 % 3) * ROW_LEN;
-                    self.blocks[0].apply_row(
-                        t0,
-                        m0,
-                        b0,
-                        TILE_BLOCKS,
-                        dw_row,
-                        &mut r_b0[slot0..slot0 + ROW_LEN],
-                    );
-                    emit_ring_ready(r_b0, ROW_LEN, y0, TILE_BLOCKS, |y1, t1, m1, b1| {
-                        let slot1 = (y1 % 3) * ROW_LEN;
-                        self.blocks[1].apply_row(
-                            t1,
-                            m1,
-                            b1,
-                            TILE_BLOCKS,
-                            dw_row,
-                            &mut r_b1[slot1..slot1 + ROW_LEN],
-                        );
-                        emit_ring_ready(r_b1, ROW_LEN, y1, TILE_BLOCKS, |y2, t2, m2, b2| {
-                            let out_row = &mut fine[y2 * ROW_LEN..(y2 + 1) * ROW_LEN];
-                            self.blocks[2].apply_row(t2, m2, b2, TILE_BLOCKS, dw_row, out_row);
-                            simd::max_sum_row(out_row, &mut max0, &mut sum0);
-                        });
-                    });
-                });
-            }
-        }
-        let mean0 = sum0.map(|s| s * CELL_WEIGHT);
-        avg_pool(fine, 64, 4, 24, middle);
+        let [_, mean0] = max_mean::<24>(row_means.as_flattened());
+        let between = deviation(row_means.as_flattened(), &mean0);
+        let deviation0: [f32; 24] =
+            std::array::from_fn(|c| (variance[c] * ROW_WEIGHT + between[c] * between[c]).sqrt());
         avg_pool(middle, 16, 4, 24, coarse);
 
         let [max1, mean1] = max_mean::<24>(middle);
@@ -877,7 +804,7 @@ impl Turbo {
         let mut spatial = [0.0f32; 264];
         spatial[0..24].copy_from_slice(&max0);
         spatial[24..48].copy_from_slice(&mean0);
-        spatial[48..72].copy_from_slice(&deviation(fine, &mean0));
+        spatial[48..72].copy_from_slice(&deviation0);
         spatial[72..96].copy_from_slice(&max1);
         spatial[96..120].copy_from_slice(&top_mean::<24, 8>(middle));
         spatial[120..144].copy_from_slice(&mean1);
@@ -919,50 +846,41 @@ impl Stage {
         })
     }
 
-    /// Runs one stage, fuses `max_mean` and optional 2x2 `avg_pool` onto
-    /// `ResBlock`'s output rows, and returns `[max, mean]`.
+    /// Run one stage over a `side x side` map, writing its 2x2 means to
+    /// `pooled`, and return the maximum and mean per channel.
     fn eval<const C: usize>(
         &self,
-        input: &[f32],
         side: usize,
-        projected: &mut [f32],
-        scratch: &mut [f32],
-        out: &mut [f32],
-        pool_out: Option<&mut [f32]>,
+        fill: impl FnMut(usize, &mut [f32]),
+        rings: &mut [Vec<f32>],
+        dw_row: &mut [f32],
+        mut pooled: Option<&mut [f32]>,
     ) -> [[f32; C]; 2] {
-        self.eval_with_bias(
-            input,
-            &self.project.bias,
+        let mut max = [f32::NEG_INFINITY; C];
+        let mut sum = [0.0f32; C];
+        stream_blocks(
+            std::slice::from_ref(&self.residual),
             side,
-            projected,
-            scratch,
-            out,
-            pool_out,
-        )
+            rings,
+            dw_row,
+            fill,
+            &mut |y, row| {
+                simd::max_sum_row(row, &mut max, &mut sum);
+                if let Some(pooled) = &mut pooled {
+                    avg_pool_row_accum(row, y, 2, C, pooled);
+                }
+            },
+        );
+        let weight = 1.0 / (side * side) as f32;
+        [max, sum.map(|sum| sum * weight)]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_with_bias<const C: usize>(
-        &self,
-        input: &[f32],
-        bias: &[f32],
-        side: usize,
-        projected: &mut [f32],
-        row_scratch: &mut [f32],
-        out: &mut [f32],
-        pool_out: Option<&mut [f32]>,
-    ) -> [[f32; C]; 2] {
-        let length = side * side * C;
+    /// Project a row of an earlier stage's pooled `map`.
+    fn project_row(&self, map: &[f32], y: usize, out: &mut [f32]) {
+        let row_len = out.len() / self.project.outputs * self.project.inputs;
+        let row = &map[y * row_len..][..row_len];
         self.project
-            .conv_relu_with_bias(input, bias, &mut projected[..length]);
-        let pool = pool_out.map(|p| (p, 2));
-        self.residual.apply_with_stats(
-            &projected[..length],
-            side,
-            row_scratch,
-            &mut out[..length],
-            pool,
-        )
+            .conv_relu_with_bias(row, &self.project.bias, out);
     }
 }
 
@@ -1056,17 +974,13 @@ impl StructV2 {
         out: &mut [f32],
     ) {
         let Scratch {
-            input,
-            a,
-            b,
-            c,
-            row,
+            maps: [even, odd],
+            rings,
+            dw_row,
             d,
             high_pass,
-            ..
         } = scratch;
-        let input = &mut input[..TILE_CELLS * 29];
-        let context = stem_input(tile, moments, input, d, high_pass);
+        let context = high_pass_context(tile, moments, d, high_pass);
         let mut tile_bias = [0.0f32; 16];
         for o in 0..16 {
             tile_bias[o] = self.stages[0].project.bias[o]
@@ -1075,22 +989,39 @@ impl StructV2 {
                 - self.stage1_mean_d[2][o] * context[2];
         }
 
-        let mut stage1: [[f32; 16]; 2] = self.stages[0].eval_with_bias(
-            input,
-            &tile_bias,
+        let [first, second, third, fourth] = &self.stages;
+        let mut in_row = [0.0f32; TILE_BLOCKS * 29];
+        let mut stage1: [[f32; 16]; 2] = first.eval(
             64,
-            a,
-            row,
-            c,
-            Some(&mut b[..1024 * 16]),
+            |y, row| {
+                stem_input_row(&tile[y], &context, y, d, high_pass, &mut in_row);
+                first.project.conv_relu_with_bias(&in_row, &tile_bias, row);
+            },
+            rings,
+            dw_row,
+            Some(even),
         );
-        // `stage1`'s `input` is dead once stage 1 finishes, so ping-pong the
-        // pooled maps between `b` and `input` with no extra buffer.
-        let stage2: [[f32; 24]; 2] =
-            self.stages[1].eval(&b[..1024 * 16], 32, a, row, c, Some(&mut input[..256 * 24]));
-        let mut stage3: [[f32; 32]; 2] =
-            self.stages[2].eval(&input[..256 * 24], 16, a, row, c, Some(&mut b[..64 * 32]));
-        let stage4: [[f32; 48]; 2] = self.stages[3].eval(&b[..64 * 32], 8, a, row, c, None);
+        let stage2: [[f32; 24]; 2] = second.eval(
+            32,
+            |y, row| second.project_row(even, y, row),
+            rings,
+            dw_row,
+            Some(odd),
+        );
+        let mut stage3: [[f32; 32]; 2] = third.eval(
+            16,
+            |y, row| third.project_row(odd, y, row),
+            rings,
+            dw_row,
+            Some(even),
+        );
+        let stage4: [[f32; 48]; 2] = fourth.eval(
+            8,
+            |y, row| fourth.project_row(even, y, row),
+            rings,
+            dw_row,
+            None,
+        );
 
         let mut film_in = [0.0f32; 108];
         film_in[0..96].copy_from_slice(stage4.as_flattened());
@@ -1125,12 +1056,15 @@ impl StructV2 {
     }
 }
 
-/// Fill the folded 29 input channels of `struct_v2` and return its 12
-/// page-context features.
-fn stem_input(
+// How far each block sits from the mean of its 3x3 neighbourhood, which holds
+// 4, 6 or 9 blocks.  In units of a 36th, that is exact.
+const HIGH_PASS_UNIT: f32 = INV_4080 / 36.0;
+
+/// Fill the channel differences and the high pass of a tile, and return the 12
+/// page-context features of `struct_v2`.
+fn high_pass_context(
     tile: &Tile<'_>,
     moments: &Moments,
-    input: &mut [f32],
     d: &mut [i32],
     high_pass: &mut [i32],
 ) -> [f32; 12] {
@@ -1141,9 +1075,6 @@ fn stem_input(
         }
     }
 
-    // How far each block sits from the mean of its 3x3 neighbourhood, which
-    // holds 4, 6 or 9 blocks.  In units of a 36th, that is exact.
-    const HIGH_PASS_UNIT: f32 = INV_4080 / 36.0;
     let mut high_pass_sum = [0i32; 3];
     for (y, high_pass) in high_pass
         .as_chunks_mut::<{ TILE_BLOCKS * 3 }>()
@@ -1180,33 +1111,6 @@ fn stem_input(
         }
     }
     let mean_high_pass = high_pass_sum.map(|sum| sum as f32 * (HIGH_PASS_UNIT * CELL_WEIGHT));
-    let clamp_scale = mean_high_pass.map(|mean| 1.0 / (mean + 0.008));
-
-    let mut d_row = [[0.0f32; 3]; TILE_BLOCKS];
-    let mut clamped = [[0.0f32; 3]; TILE_BLOCKS];
-    for (y, input) in input
-        .as_chunks_mut::<{ TILE_BLOCKS * 29 }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let d = &d[(y + 1) * D_ROW + 3..][..TILE_BLOCKS * 3];
-        for (out, &d) in d_row.as_flattened_mut().iter_mut().zip(d) {
-            *out = d as f32 * INV_4080;
-        }
-        simd::soft_clamp_row(&d_row, clamp_scale, 15.0, &mut clamped);
-        let high_pass = high_pass[y * TILE_BLOCKS * 3..].as_chunks::<3>().0;
-        for (x, input) in input.as_chunks_mut::<29>().0.iter_mut().enumerate() {
-            let scaled = tile[y].facts[x].scaled();
-            // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
-            let luma = 0.299 * scaled[0] + 0.587 * scaled[1] + 0.114 * scaled[2];
-            input[..12].copy_from_slice(&scaled);
-            input[12..15].copy_from_slice(&d_row[x].map(|d| d * luma));
-            input[15..18].copy_from_slice(&high_pass[x].map(|v| v as f32 * HIGH_PASS_UNIT));
-            input[18..21].copy_from_slice(&clamped[x]);
-            input[21..29].copy_from_slice(&tile[y].struct_max[x]);
-        }
-    }
 
     let mut context = [0.0; 12];
     context[..3].copy_from_slice(&moments.mean_d);
@@ -1214,6 +1118,36 @@ fn stem_input(
     context[6..9].copy_from_slice(&mean_high_pass);
     context[9..].copy_from_slice(&moments.range_d);
     context
+}
+
+/// Fill the folded 29 input channels of `struct_v2` for one row of blocks.
+fn stem_input_row(
+    row: &BlockRow<'_>,
+    context: &[f32; 12],
+    y: usize,
+    d: &[i32],
+    high_pass: &[i32],
+    input: &mut [f32],
+) {
+    let mut d_row = [[0.0f32; 3]; TILE_BLOCKS];
+    let mut clamped = [[0.0f32; 3]; TILE_BLOCKS];
+    let d = &d[(y + 1) * D_ROW + 3..][..TILE_BLOCKS * 3];
+    for (out, &d) in d_row.as_flattened_mut().iter_mut().zip(d) {
+        *out = d as f32 * INV_4080;
+    }
+    let clamp_scale = std::array::from_fn(|i| 1.0 / (context[6 + i] + 0.008));
+    simd::soft_clamp_row(&d_row, clamp_scale, 15.0, &mut clamped);
+    let high_pass = high_pass[y * TILE_BLOCKS * 3..].as_chunks::<3>().0;
+    for (x, input) in input.as_chunks_mut::<29>().0.iter_mut().enumerate() {
+        let scaled = row.facts[x].scaled();
+        // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
+        let luma = 0.299 * scaled[0] + 0.587 * scaled[1] + 0.114 * scaled[2];
+        input[..12].copy_from_slice(&scaled);
+        input[12..15].copy_from_slice(&d_row[x].map(|d| d * luma));
+        input[15..18].copy_from_slice(&high_pass[x].map(|v| v as f32 * HIGH_PASS_UNIT));
+        input[18..21].copy_from_slice(&clamped[x]);
+        input[21..29].copy_from_slice(&row.struct_max[x]);
+    }
 }
 
 #[derive(Debug, Clone)]
