@@ -150,6 +150,66 @@ const SEAM_RECHECK_MIN: f32 = -0.95;
 const SEAM_RECHECK_MAX: f32 = -0.75;
 const TINT_RECHECK_MIN: f32 = 0.65;
 const TINT_RECHECK_MAX: f32 = 0.85;
+/// A `STRIDE = 256` seam only needs an overlapping re-check when a block near
+/// it has more than this chroma; quiet seams cannot change the score enough.
+const SEAM_CHROMA_MIN: u16 = 10;
+/// Re-run exact FP32 when a fast overlapping pass lands this close to the
+/// decision or tint boundary, allowing most re-checks to stay quantized.
+const SEAM_FP32_MIN: f32 = -0.84;
+const SEAM_FP32_MAX: f32 = -0.77;
+const TINT_FP32_MIN: f32 = 0.68;
+const TINT_FP32_MAX: f32 = 0.82;
+
+#[derive(Clone, Copy, Default)]
+struct SeamEdges {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl SeamEdges {
+    #[inline]
+    const fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+}
+
+struct SeamAxisFlags {
+    prev: Vec<bool>,
+    next: Vec<bool>,
+}
+
+fn seam_axis_flags(starts: &[usize]) -> SeamAxisFlags {
+    let mut prev = vec![false; starts.len()];
+    let mut next = vec![false; starts.len()];
+    for i in 0..starts.len().saturating_sub(1) {
+        if starts[i + 1] - starts[i] > STRIDE {
+            next[i] = true;
+            prev[i + 1] = true;
+        }
+    }
+    SeamAxisFlags { prev, next }
+}
+
+fn tile_seam(x_seams: &SeamAxisFlags, y_seams: &SeamAxisFlags, ix: usize, iy: usize) -> SeamEdges {
+    SeamEdges {
+        left: x_seams.prev[ix],
+        right: x_seams.next[ix],
+        top: y_seams.prev[iy],
+        bottom: y_seams.next[iy],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TilePos {
+    x: usize,
+    y: usize,
+}
+
+fn average_folds(folds: &[f32; FOLDS]) -> f32 {
+    folds.iter().sum::<f32>() / FOLDS as f32
+}
 
 fn score_page(
     model: &OgsoxV2Model,
@@ -160,11 +220,6 @@ fn score_page(
 ) -> [f32; FOLDS] {
     let features = tile_vectors_config_reuse(model, page, stride, mode, reuse_turbo);
     model.head.eval(&features)
-}
-
-fn in_recheck_band(score: f32) -> bool {
-    (SEAM_RECHECK_MIN..=SEAM_RECHECK_MAX).contains(&score)
-        || (TINT_RECHECK_MIN..=TINT_RECHECK_MAX).contains(&score)
 }
 
 /// Native-resolution tile budget for pages with many non-solid tiles.
@@ -436,13 +491,13 @@ fn try_hi_res_budget(
                 Some(color) => *turbo_solids.entry(color).or_insert_with(|| {
                     let mut out = [0.0f32; VECTOR];
                     let view = solid_tile(model, tile, color);
-                    tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    let _ = tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
                     out
                 }),
                 None => {
                     let mut out = [0.0f32; VECTOR];
                     let view = fill_direct_tile(model, page, tx, ty, Mode::Fast, true, tile);
-                    tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
+                    let _ = tile_turbo_vector(model, &view, Mode::Fast, scratch, &mut out);
                     out
                 }
             };
@@ -546,6 +601,55 @@ fn try_hi_res_budget(
     })
 }
 
+/// Whether any pixel near a non-overlapping `STRIDE = 256` seam has chroma
+/// above `limit`.  Only called after a page lands in the seam re-check band,
+/// so normal fast-path pages pay nothing for tracking seam blocks.
+fn page_seam_exceeds(page: &Page, stride: usize, limit: u8) -> bool {
+    const PIXEL_BAND: usize = 16;
+    let ys = tile_starts(page.height, stride);
+    let xs = tile_starts(page.width, stride);
+    let x_seams = seam_axis_flags(&xs);
+    let y_seams = seam_axis_flags(&ys);
+    let channels = page.channels;
+    let row_bytes = page.width * channels;
+    let exceeds = |x0: usize, x1: usize, y0: usize, y1: usize| -> bool {
+        let start = y0 * row_bytes + x0 * channels;
+        let end = (y1 - 1) * row_bytes + x1 * channels;
+        let slice = &page.pixels[start..end];
+        let row_len = (x1 - x0) * channels;
+        for row in slice.chunks(row_len) {
+            for px in row.chunks_exact(channels) {
+                let (r, g, b) = (px[0], px[1], px[2]);
+                if r.abs_diff(g) > limit || g.abs_diff(b) > limit || r.abs_diff(b) > limit {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for (iy, &ty) in ys.iter().enumerate() {
+        for (ix, &tx) in xs.iter().enumerate() {
+            let seam = tile_seam(&x_seams, &y_seams, ix, iy);
+            if !seam.any() {
+                continue;
+            }
+            if seam.left && exceeds(tx, tx + PIXEL_BAND, ty, ty + TILE) {
+                return true;
+            }
+            if seam.right && exceeds(tx + TILE - PIXEL_BAND, tx + TILE, ty, ty + TILE) {
+                return true;
+            }
+            if seam.top && exceeds(tx, tx + TILE, ty, ty + PIXEL_BAND) {
+                return true;
+            }
+            if seam.bottom && exceeds(tx, tx + TILE, ty + TILE - PIXEL_BAND, ty + TILE) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Classify interleaved RGB or RGBA pixels, ignoring alpha.
 pub fn detect(
     model: &OgsoxV2Model,
@@ -559,45 +663,95 @@ pub fn detect(
         return Ok(OgsoxV2Prediction::fast_gray());
     }
     let page = Page::padded(pixels, width, height, channels)?;
-    let mut folds =
-        if let Some(folds) = try_hi_res_budget(model, &page, pixels, width, height, channels) {
-            folds
-        } else {
-            let mut reuse_turbo = None;
-            if model.cascade_enabled {
-                let (turbo_vectors, max_chroma) =
-                    tile_turbo_vectors_config(model, &page, STRIDE_FAST, Mode::Fast);
-                let turbo_head = model.head.eval_turbo_partial(&turbo_vectors);
-                if turbo_head_is_fast_color(turbo_head)
-                    && !is_tinted_gray(pixels, width, height, channels)
-                {
-                    return Ok(OgsoxV2Prediction::from_folds([FAST_COLOR_SCORE; FOLDS]));
-                }
-                if turbo_head_is_fast_gray(turbo_head) && max_chroma <= FAST_GRAY_MAX_CHROMA {
-                    return Ok(OgsoxV2Prediction::from_folds([FAST_GRAY_SCORE; FOLDS]));
-                }
-                reuse_turbo = Some(turbo_vectors);
+    let mut tinted_cache: Option<bool> = None;
+    let check_tinted = |cache: &mut Option<bool>| -> bool {
+        *cache.get_or_insert_with(|| is_tinted_gray(pixels, width, height, channels))
+    };
+
+    let mut folds;
+    let mut fast_features: Option<Vec<[f32; VECTOR]>> = None;
+    if let Some(budget_folds) = try_hi_res_budget(model, &page, pixels, width, height, channels) {
+        folds = budget_folds;
+    } else {
+        let mut reuse_turbo = None;
+        if model.cascade_enabled {
+            let (turbo_vectors, max_chroma) =
+                tile_turbo_vectors_config(model, &page, STRIDE_FAST, Mode::Fast);
+            let turbo_head = model.head.eval_turbo_partial(&turbo_vectors);
+            if turbo_head_is_fast_color(turbo_head) && !check_tinted(&mut tinted_cache) {
+                return Ok(OgsoxV2Prediction::from_folds([FAST_COLOR_SCORE; FOLDS]));
             }
-            score_page(
+            if turbo_head_is_fast_gray(turbo_head) && max_chroma <= FAST_GRAY_MAX_CHROMA {
+                return Ok(OgsoxV2Prediction::from_folds([FAST_GRAY_SCORE; FOLDS]));
+            }
+            reuse_turbo = Some(turbo_vectors);
+        }
+        let features = tile_vectors_config_reuse(
+            model,
+            &page,
+            STRIDE_FAST,
+            Mode::Fast,
+            reuse_turbo.as_deref(),
+        );
+        folds = model.head.eval(&features);
+        fast_features = Some(features);
+    }
+
+    let score = average_folds(&folds);
+    let needs_overlap = page.width > TILE + STRIDE || page.height > TILE + STRIDE;
+    let quantized = cfg!(target_arch = "aarch64");
+    let seam_band = (SEAM_RECHECK_MIN..=SEAM_RECHECK_MAX).contains(&score);
+    let tint_band = (TINT_RECHECK_MIN..=TINT_RECHECK_MAX).contains(&score);
+    let recheck = if seam_band || tint_band {
+        let tinted = check_tinted(&mut tinted_cache);
+        if tint_band && tinted {
+            Some((needs_overlap, TINT_FP32_MIN..=TINT_FP32_MAX))
+        } else if seam_band && !tinted {
+            Some((
+                needs_overlap && page_seam_exceeds(&page, STRIDE_FAST, SEAM_CHROMA_MIN as u8),
+                SEAM_FP32_MIN..=SEAM_FP32_MAX,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((run_overlap, fp32_band)) = recheck {
+        if run_overlap {
+            let mut reuse = HashMap::new();
+            if let Some(features) = fast_features.as_deref() {
+                let ys = tile_starts(page.height, STRIDE_FAST);
+                let xs = tile_starts(page.width, STRIDE_FAST);
+                for (iy, &ty) in ys.iter().enumerate() {
+                    for (ix, &tx) in xs.iter().enumerate() {
+                        reuse.insert((tx, ty), features[iy * xs.len() + ix]);
+                    }
+                }
+            }
+            let features = tile_vectors_config_reuse_full(
                 model,
                 &page,
-                STRIDE_FAST,
+                STRIDE,
                 Mode::Fast,
-                reuse_turbo.as_deref(),
-            )
-        };
-    let score = folds.iter().sum::<f32>() / FOLDS as f32;
-    if in_recheck_band(score) {
-        let needs_overlap = page.width > TILE + STRIDE || page.height > TILE + STRIDE;
-        let quantized = cfg!(target_arch = "aarch64");
-        if needs_overlap || quantized {
-            folds = score_page(model, &page, STRIDE, Mode::Fp32, None);
+                None,
+                Some(&reuse),
+            );
+            let fast_folds = model.head.eval(&features);
+            if quantized && fp32_band.contains(&average_folds(&fast_folds)) {
+                folds = score_page(model, &page, STRIDE, Mode::Fp32, None);
+            } else {
+                folds = fast_folds;
+            }
+        } else if quantized && fp32_band.contains(&score) {
+            folds = score_page(model, &page, STRIDE_FAST, Mode::Fp32, None);
         }
     }
+
     let mut prediction = OgsoxV2Prediction::from_folds(folds);
     if prediction.is_color
         && prediction.score < TINT_RESCUE_MAX_SCORE
-        && is_tinted_gray(pixels, width, height, channels)
+        && check_tinted(&mut tinted_cache)
     {
         prediction.is_color = false;
         prediction.tinted_gray = true;
@@ -729,10 +883,21 @@ fn tile_vectors_config_reuse(
     mode: Mode,
     reuse_turbo: Option<&[[f32; VECTOR]]>,
 ) -> Vec<[f32; VECTOR]> {
+    tile_vectors_config_reuse_full(model, page, stride, mode, reuse_turbo, None)
+}
+
+fn tile_vectors_config_reuse_full(
+    model: &OgsoxV2Model,
+    page: &Page,
+    stride: usize,
+    mode: Mode,
+    reuse_turbo: Option<&[[f32; VECTOR]]>,
+    reuse_full: Option<&HashMap<(usize, usize), [f32; VECTOR]>>,
+) -> Vec<[f32; VECTOR]> {
     SESSION.with(|session| {
         let mut session = session.borrow_mut();
         let session = session.get_or_insert_with(Session::new);
-        tile_vectors_with(model, page, stride, mode, reuse_turbo, session)
+        tile_vectors_with(model, page, stride, mode, reuse_turbo, reuse_full, session)
     })
 }
 
@@ -750,12 +915,10 @@ fn visit_tiles<R>(
     shared: &mut Vec<Option<SharedRows>>,
     mode: Mode,
     ints_only: bool,
-    mut visit: impl FnMut(&Tile<'_>, Option<[u8; 3]>, &mut Option<SharedRows>) -> R,
+    mut visit: impl FnMut(&TilePos, &Tile<'_>, Option<[u8; 3]>, &mut Option<SharedRows>) -> R,
 ) -> Vec<R> {
-    let (rows, columns) = (
-        tile_starts(page.height, stride),
-        tile_starts(page.width, stride),
-    );
+    let rows = tile_starts(page.height, stride);
+    let columns = tile_starts(page.width, stride);
     shared.clear();
     shared.resize(columns.len(), None);
     tile.resize(TILE_CELLS);
@@ -808,7 +971,8 @@ fn visit_tiles<R>(
                 }
             });
             let solid = solid_color(&view);
-            results.push(visit(&view, solid, &mut shared[column]));
+            let pos = TilePos { x, y };
+            results.push(visit(&pos, &view, solid, &mut shared[column]));
         }
     }
     results
@@ -820,6 +984,7 @@ fn tile_vectors_with(
     stride: usize,
     mode: Mode,
     reuse_turbo: Option<&[[f32; VECTOR]]>,
+    reuse_full: Option<&HashMap<(usize, usize), [f32; VECTOR]>>,
     session: &mut Session,
 ) -> Vec<[f32; VECTOR]> {
     let Session {
@@ -843,7 +1008,12 @@ fn tile_vectors_with(
         shared,
         mode,
         false,
-        |view, solid, slot| {
+        |pos, view, solid, slot| {
+            if let Some(cached) = reuse_full.and_then(|map| map.get(&(pos.x, pos.y))) {
+                *slot = None;
+                index += 1;
+                return *cached;
+            }
             let reuse = reuse_turbo.map(|vectors| &vectors[index]);
             index += 1;
             match solid {
@@ -920,13 +1090,13 @@ fn tile_turbo_vectors_config(
             shared,
             mode,
             true,
-            |view, solid, slot| {
+            |_pos, view, solid, slot| {
                 let (vector, chroma) = match solid {
                     Some(color) => {
                         *slot = None;
                         let vector = *turbo_solids.entry(color).or_insert_with(|| {
                             let mut out = [0.0f32; VECTOR];
-                            tile_turbo_vector(model, view, mode, scratch, &mut out);
+                            let _ = tile_turbo_vector(model, view, mode, scratch, &mut out);
                             out
                         });
                         (vector, chroma_of_color(color))
