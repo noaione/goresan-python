@@ -232,7 +232,7 @@ impl Session {
     fn new() -> Self {
         Self {
             ring: Vec::new(),
-            tile: vec![StemBlock::default(); TILE_CELLS],
+            tile: Vec::new(),
             scratch: Scratch::new(),
             solids: HashMap::new(),
         }
@@ -276,26 +276,32 @@ fn tile_vectors_with(
             let end = y / BLOCK + TILE_BLOCKS;
             for block_y in filled..end {
                 let slot = block_y % TILE_BLOCKS * grid;
-                for (block_x, block) in ring[slot..slot + grid].iter_mut().enumerate() {
-                    *block = stem_block(model, page, block_x * BLOCK, block_y * BLOCK);
-                }
+                stem_row(
+                    model,
+                    page,
+                    0,
+                    block_y * BLOCK,
+                    &mut ring[slot..slot + grid],
+                );
             }
             filled = end;
         }
         for &x in &columns {
-            if row_on_grid && x % BLOCK == 0 {
-                for (dy, row) in tile.as_chunks_mut::<TILE_BLOCKS>().0.iter_mut().enumerate() {
+            let tile_rows: Tile<'_> = if row_on_grid && x % BLOCK == 0 {
+                std::array::from_fn(|dy| {
                     let slot = (y / BLOCK + dy) % TILE_BLOCKS * grid + x / BLOCK;
-                    row.copy_from_slice(&ring[slot..slot + TILE_BLOCKS]);
-                }
+                    &ring[slot..slot + TILE_BLOCKS]
+                })
             } else {
+                tile.resize(TILE_CELLS, StemBlock::default());
                 fill_tile(model, page, x, y, tile);
-            }
-            let vector = match solid_color(tile) {
+                std::array::from_fn(|dy| &tile[dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS])
+            };
+            let vector = match solid_color(&tile_rows) {
                 Some(color) => *solids
                     .entry(color)
-                    .or_insert_with(|| tile_vector(model, tile, scratch)),
-                None => tile_vector(model, tile, scratch),
+                    .or_insert_with(|| tile_vector(model, &tile_rows, scratch)),
+                None => tile_vector(model, &tile_rows, scratch),
             };
             vectors.push(vector);
         }
@@ -303,19 +309,21 @@ fn tile_vectors_with(
     vectors
 }
 
-fn fill_tile(model: &OgsoxV2Model, page: &Page, x: usize, y: usize, tile: &mut Tile) {
-    for (index, block) in tile.iter_mut().enumerate() {
-        let (block_x, block_y) = (index % TILE_BLOCKS, index / TILE_BLOCKS);
-        *block = stem_block(model, page, x + block_x * BLOCK, y + block_y * BLOCK);
+fn fill_tile(model: &OgsoxV2Model, page: &Page, x: usize, y: usize, tile: &mut [StemBlock]) {
+    for (block_y, row) in tile.as_chunks_mut::<TILE_BLOCKS>().0.iter_mut().enumerate() {
+        stem_row(model, page, x, y + block_y * BLOCK, row);
     }
 }
 
-fn solid_color(tile: &Tile) -> Option<[u8; 3]> {
-    let color = tile[0].solid;
-    color.filter(|_| tile.iter().all(|block| block.solid == color))
+fn solid_color(tile: &Tile<'_>) -> Option<[u8; 3]> {
+    let color = tile[0][0].solid;
+    color.filter(|_| {
+        tile.iter()
+            .all(|row| row.iter().all(|block| block.solid == color))
+    })
 }
 
-fn tile_vector(model: &OgsoxV2Model, tile: &Tile, scratch: &mut Scratch) -> [f32; VECTOR] {
+fn tile_vector(model: &OgsoxV2Model, tile: &Tile<'_>, scratch: &mut Scratch) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
     model.struct_v2.eval(tile, scratch, &mut vector[..33]);
     model.turbo.eval(tile, scratch, &mut vector[33..98]);
@@ -332,9 +340,9 @@ fn tile_vector(model: &OgsoxV2Model, tile: &Tile, scratch: &mut Scratch) -> [f32
     })
 }
 
-/// Reduce the 4x4 pixels at `(x, y)`.
-fn stem_block(model: &OgsoxV2Model, page: &Page, x: usize, y: usize) -> StemBlock {
-    simd::stem_block(
+/// Reduce a row of 4x4 pixel blocks starting at `(x, y)`.
+fn stem_row(model: &OgsoxV2Model, page: &Page, x: usize, y: usize, out: &mut [StemBlock]) {
+    simd::stem_row(
         &page.pixels,
         page.width,
         page.channels,
@@ -342,7 +350,8 @@ fn stem_block(model: &OgsoxV2Model, page: &Page, x: usize, y: usize) -> StemBloc
         y,
         &model.avx8.stem,
         &model.struct_v2.stem,
-    )
+        out,
+    );
 }
 
 #[cfg(test)]
@@ -394,7 +403,9 @@ mod tests {
         for y in tile_starts(700) {
             for x in tile_starts(301) {
                 fill_tile(&model, &page, x, y, &mut tile);
-                expected.push(tile_vector(&model, &tile, &mut scratch));
+                let rows: Tile<'_> =
+                    std::array::from_fn(|dy| &tile[dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS]);
+                expected.push(tile_vector(&model, &rows, &mut scratch));
             }
         }
         assert_eq!(tile_vectors(&model, &page), expected);

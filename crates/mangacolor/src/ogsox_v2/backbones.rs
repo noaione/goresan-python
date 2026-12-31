@@ -20,26 +20,62 @@ pub const VECTOR: usize = 33 + 65 + 33;
 pub const FOLDS: usize = 5;
 
 const CELL_WEIGHT: f32 = 1.0 / TILE_CELLS as f32;
+pub(super) const INV_255: f32 = 1.0 / 255.0;
+pub(super) const INV_4080: f32 = 1.0 / (16.0 * 255.0);
 
 /// The reductions of one 4x4 pixel block that the backbones share.
 ///
+/// Packed to exactly 128 bytes (two cache lines): the block sums and
+/// differences are exact small integers converted to `f32` when read.
 /// `d` is the channel differences `(r - g, g - b, r - b)`.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) struct StemBlock {
-    pub mean_rgb: [f32; 3],
-    pub max_d: [f32; 3],
-    pub min_d: [f32; 3],
-    pub green_range: f32,
-    /// Largest `|max(d) + min(d)|` among the four 2x2 quarters.
-    pub quarter_mid: [f32; 3],
     pub avx8_max: [f32; 8],
     pub avx8_mean: [f32; 8],
     pub struct_max: [f32; 8],
+    /// Sum of the 16 pixel values per channel, in `0..=4080`.
+    pub sum_rgb: [u16; 3],
+    pub max_d: [i16; 3],
+    pub min_d: [i16; 3],
+    /// Largest `|max(d) + min(d)|` among the four 2x2 quarters, in `0..=510`.
+    pub quarter_mid: [u16; 3],
     /// The colour of a block whose 16 pixels are identical.
     pub solid: Option<[u8; 3]>,
+    pub green_range: u8,
 }
 
-pub(super) type Tile = [StemBlock];
+const _: () = assert!(std::mem::size_of::<StemBlock>() == 128);
+
+impl StemBlock {
+    #[inline]
+    pub(super) fn mean_rgb(&self) -> [f32; 3] {
+        self.sum_rgb.map(|sum| f32::from(sum) * INV_4080)
+    }
+
+    #[inline]
+    pub(super) fn max_d_f32(&self) -> [f32; 3] {
+        self.max_d.map(|v| f32::from(v) * INV_255)
+    }
+
+    #[inline]
+    pub(super) fn min_d_f32(&self) -> [f32; 3] {
+        self.min_d.map(|v| f32::from(v) * INV_255)
+    }
+
+    #[inline]
+    pub(super) fn quarter_mid_f32(&self) -> [f32; 3] {
+        self.quarter_mid.map(|v| f32::from(v) * INV_255)
+    }
+
+    #[inline]
+    pub(super) fn green_range_f32(&self) -> f32 {
+        f32::from(self.green_range) * INV_255
+    }
+}
+
+/// 64 borrowed row slices of 64 blocks each, so aligned tiles read straight
+/// out of the block ring without copying.
+pub(super) type Tile<'a> = [&'a [StemBlock]; TILE_BLOCKS];
 
 /// A 3 to 8 channel 1x1 convolution, kept per input channel.
 #[derive(Debug, Clone)]
@@ -100,16 +136,9 @@ impl Dense {
         out
     }
 
-    /// Apply to every pixel, then ReLU.
-    fn conv_relu(&self, input: &[f32], out: &mut [f32]) {
-        simd::conv_relu(
-            input,
-            &self.weight,
-            self.outputs,
-            self.inputs,
-            &self.bias,
-            out,
-        );
+    /// Apply to every pixel with an explicit bias, then ReLU.
+    fn conv_relu_with_bias(&self, input: &[f32], bias: &[f32], out: &mut [f32]) {
+        simd::conv_relu(input, &self.weight, self.outputs, self.inputs, bias, out);
     }
 }
 
@@ -158,17 +187,32 @@ impl ResBlock {
         })
     }
 
-    fn apply(&self, input: &[f32], side: usize, scratch: &mut [f32], out: &mut [f32]) {
-        simd::depthwise_reflect(input, side, &self.depthwise, &self.depthwise_bias, scratch);
-        simd::conv_relu_residual(
-            scratch,
-            &self.pointwise.weight,
-            self.pointwise.inputs,
-            &self.pointwise.bias,
-            input,
-            &self.scale,
-            out,
-        );
+    fn apply(&self, input: &[f32], side: usize, row_scratch: &mut [f32], out: &mut [f32]) {
+        let channels = self.pointwise.inputs;
+        let row_len = side * channels;
+        let row_buf = &mut row_scratch[..row_len];
+        for y in 0..side {
+            // Stream one depthwise row through L1d directly into pointwise
+            // conv + ReLU + residual, avoiding a full-tile intermediate write.
+            simd::depthwise_reflect_row(
+                input,
+                side,
+                y,
+                &self.depthwise,
+                &self.depthwise_bias,
+                row_buf,
+            );
+            let row_off = y * row_len;
+            simd::conv_relu_residual(
+                row_buf,
+                &self.pointwise.weight,
+                channels,
+                &self.pointwise.bias,
+                &input[row_off..row_off + row_len],
+                &self.scale,
+                &mut out[row_off..row_off + row_len],
+            );
+        }
     }
 }
 
@@ -313,6 +357,8 @@ pub(super) struct Scratch {
     a: Vec<f32>,
     b: Vec<f32>,
     c: Vec<f32>,
+    /// Single row buffer for streaming `ResBlock` depthwise output in L1d.
+    row: Vec<f32>,
     d: Vec<[f32; 3]>,
     high_pass: Vec<[f32; 3]>,
     top: [f32; 256],
@@ -321,10 +367,12 @@ pub(super) struct Scratch {
 impl Scratch {
     pub(super) fn new() -> Self {
         Self {
-            input: vec![0.0; TILE_CELLS * 49],
+            input: vec![0.0; TILE_CELLS * 29],
             a: vec![0.0; TILE_CELLS * 24],
-            b: vec![0.0; TILE_CELLS * 24],
+            // Max needed: StructV2 stage 2 projected (32x32x24) = 24,576 floats.
+            b: vec![0.0; 1024 * 24],
             c: vec![0.0; TILE_CELLS * 24],
+            row: vec![0.0; TILE_BLOCKS * 48],
             d: vec![[0.0; 3]; TILE_CELLS],
             high_pass: vec![[0.0; 3]; TILE_CELLS],
             top: [0.0; 256],
@@ -348,14 +396,25 @@ impl Avx8 {
         })
     }
 
-    pub(super) fn eval(&self, tile: &Tile, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(super) fn eval(&self, tile: &Tile<'_>, scratch: &mut Scratch, out: &mut [f32]) {
         const FULL: usize = TILE_CELLS * 16;
-        let Scratch { input, a, b, c, .. } = scratch;
+        let Scratch {
+            input,
+            a,
+            b,
+            c,
+            row,
+            ..
+        } = scratch;
         let input = &mut input[..FULL];
         let mut stem_mean = [0.0f32; 8];
         let mut abs_mean = [0.0f32; 8];
-        for (block, input) in tile.iter().zip(input.as_chunks_mut::<16>().0) {
-            let stem = self.stem.eval(block.mean_rgb);
+        for (block, input) in tile
+            .iter()
+            .flat_map(|row| row.iter())
+            .zip(input.as_chunks_mut::<16>().0)
+        {
+            let stem = self.stem.eval(block.mean_rgb());
             input[..8].copy_from_slice(&block.avx8_max);
             input[8..].copy_from_slice(&stem);
             for i in 0..8 {
@@ -364,8 +423,8 @@ impl Avx8 {
             }
         }
 
-        self.blocks[0].apply(input, 64, &mut b[..FULL], &mut a[..FULL]);
-        self.blocks[1].apply(&a[..FULL], 64, &mut b[..FULL], &mut c[..FULL]);
+        self.blocks[0].apply(input, 64, row, &mut a[..FULL]);
+        self.blocks[1].apply(&a[..FULL], 64, row, &mut c[..FULL]);
         avg_pool(&c[..FULL], 64, 4, 16, &mut a[..256 * 16]);
         avg_pool(&a[..256 * 16], 16, 4, 16, &mut b[..16 * 16]);
 
@@ -391,7 +450,11 @@ impl Avx8 {
 
 #[derive(Debug, Clone)]
 pub(super) struct Turbo {
+    /// Folded `22 -> 24` stem over `(mean_rgb, max_d, min_d, green_range)`.
     stem: Dense,
+    /// Original weights of the centred `d - mean_d` inputs, folded into the
+    /// per-tile bias once per tile.
+    stem_mean_d: [[f32; 24]; 3],
     blocks: [ResBlock; 3],
     global: Dense,
     global_norm: LayerNorm,
@@ -403,8 +466,31 @@ pub(super) struct Turbo {
 
 impl Turbo {
     pub(super) fn read(reader: &mut Reader) -> Result<Self> {
+        let raw_w = reader.floats(24 * 22)?;
+        let raw_b = reader.floats(24)?;
+        let mut folded = vec![0.0f32; 10 * 24];
+        let mut stem_mean_d = [[0.0f32; 24]; 3];
+        for o in 0..24 {
+            let w = |i: usize| f64::from(raw_w[o * 22 + i]);
+            let wd = [w(3) + w(18), w(4) + w(19), w(5) + w(20)];
+            folded[o] = (w(0) + wd[0] + wd[2]) as f32;
+            folded[24 + o] = (w(1) - wd[0] + wd[1]) as f32;
+            folded[2 * 24 + o] = (w(2) - wd[1] - wd[2]) as f32;
+            for i in 0..3 {
+                folded[(3 + i) * 24 + o] = (w(6 + i) + w(12 + i) + w(15 + i)) as f32;
+                folded[(6 + i) * 24 + o] = (w(9 + i) + w(12 + i) - w(15 + i)) as f32;
+                stem_mean_d[i][o] = raw_w[o * 22 + 18 + i];
+            }
+            folded[9 * 24 + o] = raw_w[o * 22 + 21];
+        }
         Ok(Self {
-            stem: Dense::read(reader, 22, 24)?,
+            stem: Dense {
+                inputs: 10,
+                outputs: 24,
+                weight: folded.into_boxed_slice(),
+                bias: raw_b,
+            },
+            stem_mean_d,
             blocks: [
                 ResBlock::read(reader, 24)?,
                 ResBlock::read(reader, 24)?,
@@ -419,56 +505,69 @@ impl Turbo {
         })
     }
 
-    pub(super) fn eval(&self, tile: &Tile, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(super) fn eval(&self, tile: &Tile<'_>, scratch: &mut Scratch, out: &mut [f32]) {
         const FULL: usize = TILE_CELLS * 24;
         let Scratch {
             input,
             a,
             b,
             c,
+            row,
             top,
             ..
         } = scratch;
 
-        let mut mean_rgb = [0.0f32; 3];
-        let mut mean_d = [0.0f32; 3];
-        for block in tile {
-            let d = differences(block.mean_rgb);
-            for i in 0..3 {
-                mean_rgb[i] += block.mean_rgb[i];
-                mean_d[i] += d[i];
+        let mut sum_rgb = [0u32; 3];
+        for row in tile {
+            for block in *row {
+                for i in 0..3 {
+                    sum_rgb[i] += u32::from(block.sum_rgb[i]);
+                }
             }
         }
-        let mean_rgb = mean_rgb.map(|sum| sum * CELL_WEIGHT);
-        let mean_d = mean_d.map(|sum| sum * CELL_WEIGHT);
+        let inv_total = INV_4080 * CELL_WEIGHT;
+        let mean_rgb = sum_rgb.map(|sum| sum as f32 * inv_total);
+        let mean_d = differences(mean_rgb);
 
         let mut var_rgb = [0.0f32; 3];
         let mut var_d = [0.0f32; 3];
-        let input = &mut input[..TILE_CELLS * 22];
-        for (block, input) in tile.iter().zip(input.as_chunks_mut::<22>().0) {
-            let d = differences(block.mean_rgb);
+        let input = &mut input[..TILE_CELLS * 10];
+        for (block, input) in tile
+            .iter()
+            .flat_map(|row| row.iter())
+            .zip(input.as_chunks_mut::<10>().0)
+        {
+            let rgb = block.mean_rgb();
+            let d = differences(rgb);
+            let max_d = block.max_d_f32();
+            let min_d = block.min_d_f32();
             for i in 0..3 {
-                let centered_rgb = block.mean_rgb[i] - mean_rgb[i];
+                let centered_rgb = rgb[i] - mean_rgb[i];
                 let centered_d = d[i] - mean_d[i];
                 var_rgb[i] += centered_rgb * centered_rgb;
                 var_d[i] += centered_d * centered_d;
-                input[i] = block.mean_rgb[i];
-                input[3 + i] = d[i];
-                input[6 + i] = block.max_d[i];
-                input[9 + i] = block.min_d[i];
-                input[12 + i] = block.max_d[i] + block.min_d[i];
-                input[15 + i] = block.max_d[i] - block.min_d[i];
-                input[18 + i] = centered_d;
             }
-            input[21] = block.green_range;
+            input[0..3].copy_from_slice(&rgb);
+            input[3..6].copy_from_slice(&max_d);
+            input[6..9].copy_from_slice(&min_d);
+            input[9] = block.green_range_f32();
         }
         let std_rgb = var_rgb.map(|sum| (sum * CELL_WEIGHT).sqrt());
         let std_d = var_d.map(|sum| (sum * CELL_WEIGHT).sqrt());
 
-        self.stem.conv_relu(input, &mut a[..FULL]);
-        self.blocks[0].apply(&a[..FULL], 64, &mut b[..FULL], &mut c[..FULL]);
-        self.blocks[1].apply(&c[..FULL], 64, &mut b[..FULL], &mut a[..FULL]);
-        self.blocks[2].apply(&a[..FULL], 64, &mut b[..FULL], &mut c[..FULL]);
+        let mut tile_bias = [0.0f32; 24];
+        for o in 0..24 {
+            tile_bias[o] = self.stem.bias[o]
+                - self.stem_mean_d[0][o] * mean_d[0]
+                - self.stem_mean_d[1][o] * mean_d[1]
+                - self.stem_mean_d[2][o] * mean_d[2];
+        }
+
+        self.stem
+            .conv_relu_with_bias(input, &tile_bias, &mut a[..FULL]);
+        self.blocks[0].apply(&a[..FULL], 64, row, &mut c[..FULL]);
+        self.blocks[1].apply(&c[..FULL], 64, row, &mut a[..FULL]);
+        self.blocks[2].apply(&a[..FULL], 64, row, &mut c[..FULL]);
         let (fine, middle, coarse) = (&c[..FULL], &mut a[..256 * 24], &mut b[..16 * 24]);
         avg_pool(fine, 64, 4, 24, middle);
         avg_pool(middle, 16, 4, 24, coarse);
@@ -531,14 +630,23 @@ impl Stage {
         scratch: &mut [f32],
         out: &mut [f32],
     ) -> [[f32; C]; 2] {
+        self.eval_with_bias(input, &self.project.bias, side, projected, scratch, out)
+    }
+
+    fn eval_with_bias<const C: usize>(
+        &self,
+        input: &[f32],
+        bias: &[f32],
+        side: usize,
+        projected: &mut [f32],
+        row_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> [[f32; C]; 2] {
         let length = side * side * C;
-        self.project.conv_relu(input, &mut projected[..length]);
-        self.residual.apply(
-            &projected[..length],
-            side,
-            &mut scratch[..length],
-            &mut out[..length],
-        );
+        self.project
+            .conv_relu_with_bias(input, bias, &mut projected[..length]);
+        self.residual
+            .apply(&projected[..length], side, row_scratch, &mut out[..length]);
         max_mean(&out[..length])
     }
 }
@@ -546,6 +654,9 @@ impl Stage {
 #[derive(Debug, Clone)]
 pub(super) struct StructV2 {
     pub stem: Stem,
+    /// Original weights of the centred `d - mean_d` inputs in stage 1, folded
+    /// into the per-tile bias once per tile.
+    stage1_mean_d: [[f32; 16]; 3],
     stages: [Stage; 4],
     film_norm: LayerNorm,
     film_hidden: Dense,
@@ -555,10 +666,62 @@ pub(super) struct StructV2 {
 
 impl StructV2 {
     pub(super) fn read(reader: &mut Reader) -> Result<Self> {
+        let stem = Stem::read(reader)?;
+        let raw_w = reader.floats(16 * 49)?;
+        let raw_b = reader.floats(16)?;
+        let mut folded = vec![0.0f32; 29 * 16];
+        let mut bias = vec![0.0f32; 16];
+        let mut stage1_mean_d = [[0.0f32; 16]; 3];
+        let [s_wr, s_wg, s_wb] = &stem.weight;
+        for o in 0..16 {
+            let w = |i: usize| f64::from(raw_w[o * 49 + i]);
+            let wd = [
+                w(0) + w(21) + w(30),
+                w(1) + w(22) + w(31),
+                w(2) + w(23) + w(32),
+            ];
+            let mut sr = 0.0f64;
+            let mut sg = 0.0f64;
+            let mut sb = 0.0f64;
+            let mut sbias = 0.0f64;
+            for k in 0..8 {
+                let wk = w(41 + k);
+                sr += wk * f64::from(s_wr[k]);
+                sg += wk * f64::from(s_wg[k]);
+                sb += wk * f64::from(s_wb[k]);
+                sbias += wk * f64::from(stem.bias[k]);
+            }
+            folded[o] = (wd[0] + wd[2] + sr) as f32;
+            folded[16 + o] = (-wd[0] + wd[1] + sg) as f32;
+            folded[2 * 16 + o] = (-wd[1] - wd[2] + sb) as f32;
+            for i in 0..3 {
+                folded[(3 + i) * 16 + o] = (w(3 + i) + w(9 + i) + w(12 + i)) as f32;
+                folded[(6 + i) * 16 + o] = (w(6 + i) + w(9 + i) - w(12 + i)) as f32;
+                folded[(9 + i) * 16 + o] = raw_w[o * 49 + 15 + i];
+                folded[(12 + i) * 16 + o] = (w(18 + i) - w(21 + i)) as f32;
+                folded[(15 + i) * 16 + o] = raw_w[o * 49 + 24 + i];
+                folded[(18 + i) * 16 + o] = raw_w[o * 49 + 27 + i];
+                stage1_mean_d[i][o] = raw_w[o * 49 + 30 + i];
+            }
+            for k in 0..8 {
+                folded[(21 + k) * 16 + o] = raw_w[o * 49 + 33 + k];
+            }
+            bias[o] = (f64::from(raw_b[o]) + sbias) as f32;
+        }
+        let stage1 = Stage {
+            project: Dense {
+                inputs: 29,
+                outputs: 16,
+                weight: folded.into_boxed_slice(),
+                bias: bias.into_boxed_slice(),
+            },
+            residual: ResBlock::read(reader, 16)?,
+        };
         Ok(Self {
-            stem: Stem::read(reader)?,
+            stem,
+            stage1_mean_d,
             stages: [
-                Stage::read(reader, 49, 16)?,
+                stage1,
                 Stage::read(reader, 16, 24)?,
                 Stage::read(reader, 24, 32)?,
                 Stage::read(reader, 32, 48)?,
@@ -570,26 +733,35 @@ impl StructV2 {
         })
     }
 
-    pub(super) fn eval(&self, tile: &Tile, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(super) fn eval(&self, tile: &Tile<'_>, scratch: &mut Scratch, out: &mut [f32]) {
         let Scratch {
             input,
             a,
             b,
             c,
+            row,
             d,
             high_pass,
             ..
         } = scratch;
-        let input = &mut input[..TILE_CELLS * 49];
+        let input = &mut input[..TILE_CELLS * 29];
         let context = self.stem_input(tile, input, d, high_pass);
+        let mut tile_bias = [0.0f32; 16];
+        for o in 0..16 {
+            tile_bias[o] = self.stages[0].project.bias[o]
+                - self.stage1_mean_d[0][o] * context[0]
+                - self.stage1_mean_d[1][o] * context[1]
+                - self.stage1_mean_d[2][o] * context[2];
+        }
 
-        let mut stage1: [[f32; 16]; 2] = self.stages[0].eval(input, 64, a, b, c);
+        let mut stage1: [[f32; 16]; 2] =
+            self.stages[0].eval_with_bias(input, &tile_bias, 64, a, row, c);
         avg_pool(&c[..4096 * 16], 64, 2, 16, &mut a[..1024 * 16]);
-        let stage2: [[f32; 24]; 2] = self.stages[1].eval(&a[..1024 * 16], 32, b, input, c);
+        let stage2: [[f32; 24]; 2] = self.stages[1].eval(&a[..1024 * 16], 32, b, row, c);
         avg_pool(&c[..1024 * 24], 32, 2, 24, &mut a[..256 * 24]);
-        let mut stage3: [[f32; 32]; 2] = self.stages[2].eval(&a[..256 * 24], 16, b, input, c);
+        let mut stage3: [[f32; 32]; 2] = self.stages[2].eval(&a[..256 * 24], 16, b, row, c);
         avg_pool(&c[..256 * 32], 16, 2, 32, &mut a[..64 * 32]);
-        let stage4: [[f32; 48]; 2] = self.stages[3].eval(&a[..64 * 32], 8, b, input, c);
+        let stage4: [[f32; 48]; 2] = self.stages[3].eval(&a[..64 * 32], 8, b, row, c);
 
         let mut film_in = [0.0f32; 108];
         film_in[0..96].copy_from_slice(stage4.as_flattened());
@@ -623,26 +795,25 @@ impl StructV2 {
         self.projection.eval(&features, out);
     }
 
-    /// Fill the 49 input channels and return the 12 page-context features.
+    /// Fill the folded 29 input channels and return the 12 page-context features.
     fn stem_input(
         &self,
-        tile: &Tile,
+        tile: &Tile<'_>,
         input: &mut [f32],
         d: &mut [[f32; 3]],
         high_pass: &mut [[f32; 3]],
     ) -> [f32; 12] {
-        for (slot, block) in d.iter_mut().zip(tile) {
-            *slot = differences(block.mean_rgb);
-        }
-        let mut mean = [0.0f32; 3];
-        let mut mean_range = [0.0f32; 3];
-        for (block, d) in tile.iter().zip(d.iter()) {
+        let mut mean_range = [0i32; 3];
+        let mut d_sum = [0.0f32; 3];
+        for (slot, block) in d.iter_mut().zip(tile.iter().flat_map(|row| row.iter())) {
+            let diff = differences(block.mean_rgb());
+            *slot = diff;
             for i in 0..3 {
-                mean[i] += d[i];
-                mean_range[i] += block.max_d[i] - block.min_d[i];
+                d_sum[i] += diff[i];
+                mean_range[i] += i32::from(block.max_d[i]) - i32::from(block.min_d[i]);
             }
         }
-        let mean = mean.map(|sum| sum * CELL_WEIGHT);
+        let mean = d_sum.map(|sum| sum * CELL_WEIGHT);
 
         // How far each block sits from its 3x3 neighbourhood; split the 62x62
         // interior (constant 1/9 weight) from the 1-pixel border.
@@ -723,27 +894,25 @@ impl StructV2 {
         let mean_high_pass = mean_high_pass.map(|sum| sum * CELL_WEIGHT);
         let inv_mhp = mean_high_pass.map(|m| 1.0 / (m + 0.008));
 
-        for (index, input) in input.as_chunks_mut::<49>().0.iter_mut().enumerate() {
-            let block = &tile[index];
-            let [r, g, b] = block.mean_rgb;
+        for (index, input) in input.as_chunks_mut::<29>().0.iter_mut().enumerate() {
+            let block = &tile[index / TILE_BLOCKS][index % TILE_BLOCKS];
+            let rgb = block.mean_rgb();
+            let max_d = block.max_d_f32();
+            let min_d = block.min_d_f32();
+            let quarter_mid = block.quarter_mid_f32();
             // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
             for i in 0..3 {
-                let d = d[index][i];
-                input[i] = d;
-                input[3 + i] = block.max_d[i];
-                input[6 + i] = block.min_d[i];
-                input[9 + i] = block.max_d[i] + block.min_d[i];
-                input[12 + i] = block.max_d[i] - block.min_d[i];
-                input[15 + i] = block.quarter_mid[i];
-                input[18 + i] = d * luma;
-                input[21 + i] = d * (1.0 - luma);
-                input[24 + i] = high_pass[index][i];
-                input[27 + i] = soft_clamp(d * inv_mhp[i], 15.0);
-                input[30 + i] = d - mean[i];
+                let dv = d[index][i];
+                input[i] = rgb[i];
+                input[3 + i] = max_d[i];
+                input[6 + i] = min_d[i];
+                input[9 + i] = quarter_mid[i];
+                input[12 + i] = dv * luma;
+                input[15 + i] = high_pass[index][i];
+                input[18 + i] = soft_clamp(dv * inv_mhp[i], 15.0);
             }
-            input[33..41].copy_from_slice(&block.struct_max);
-            input[41..].copy_from_slice(&self.stem.eval(block.mean_rgb));
+            input[21..29].copy_from_slice(&block.struct_max);
         }
 
         let mut context = [0.0; 12];
@@ -751,7 +920,7 @@ impl StructV2 {
             context[i] = mean[i];
             context[3 + i] = (variance[i] * CELL_WEIGHT + 1e-8).sqrt();
             context[6 + i] = mean_high_pass[i];
-            context[9 + i] = mean_range[i] * CELL_WEIGHT;
+            context[9 + i] = (mean_range[i] as f32) * INV_255 * CELL_WEIGHT;
         }
         context
     }
