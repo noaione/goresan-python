@@ -6,8 +6,9 @@
 
 Generates edge-case and boundary-sensitive pages aimed at exposing rounding,
 lane-indexing, solid-block, border-reflection, FMA, and threshold-flip bugs
-when changing OGSOX v2 kernels. Compares the Rust port against the rebuilt
-ONNX Runtime graphs from `ogsox_v2_onnx.py`.
+when changing OGSOX v2 kernels. Compares the Rust port against the original
+ChromaClassifier ONNX graphs when available, or the rebuilt ONNX Runtime
+graphs from `ogsox_v2_onnx.py` when given `ogsox_v2.npz`.
 """
 
 from __future__ import annotations
@@ -19,13 +20,110 @@ import time
 from pathlib import Path
 
 import numpy as np
+import onnxruntime as ort
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ogsox_v2_onnx as ref
 
+# Matches DEFAULT_THRESHOLDS["baseline"] in ChromaClassifier.
 THRESHOLD = -0.804_276
 TINT_RESCUE = 0.75
+
+_CHROMA_BACKBONES: tuple[tuple[str, str, str, str], ...] = (
+    ("struct_v2_student_b32.onnx", "rgb_patch", "color_logit", "patch_embedding"),
+    ("turbo1ms_student.onnx", "rgb_01", "color_logit", "patch_embedding_64"),
+    ("avx8_lin1x1_b32.onnx", "rgb_01", "color_logit", "patch_embedding_32"),
+)
+_CHROMA_HEAD = "head_bg_contrast_lse_5folds.onnx"
+
+
+def _tile_overlap(rgb_u8: np.ndarray, tile: int = ref.TILE, stride: int = ref.STRIDE) -> np.ndarray:
+    """Slice RGB uint8[H, W, 3] into overlapping 256x256 tiles covering every pixel."""
+    h, w, _ = rgb_u8.shape
+    if h < tile or w < tile:
+        rgb_u8 = np.pad(rgb_u8, ((0, max(tile - h, 0)), (0, max(tile - w, 0)), (0, 0)), mode="edge")
+        h, w, _ = rgb_u8.shape
+    ys = list(range(0, max(1, h - tile + 1), stride))
+    if ys[-1] != h - tile:
+        ys.append(h - tile)
+    xs = list(range(0, max(1, w - tile + 1), stride))
+    if xs[-1] != w - tile:
+        xs.append(w - tile)
+    patches = np.empty((len(ys) * len(xs), tile, tile, 3), dtype=np.uint8)
+    idx = 0
+    for y in ys:
+        for x in xs:
+            patches[idx] = rgb_u8[y : y + tile, x : x + tile]
+            idx += 1
+    return patches
+
+
+class ChromaReference:
+    """Run the four original ChromaClassifier ONNX graphs directly."""
+
+    def __init__(self, weights_dir: Path, *, batch_size: int = ref.BATCH, num_threads: int = 1) -> None:
+        self.batch_size = batch_size
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if num_threads > 0:
+            opts.intra_op_num_threads = num_threads
+            opts.inter_op_num_threads = 1
+        providers = ["CPUExecutionProvider"]
+
+        self._backbones: list[tuple[str, str, str, ort.InferenceSession]] = []
+        for filename, input_name, logit_out, emb_out in _CHROMA_BACKBONES:
+            path = weights_dir / filename
+            if not path.is_file():
+                raise FileNotFoundError(f"missing ONNX backbone weight: {path}")
+            sess = ort.InferenceSession(str(path), sess_options=opts, providers=providers)
+            self._backbones.append((input_name, logit_out, emb_out, sess))
+
+        head_path = weights_dir / _CHROMA_HEAD
+        if not head_path.is_file():
+            raise FileNotFoundError(f"missing ONNX page head weight: {head_path}")
+        self._head = ort.InferenceSession(str(head_path), sess_options=opts, providers=providers)
+
+    def features(self, page: np.ndarray) -> np.ndarray:
+        patches = _tile_overlap(page)
+        n_patches = patches.shape[0]
+        chunks: list[list[np.ndarray]] = [[] for _ in self._backbones]
+        for start in range(0, n_patches, self.batch_size):
+            batch = np.ascontiguousarray(
+                patches[start : start + self.batch_size].transpose(0, 3, 1, 2),
+                dtype=np.float32,
+            )
+            batch *= np.float32(1.0 / 255.0)
+            for idx, (input_name, logit_out, emb_out, sess) in enumerate(self._backbones):
+                logit, emb = sess.run([logit_out, emb_out], {input_name: batch})
+                vec = np.concatenate(
+                    [np.asarray(emb, dtype=np.float32), np.asarray(logit, dtype=np.float32).reshape(-1, 1)],
+                    axis=1,
+                )
+                chunks[idx].append(np.nan_to_num(vec, nan=0.0, posinf=65000.0, neginf=-65000.0))
+        return np.ascontiguousarray(
+            np.concatenate([np.concatenate(c, axis=0) for c in chunks], axis=1),
+            dtype=np.float32,
+        )
+
+    def run(self, name: str, value: np.ndarray) -> np.ndarray:
+        if name != "head":
+            raise ValueError(f"unexpected session name: {name}")
+        fold_scores = self._head.run(["fold_scores"], {"patch_vectors": value[None, :, :]})[0]
+        return np.asarray(fold_scores[0], dtype=np.float32)
+
+
+def _load_reference(weights: Path) -> tuple[str, ChromaReference | ref.Reference]:
+    if weights.is_dir() and (weights / _CHROMA_BACKBONES[0][0]).is_file():
+        return "chroma-onnx", ChromaReference(weights)
+    nested = weights / "ChromaClassifier"
+    if nested.is_dir() and (nested / _CHROMA_BACKBONES[0][0]).is_file():
+        return "chroma-onnx", ChromaReference(nested)
+    npz_path = weights / "ogsox_v2.npz" if weights.is_dir() else weights
+    with np.load(npz_path, allow_pickle=False) as arrays:
+        loaded = dict(arrays)
+    models = {name: build(loaded) for name, build in ref.BUILDERS.items()}
+    return "rebuilt-onnx", ref.Reference(models)
 
 
 def _base_gray(height: int, width: int) -> np.ndarray:
@@ -34,9 +132,7 @@ def _base_gray(height: int, width: int) -> np.ndarray:
     return np.repeat(g[..., None], 3, axis=2)
 
 
-def _find_threshold_page(
-    reference: ref.Reference, target: float, mode: str
-) -> np.ndarray:
+def _find_threshold_page(reference: ChromaReference | ref.Reference, target: float, mode: str) -> np.ndarray:
     """Tune a synthetic page close to `target` score using the ONNX reference."""
     if mode == "spot":
         base = _base_gray(256, 256)
@@ -121,20 +217,16 @@ def _find_threshold_page(
     raise ValueError(f"unknown mode: {mode}")
 
 
-def _periodic_tex(
-    height: int, width: int, k: int, amp: int, channel: int
-) -> np.ndarray:
+def _periodic_tex(height: int, width: int, k: int, amp: int, channel: int) -> np.ndarray:
     y, x = np.indices((height, width))
-    base = 180 + (
-        (np.sin(2.0 * np.pi * x / k) + np.cos(2.0 * np.pi * y / k)) * 20
-    ).astype(np.int16)
+    base = 180 + ((np.sin(2.0 * np.pi * x / k) + np.cos(2.0 * np.pi * y / k)) * 20).astype(np.int16)
     page = np.repeat(np.clip(base, 0, 255)[..., None], 3, axis=2).astype(np.int16)
     shift = (np.sin(2.0 * np.pi * (x + y) / (k * 2)) * amp).astype(np.int16)
     page[..., channel] = np.clip(page[..., channel] + shift, 0, 255)
     return page.astype(np.uint8)
 
 
-def build_pages(reference: ref.Reference) -> dict[str, np.ndarray]:
+def build_pages(reference: ChromaReference | ref.Reference) -> dict[str, np.ndarray]:
     pages: dict[str, np.ndarray] = {}
 
     # 1. Decision boundary pages tuned against the model.
@@ -153,9 +245,7 @@ def build_pages(reference: ref.Reference) -> dict[str, np.ndarray]:
 
     # 3. Every 4x4 lane / quarter position tested with a single 1-LSB pixel.
     corners = np.full((256, 256, 3), 140, dtype=np.uint8)
-    for idx, (dy, dx, ch) in enumerate(
-        [(0, 0, 0), (0, 3, 1), (3, 0, 2), (3, 3, 0), (1, 2, 2)]
-    ):
+    for idx, (dy, dx, ch) in enumerate([(0, 0, 0), (0, 3, 1), (3, 0, 2), (3, 3, 0), (1, 2, 2)]):
         by, bx = 32 + idx * 16, 32 + idx * 24
         corners[by + dy, bx + dx, ch] += 1
     pages["stem_lane_1lsb"] = corners
@@ -164,9 +254,7 @@ def build_pages(reference: ref.Reference) -> dict[str, np.ndarray]:
     y, x = np.indices((256, 256))
     checker = np.where(((x + y) & 1) == 0, 250, 5).astype(np.uint8)
     qcancel = np.stack([checker, (255 - checker).astype(np.uint8), checker], axis=2)
-    qcancel[64:68, 64:68, 0] = np.clip(
-        qcancel[64:68, 64:68, 0].astype(np.int16) + 1, 0, 255
-    ).astype(np.uint8)
+    qcancel[64:68, 64:68, 0] = np.clip(qcancel[64:68, 64:68, 0].astype(np.int16) + 1, 0, 255).astype(np.uint8)
     pages["quarter_cancel"] = qcancel
 
     # 5. Micro-noise keeping activations unsaturated around 0 / ReLU / tanh.
@@ -191,20 +279,14 @@ def build_pages(reference: ref.Reference) -> dict[str, np.ndarray]:
 
     # 8. Unaligned size wrapping the 64-block ring across 4+ tile rows.
     wrap = _base_gray(901, 301)
-    wrap[890:901, 290:301, 0] = np.clip(
-        wrap[890:901, 290:301, 0].astype(np.int16) + 14, 0, 255
-    )
+    wrap[890:901, 290:301, 0] = np.clip(wrap[890:901, 290:301, 0].astype(np.int16) + 14, 0, 255)
     wrap[4:8, 4:8, 2] = np.clip(wrap[4:8, 4:8, 2].astype(np.int16) + 10, 0, 255)
     pages["unaligned_ring_wrap"] = wrap
 
     # 9. Single subtle outlier tile on a large page (Head softmax peak).
     outlier = _base_gray(1024, 1024)
-    outlier[980:992, 980:992, 0] = np.clip(
-        outlier[980:992, 980:992, 0].astype(np.int16) + 11, 0, 255
-    )
-    outlier[980:992, 980:992, 2] = np.clip(
-        outlier[980:992, 980:992, 2].astype(np.int16) - 8, 0, 255
-    )
+    outlier[980:992, 980:992, 0] = np.clip(outlier[980:992, 980:992, 0].astype(np.int16) + 11, 0, 255)
+    outlier[980:992, 980:992, 2] = np.clip(outlier[980:992, 980:992, 2].astype(np.int16) - 8, 0, 255)
     pages["head_single_outlier"] = outlier
 
     # 10. Tiny edge-padded page (17x13 -> 256x256).
@@ -238,42 +320,47 @@ def verdict(score: float) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument("--weights", type=Path, required=True, help="ogsox_v2.npz")
-    parser.add_argument("--model", type=Path, required=True, help="ogsox-v2.mclrpack")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "--port-exe", type=Path, help="prebuilt ogsox_v2_features binary"
+        "--weights",
+        type=Path,
+        required=True,
+        help="ChromaClassifier ONNX directory, parent containing it, or ogsox_v2.npz",
     )
+    parser.add_argument("--model", type=Path, required=True, help="ogsox-v2.mclrpack")
+    parser.add_argument("--port-exe", type=Path, help="prebuilt ogsox_v2_features binary")
     parser.add_argument(
         "--tolerance",
         type=float,
         default=1e-3,
         help="largest accepted absolute feature/fold diff",
     )
+    parser.add_argument("--save-json", type=Path, help="save results JSON for before/after comparison")
+    parser.add_argument("--compare-json", type=Path, help="compare against a saved baseline JSON")
+    parser.add_argument("--extra", type=Path, nargs="*", default=[], help="extra image files to include")
     parser.add_argument(
-        "--save-json", type=Path, help="save results JSON for before/after comparison"
-    )
-    parser.add_argument(
-        "--compare-json", type=Path, help="compare against a saved baseline JSON"
-    )
-    parser.add_argument(
-        "--extra", type=Path, nargs="*", default=[], help="extra image files to include"
+        "--extra-rgb",
+        type=str,
+        nargs="*",
+        default=[],
+        help="extra raw RGB files as path:WxH",
     )
     args = parser.parse_args()
 
     if args.port_exe is not None:
         ref.PORT = [str(args.port_exe)]
 
-    with np.load(args.weights, allow_pickle=False) as arrays:
-        weights = dict(arrays)
-    models = {name: build(weights) for name, build in ref.BUILDERS.items()}
-    reference = ref.Reference(models)
+    ref_kind, reference = _load_reference(args.weights)
+    print(f"reference: {ref_kind} ({args.weights})")
 
     pages = build_pages(reference)
     for path in args.extra:
         pages[path.name] = np.asarray(Image.open(path).convert("RGB"))
+    for spec in args.extra_rgb:
+        raw_path, dims = spec.rsplit(":", 1)
+        width, height = (int(part) for part in dims.lower().split("x", 1))
+        path = Path(raw_path)
+        pages[path.name] = np.fromfile(path, dtype=np.uint8).reshape(height, width, 3)
 
     baseline = None
     if args.compare_json is not None:
@@ -294,10 +381,7 @@ def main() -> None:
         expected = reference.features(page)
         expected_folds = reference.run("head", expected)
 
-        diffs = [
-            float(np.abs(features[:, part] - expected[:, part]).max())
-            for part in ref.BACKBONES.values()
-        ]
+        diffs = [float(np.abs(features[:, part] - expected[:, part]).max()) for part in ref.BACKBONES.values()]
         head_diff = float(np.abs(folds - reference.run("head", features)).max())
         folds_diff = float(np.abs(folds - expected_folds).max())
         all_diffs = [*diffs, head_diff, folds_diff]
@@ -338,9 +422,7 @@ def main() -> None:
     if args.save_json is not None:
         args.save_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
     if flips > 0 or not worst <= args.tolerance:
-        raise SystemExit(
-            f"failed: worst={worst:.2e} (tol={args.tolerance:.2e}), flips={flips}"
-        )
+        raise SystemExit(f"failed: worst={worst:.2e} (tol={args.tolerance:.2e}), flips={flips}")
 
 
 if __name__ == "__main__":
