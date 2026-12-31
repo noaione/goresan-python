@@ -1335,19 +1335,20 @@ mod neon {
                 }
                 c += 1;
             }
-            for (px, row) in acc.into_iter().enumerate() {
-                let op = unsafe { out_base.add(at[px] * outputs) };
-                let sp = unsafe { skip_base.add(at[px] * outputs) };
-                for (g, ((a, &b), &sc)) in row.into_iter().zip(&bias_v).zip(&scale_v).enumerate() {
-                    unsafe {
-                        let sum = vaddq_f32(a, b);
+            // Indexed, because loops over `acc`'s iterators are not unrolled and
+            // cost about as much as the sums of a narrow layer.
+            for px in 0..PIXELS {
+                unsafe {
+                    let op = out_base.add(at[px] * outputs);
+                    // Dangling unless `RESIDUAL`.
+                    let sp = skip_base.wrapping_add(at[px] * outputs);
+                    for g in 0..OUT_VECS {
+                        let sum = vaddq_f32(acc[px][g], bias_v[g]);
                         // Matches scalar `if value < 0.0 { 0.0 } else { value }`
                         // bit for bit, including -0.0 and NaN.
-                        let mask = vcltq_f32(sum, zero);
-                        let relu = vbslq_f32(mask, zero, sum);
+                        let relu = vbslq_f32(vcltq_f32(sum, zero), zero, sum);
                         let result = if RESIDUAL {
-                            let sk = vld1q_f32(sp.add(g * 4));
-                            mla(sk, sc, relu)
+                            mla(vld1q_f32(sp.add(g * 4)), scale_v[g], relu)
                         } else {
                             relu
                         };
