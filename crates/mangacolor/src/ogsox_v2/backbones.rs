@@ -514,6 +514,18 @@ fn fill_repeats<const C: usize>(row: &mut [f32], repeats: u64) {
     }
 }
 
+/// Copy into each column in `repeats` the one to its left, for a row of
+/// `channels`-wide pixels.
+fn fill_repeated_columns(row: &mut [f32], channels: usize, repeats: u64) {
+    let mut left = repeats;
+    while left != 0 {
+        let x = left.trailing_zeros() as usize;
+        let (head, tail) = row.split_at_mut(x * channels);
+        tail[..channels].copy_from_slice(&head[(x - 1) * channels..x * channels]);
+        left &= left - 1;
+    }
+}
+
 impl ResBlock {
     fn read(reader: &mut Reader, channels: usize) -> Result<Self> {
         let scale = reader.floats(channels)?;
@@ -1102,6 +1114,7 @@ impl Turbo {
                     input[..9].copy_from_slice(&facts.scaled()[..9]);
                     input[9] = f32::from(facts.green_range) * INV_255;
                 }
+                fill_repeated_columns(&mut in_row, 10, repeats);
                 self.stem
                     .conv_relu_with_bias_mode::<24>(&in_row, &tile_bias, repeats, mode, row);
                 repeats
@@ -1340,6 +1353,7 @@ impl StructV2 {
                 let same = around.fold(!0, |all, y| all & moments.repeats[y]);
                 let repeats = blur_repeats(same, TILE_BLOCKS);
                 stem_input_row(&tile[y], &context, y, d, high_pass, repeats, &mut in_row);
+                fill_repeated_columns(&mut in_row, 29, repeats);
                 first
                     .project
                     .conv_relu_with_bias_mode::<16>(&in_row, &tile_bias, repeats, mode, row);
