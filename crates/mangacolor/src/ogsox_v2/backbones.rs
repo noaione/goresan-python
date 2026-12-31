@@ -350,6 +350,16 @@ struct ResBlock {
     pointwise: Dense,
 }
 
+/// Sum the row on its own first: thousands of values added to one running
+/// `f32` drift.
+fn add_row<const C: usize>(row: &[f32], max: &mut [f32; C], sum: &mut [f32; C]) {
+    let mut row_sum = [0.0; C];
+    simd::max_sum_row(row, max, &mut row_sum);
+    for (sum, row) in sum.iter_mut().zip(row_sum) {
+        *sum += row;
+    }
+}
+
 /// Add every `size` pixels of `row` to one pixel of `out`.
 fn pool_row(row: &[f32], size: usize, channels: usize, out: &mut [f32]) {
     for (out_px, chunk) in out
@@ -708,7 +718,7 @@ impl SharedRows {
 
     /// Add row `y` of the lower tile.
     fn add(&mut self, y: usize, row: &[f32]) {
-        simd::max_sum_row(row, &mut self.max, &mut self.sum);
+        add_row(row, &mut self.max, &mut self.sum);
         pool_row(row, 4, 16, &mut self.cells[y / 4 * 16 * 16..][..16 * 16]);
     }
 }
@@ -747,9 +757,15 @@ impl Avx8 {
         } = scratch;
         let (middle, coarse) = (&mut middle[..256 * 16], &mut coarse[..16 * 16]);
         let mut abs_mean = [0.0f32; 8];
-        for mean in tile.iter().flat_map(|row| row.avx8_mean) {
-            for (sum, mean) in abs_mean.iter_mut().zip(mean) {
-                *sum += mean;
+        for row in tile {
+            let mut row_sum = [0.0f32; 8];
+            for mean in row.avx8_mean {
+                for (sum, mean) in row_sum.iter_mut().zip(mean) {
+                    *sum += mean;
+                }
+            }
+            for (sum, row) in abs_mean.iter_mut().zip(row_sum) {
+                *sum += row;
             }
         }
 
@@ -774,7 +790,7 @@ impl Avx8 {
                     upper.add(y, row);
                     return;
                 }
-                simd::max_sum_row(row, &mut max0, &mut sum0);
+                add_row(row, &mut max0, &mut sum0);
                 pool_row(row, 4, 16, &mut middle[y / 4 * 16 * 16..][..16 * 16]);
                 if let Some(y) = y.checked_sub(SharedRows::SHIFT)
                     && SharedRows::LOWER.contains(&y)
@@ -997,7 +1013,7 @@ impl Stage {
             0..0,
             fill,
             &mut |y, row| {
-                simd::max_sum_row(row, &mut max, &mut sum);
+                add_row(row, &mut max, &mut sum);
                 if let Some(pooled) = &mut pooled {
                     avg_pool_row_accum(row, y, 2, C, pooled);
                 }
@@ -1341,5 +1357,24 @@ impl Head {
                 + dot(&mean, &fold.weight[2 * VECTOR..]);
             ((self.gain[index] * raw + self.offset[index]) / 3.0).tanh()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_over_a_tile_do_not_drift() {
+        let row = [0.1f32; TILE_BLOCKS * 16];
+        let (mut max, mut sum) = ([f32::NEG_INFINITY; 16], [0.0; 16]);
+        for _ in 0..TILE_BLOCKS {
+            add_row(&row, &mut max, &mut sum);
+        }
+        let want = 0.1f32 * TILE_CELLS as f32;
+        let naive: f32 = [0.1f32; TILE_CELLS].iter().sum();
+        assert_eq!(max, [0.1; 16]);
+        assert!((naive - want).abs() > 1e-2, "{naive}");
+        assert!(sum.iter().all(|sum| (sum - want).abs() < 2e-3), "{sum:?}");
     }
 }
