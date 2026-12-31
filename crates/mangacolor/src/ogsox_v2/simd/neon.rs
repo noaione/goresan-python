@@ -1110,6 +1110,34 @@ pub(super) unsafe fn conv_relu_i16<
     true
 }
 
+macro_rules! define_sdot_lane {
+    ($name:ident, $lane:literal) => {
+        #[target_feature(enable = "neon,dotprod")]
+        #[inline]
+        unsafe fn $name(
+            acc: int32x4_t,
+            weights: int8x16_t,
+            input: int8x16_t,
+        ) -> int32x4_t {
+            let mut out = acc;
+            unsafe {
+                std::arch::asm!(
+                    concat!("sdot {0:v}.4s, {1:v}.16b, {2:v}.4b[", $lane, "]"),
+                    inout(vreg) out,
+                    in(vreg) weights,
+                    in(vreg) input,
+                    options(nomem, nostack)
+                );
+            }
+            out
+        }
+    };
+}
+define_sdot_lane!(sdot_lane0, "0");
+define_sdot_lane!(sdot_lane1, "1");
+define_sdot_lane!(sdot_lane2, "2");
+define_sdot_lane!(sdot_lane3, "3");
+
 /// Contiguous-pixel variant of [`conv1x1_neon_dotprod_block`].
 #[target_feature(enable = "neon,dotprod")]
 #[allow(clippy::too_many_arguments, clippy::incompatible_msrv)]
@@ -1131,24 +1159,42 @@ unsafe fn conv1x1_neon_dotprod_block_contig<
     let c_in = CHUNKS_IN4 * 4;
     let c_out = CHUNKS_OUT4 * 4;
     let q_base = unsafe { q_in.as_ptr().add(p_start * c_in) };
-    let mut w_ptr = w_packed.as_ptr();
+    let w_base = w_packed.as_ptr();
     let skip_ptr = skip.as_ptr();
     let out_ptr = out.as_mut_ptr();
     let mut acc = [[vdupq_n_s32(0); CHUNKS_OUT4]; PIX];
-    for k4 in 0..CHUNKS_IN4 {
-        let mut a_vec = [vdupq_n_s8(0); PIX];
-        for (q, av) in a_vec.iter_mut().enumerate() {
-            let a4 =
-                unsafe { std::ptr::read_unaligned(q_base.add(q * c_in + k4 * 4).cast::<i32>()) };
-            *av = vreinterpretq_s8_s32(vdupq_n_s32(a4));
+    let mut block = 0usize;
+    while block * 16 < c_in {
+        let base = block * 16;
+        let rem = c_in - base;
+        let mut qv = [vdupq_n_s8(0); PIX];
+        for (q, slot) in qv.iter_mut().enumerate() {
+            let ptr = unsafe { q_base.add(q * c_in + base) };
+            *slot = if rem >= 16 {
+                unsafe { vld1q_s8(ptr) }
+            } else {
+                unsafe { vcombine_s8(vld1_s8(ptr), vdup_n_s8(0)) }
+            };
         }
-        for j in 0..CHUNKS_OUT4 {
-            let wj = unsafe { vld1q_s8(w_ptr.add(j * 16)) };
-            for (acc_q, &aq) in acc.iter_mut().zip(&a_vec) {
-                acc_q[j] = vdotq_s32(acc_q[j], aq, wj);
-            }
+        macro_rules! lanes {
+            ($lane:literal, $dot:ident) => {{
+                let k4 = block * 4 + $lane;
+                if k4 < CHUNKS_IN4 {
+                    let wp = unsafe { w_base.add(k4 * CHUNKS_OUT4 * 16) };
+                    for j in 0..CHUNKS_OUT4 {
+                        let wj = unsafe { vld1q_s8(wp.add(j * 16)) };
+                        for (px, acc_q) in acc.iter_mut().enumerate() {
+                            acc_q[j] = unsafe { $dot(acc_q[j], wj, qv[px]) };
+                        }
+                    }
+                }
+            }};
         }
-        w_ptr = unsafe { w_ptr.add(CHUNKS_OUT4 * 16) };
+        lanes!(0, sdot_lane0);
+        lanes!(1, sdot_lane1);
+        lanes!(2, sdot_lane2);
+        lanes!(3, sdot_lane3);
+        block += 1;
     }
     let zero = vdupq_n_f32(0.0);
     for j in 0..CHUNKS_OUT4 {
