@@ -144,6 +144,26 @@ same machine, against `ogsox_v2::score` because it has no gray checks:
 Fold scores differ by at most 7.3e-6.  Its engine was built alone, with this
 workspace's release profile.
 
+The same pages on the Intel i5-11400H above, one pinned thread, medians of 13
+interleaved rounds.  This is `ogsox_v2::detect` against post-processor's
+`classify_rgb` at `d9f320c`, which does not run the low chroma check first:
+
+| page | `e68e162` | AVX2 | AVX-512 VNNI | post-processor |
+| --- | ---: | ---: | ---: | ---: |
+| school_gray_webp | 132.9 ms | 69.7 ms | 67.6 ms | 79.3 ms |
+| school_color_webp | 69.7 ms | 28.9 ms | 26.2 ms | 29.9 ms |
+| monalisa_unaligned_jpg | 63.0 ms | 40.2 ms | 37.5 ms | 36.1 ms |
+| dorohedoro_borderline_jpg | 66.2 ms | 41.6 ms | 38.8 ms | 39.1 ms |
+| tensura_color_jpg | 12.6 ms | 6.8 ms | 6.4 ms | 8.5 ms |
+| **total** | 344.3 ms | **187.3 ms** | **176.4 ms** | 192.9 ms |
+
+This CPU has no AVX-VNNI, so post-processor runs its residual blocks in
+float32.  The AVX2 column is this port with VNNI detection turned off; both
+columns give the same scores bit for bit.  Running all three backbones on 256 px
+tiles takes 266.6 ms in float32, 255.4 ms quantized with AVX2 and 236.6 ms with
+VNNI.  Over these and 160 more pages, quantizing moves the mean fold score by at
+most 0.018, and no `detect` verdict differs from `e68e162`.
+
 A block that equals the one to its left is not computed again, so flat and smooth
 pages gain the most.  Pages of pure noise have no such blocks.
 
