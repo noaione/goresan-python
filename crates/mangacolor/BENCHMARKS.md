@@ -63,8 +63,8 @@ MANGACOLOR_BENCH_MODELS=/path/to/models MANGACOLOR_BENCH_SIZES=1024,2048 \
 
 All three packs run on generated RGB canvases. The benchmark measures the one-pass
 de-interleave into reusable planes (NEON structure loads on aarch64) plus the
-model's own kernels.  OGSOX v2 reads the interleaved pixels directly and its
-convolutions have no SIMD kernels of their own yet.  That is the cost yosh pays per decoded page.
+model's own kernels.  OGSOX v2 reads the interleaved pixels directly.  That is
+the cost yosh pays per decoded page.
 
 ### Port vs the superseded `ogsov` crate
 
@@ -89,6 +89,31 @@ On aarch64 the SIMD kernels use NEON, which is part of the baseline. On x86-64
 they are selected at run time: AVX-512 where the CPU has it, otherwise AVX2,
 otherwise scalar.  Release wheels need no extra target features. The tables
 above were not measured on x86-64.
+
+### OGSOX v2 vs ONNX Runtime
+
+Five real pages, not in the repository, at `eb2c18d` on an Intel i5-11400H: one
+thread pinned to one core, AVX2 and FMA, release profile.
+
+| page | size | tiles | before | median | min | IQR | µs/tile | ORT 1T | speed-up | max diff |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| school_gray_webp | 3168x4320 | 315 | 195.5 ms | 120.8 ms | 113.8 ms | 11.4 ms | 383.5 | 2962.1 ms | 24.5x | 1.31e-6 |
+| school_color_webp | 3168x4320 | 315 | 244.5 ms | 165.1 ms | 158.4 ms | 5.4 ms | 524.1 | 2737.5 ms | 16.6x | 6.00e-8 |
+| monalisa_unaligned_jpg | 1725x2475 | 108 | 85.4 ms | 55.6 ms | 53.8 ms | 3.6 ms | 514.8 | 999.2 ms | 18.0x | 5.54e-6 |
+| dorohedoro_borderline_jpg | 1725x2475 | 108 | 83.7 ms | 59.8 ms | 57.5 ms | 4.4 ms | 553.7 | 979.0 ms | 16.4x | 5.04e-6 |
+| tensura_color_jpg | 1600x2278 | 88 | 36.3 ms | 18.8 ms | 18.0 ms | 0.6 ms | 213.6 | 945.7 ms | 50.3x | 1.19e-7 |
+| **total** | | 934 | 645.3 ms | **420.2 ms** | 401.4 ms | | 449.9 | 8623.5 ms | 20.5x | 5.54e-6 |
+
+`before` is `ea12df6`.  It and `eb2c18d` ran in alternating, randomised rounds, 24
+samples per page.  `max diff` is the largest difference in a fold score.
+
+`ORT 1T` is ONNX Runtime 1.31.1 on the original graphs, the median of three runs
+at one tile per batch.  That is its fastest setting here; 32 tiles per batch take
+12.1 s.  It times the networks alone, without the tinted gray check, which is why
+`school_gray_webp` is gray here although both agree on its score.
+
+A block that repeats the colour to its left is not computed again, so flat pages
+gain the most.  Pages of pure noise have no such blocks.
 
 ## Tests
 
