@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::rgb::interleaved_len;
@@ -22,7 +23,7 @@ mod gray;
 mod simd;
 
 use backbones::{
-    Avx8, Head, Moments, Scratch, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,
+    Avx8, Blocks, Head, Moments, Scratch, StemBlock, StructV2, TILE_BLOCKS, TILE_CELLS, Tile, Turbo,
 };
 pub use backbones::{FOLDS, VECTOR};
 pub use gray::{is_low_chroma, is_tinted_gray};
@@ -224,8 +225,9 @@ fn tile_starts(length: usize) -> Vec<usize> {
 }
 
 struct Session {
-    ring: Vec<StemBlock>,
-    tile: Vec<StemBlock>,
+    tile: Blocks,
+    above: Blocks,
+    below: Blocks,
     scratch: Scratch,
     solids: HashMap<[u8; 3], [f32; VECTOR]>,
 }
@@ -233,8 +235,9 @@ struct Session {
 impl Session {
     fn new() -> Self {
         Self {
-            ring: Vec::new(),
-            tile: Vec::new(),
+            tile: Blocks::default(),
+            above: Blocks::default(),
+            below: Blocks::default(),
             scratch: Scratch::new(),
             solids: HashMap::new(),
         }
@@ -259,51 +262,46 @@ fn tile_vectors_with(
     session: &mut Session,
 ) -> Vec<[f32; VECTOR]> {
     let (rows, columns) = (tile_starts(page.height), tile_starts(page.width));
-    // The last 64 block rows, so tiles on the block grid share their overlap
-    // in both directions.
-    let grid = page.width / BLOCK;
-    let ring_len = TILE_BLOCKS * grid;
-    session.ring.resize(ring_len, StemBlock::default());
-    let ring = &mut session.ring[..ring_len];
-    let tile = &mut session.tile;
-    let scratch = &mut session.scratch;
-    let solids = &mut session.solids;
+    let Session {
+        tile,
+        above,
+        below,
+        scratch,
+        solids,
+    } = session;
     solids.clear();
-    let mut filled = 0;
+    tile.resize(TILE_CELLS);
 
     let mut vectors = Vec::with_capacity(rows.len() * columns.len());
-    for &y in &rows {
-        let row_on_grid = y % BLOCK == 0;
-        if row_on_grid {
-            let end = y / BLOCK + TILE_BLOCKS;
-            for block_y in filled..end {
-                let slot = block_y % TILE_BLOCKS * grid;
-                stem_row(
-                    model,
-                    page,
-                    0,
-                    block_y * BLOCK,
-                    &mut ring[slot..slot + grid],
-                );
+    for (row, &y) in rows.iter().enumerate() {
+        // Tiles reuse the blocks they share with their neighbours.  Only one
+        // tile and the rows shared with the next one are kept, not a page-wide
+        // band, so the backbones read their input from the L2 cache.
+        let top = shared_blocks(&rows, row);
+        let bottom = shared_blocks(&rows, row + 1);
+        std::mem::swap(above, below);
+        below.resize(columns.len() * bottom * TILE_BLOCKS);
+        for (column, &x) in columns.iter().enumerate() {
+            let left = shared_blocks(&columns, column);
+            tile.copy_from(0, above, band(column, top));
+            for block_y in top..TILE_BLOCKS {
+                let start = block_y * TILE_BLOCKS;
+                let end = start + TILE_BLOCKS;
+                tile.copy_within(end - left..end, start);
+                let from = (x + left * BLOCK, y + block_y * BLOCK);
+                stem_row(model, page, from, tile, start + left..end);
             }
-            filled = end;
-        }
-        for &x in &columns {
-            let tile_rows: Tile<'_> = if row_on_grid && x % BLOCK == 0 {
-                std::array::from_fn(|dy| {
-                    let slot = (y / BLOCK + dy) % TILE_BLOCKS * grid + x / BLOCK;
-                    &ring[slot..slot + TILE_BLOCKS]
-                })
-            } else {
-                tile.resize(TILE_CELLS, StemBlock::default());
-                fill_tile(model, page, x, y, tile);
-                std::array::from_fn(|dy| &tile[dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS])
-            };
-            let vector = match solid_color(&tile_rows) {
+            below.copy_from(
+                band(column, bottom).start,
+                tile,
+                TILE_CELLS - bottom * TILE_BLOCKS..TILE_CELLS,
+            );
+            let tile = tile.tile();
+            let vector = match solid_color(&tile) {
                 Some(color) => *solids
                     .entry(color)
-                    .or_insert_with(|| tile_vector(model, &tile_rows, scratch)),
-                None => tile_vector(model, &tile_rows, scratch),
+                    .or_insert_with(|| tile_vector(model, &tile, scratch)),
+                None => tile_vector(model, &tile, scratch),
             };
             vectors.push(vector);
         }
@@ -311,30 +309,42 @@ fn tile_vectors_with(
     vectors
 }
 
-fn fill_tile(model: &OgsoxV2Model, page: &Page, x: usize, y: usize, tile: &mut [StemBlock]) {
-    for (block_y, row) in tile.as_chunks_mut::<TILE_BLOCKS>().0.iter_mut().enumerate() {
-        stem_row(model, page, x, y + block_y * BLOCK, row);
+/// How many blocks the tile at `starts[index]` shares with the one before it.
+/// Tiles moved back to fit the page may be off its block grid and share none.
+fn shared_blocks(starts: &[usize], index: usize) -> usize {
+    match (index.checked_sub(1), starts.get(index)) {
+        (Some(before), Some(&start)) if (start - starts[before]).is_multiple_of(BLOCK) => {
+            TILE_BLOCKS - (start - starts[before]) / BLOCK
+        }
+        _ => 0,
     }
 }
 
+/// Where the `height` shared rows of a tile column are kept.
+fn band(column: usize, height: usize) -> Range<usize> {
+    let length = height * TILE_BLOCKS;
+    column * length..(column + 1) * length
+}
+
 fn solid_color(tile: &Tile<'_>) -> Option<[u8; 3]> {
-    let color = tile[0][0].solid;
+    let color = tile[0].facts[0].solid;
     color.filter(|_| {
         tile.iter()
-            .all(|row| row.iter().all(|block| block.solid == color))
+            .all(|row| row.facts.iter().all(|facts| facts.solid == color))
     })
 }
 
 fn tile_vector(model: &OgsoxV2Model, tile: &Tile<'_>, scratch: &mut Scratch) -> [f32; VECTOR] {
     let mut vector = [0.0; VECTOR];
     let moments = Moments::new(tile);
-    model
-        .struct_v2
-        .eval(tile, &moments, scratch, &mut vector[..33]);
+    // `struct_v2` last: its buffers push the tile out of the L2 cache.
+    model.avx8.eval(tile, &moments, scratch, &mut vector[98..]);
     model
         .turbo
         .eval(tile, &moments, scratch, &mut vector[33..98]);
-    model.avx8.eval(tile, scratch, &mut vector[98..]);
+    model
+        .struct_v2
+        .eval(tile, &moments, scratch, &mut vector[..33]);
     // The graph's own guard between the backbones and the head.
     vector.map(|value| {
         if value.is_nan() {
@@ -347,8 +357,17 @@ fn tile_vector(model: &OgsoxV2Model, tile: &Tile<'_>, scratch: &mut Scratch) -> 
     })
 }
 
-/// Reduce a row of 4x4 pixel blocks starting at `(x, y)`.
-fn stem_row(model: &OgsoxV2Model, page: &Page, x: usize, y: usize, out: &mut [StemBlock]) {
+/// Reduce a row of 4x4 pixel blocks starting at `(x, y)` into `slots`, of which
+/// there are at most 64.
+fn stem_row(
+    model: &OgsoxV2Model,
+    page: &Page,
+    (x, y): (usize, usize),
+    out: &mut Blocks,
+    slots: Range<usize>,
+) {
+    let mut blocks = [StemBlock::default(); TILE_BLOCKS];
+    let blocks = &mut blocks[..slots.len()];
     simd::stem_row(
         &page.pixels,
         page.width,
@@ -357,8 +376,9 @@ fn stem_row(model: &OgsoxV2Model, page: &Page, x: usize, y: usize, out: &mut [St
         y,
         &model.avx8.stem,
         &model.struct_v2.stem,
-        out,
+        blocks,
     );
+    out.store(slots.start, blocks, &model.avx8.stem);
 }
 
 #[cfg(test)]
@@ -400,22 +420,29 @@ mod tests {
 
     #[test]
     fn shared_blocks_match_tiles_reduced_on_their_own() {
-        // Four rows of tiles wrap the ring; 301 leaves a column off its grid.
+        // Both sizes on the block grid and off it, and tiles moved back by less
+        // than a full stride.
         let model = arbitrary_model();
-        let pixels = page(301, 700, |x, y| [(x * 3 + y) as u8, (y * 5) as u8, x as u8]);
-        let page = Page::padded(&pixels, 301, 700, 3).expect("page");
-        let mut scratch = Scratch::new();
-        let mut tile = vec![StemBlock::default(); TILE_CELLS];
-        let mut expected = Vec::new();
-        for y in tile_starts(700) {
-            for x in tile_starts(301) {
-                fill_tile(&model, &page, x, y, &mut tile);
-                let rows: Tile<'_> =
-                    std::array::from_fn(|dy| &tile[dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS]);
-                expected.push(tile_vector(&model, &rows, &mut scratch));
+        for (width, height) in [(301, 700), (304, 701), (564, 520)] {
+            let pixels = page(width, height, |x, y| {
+                [(x * 3 + y) as u8, (y * 5) as u8, (x ^ y) as u8]
+            });
+            let page = Page::padded(&pixels, width, height, 3).expect("page");
+            let mut scratch = Scratch::new();
+            let mut tile = Blocks::default();
+            tile.resize(TILE_CELLS);
+            let mut expected = Vec::new();
+            for y in tile_starts(height) {
+                for x in tile_starts(width) {
+                    for dy in 0..TILE_BLOCKS {
+                        let slots = dy * TILE_BLOCKS..(dy + 1) * TILE_BLOCKS;
+                        stem_row(&model, &page, (x, y + dy * BLOCK), &mut tile, slots);
+                    }
+                    expected.push(tile_vector(&model, &tile.tile(), &mut scratch));
+                }
             }
+            assert_eq!(tile_vectors(&model, &page), expected, "{width}x{height}");
         }
-        assert_eq!(tile_vectors(&model, &page), expected);
     }
 
     #[test]

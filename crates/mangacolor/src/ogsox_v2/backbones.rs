@@ -4,6 +4,8 @@
 //! turns one tile into an embedding and a logit; the head pools those over the
 //! page.
 
+use std::ops::Range;
+
 use crate::error::Result;
 use crate::math::{dense_transposed, dot, layer_norm, relu_in_place, tanh_in_place};
 use crate::ogsox::LAYER_NORM_EPSILON;
@@ -45,18 +47,106 @@ pub(super) struct StemBlock {
 
 const _: () = assert!(std::mem::size_of::<StemBlock>() == 128);
 
-impl StemBlock {
+/// The part of a [`StemBlock`] that is about its colours alone.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Facts {
+    small: [[i16; 3]; 4],
+    pub solid: Option<[u8; 3]>,
+    green_range: u8,
+}
+
+impl Facts {
     /// `small` as `(mean_rgb, max_d, min_d, quarter_mid)` over unit pixels.
     #[inline]
-    pub(super) fn scaled(&self) -> [f32; 12] {
+    fn scaled(&self) -> [f32; 12] {
         let small = self.small.as_flattened();
         std::array::from_fn(|i| f32::from(small[i]) * if i < 3 { INV_4080 } else { INV_255 })
     }
 }
 
-/// 64 borrowed row slices of 64 blocks each, so aligned tiles read straight
-/// out of the block ring without copying.
-pub(super) type Tile<'a> = [&'a [StemBlock]; TILE_BLOCKS];
+/// Rows of 64 reduced blocks, split by reader so each backbone streams only
+/// the bytes it needs.
+#[derive(Default)]
+pub(super) struct Blocks {
+    facts: Vec<Facts>,
+    /// The input channels of `avx8`: largest stem outputs, then their mean.
+    avx8: Vec<[f32; 16]>,
+    avx8_mean: Vec<[f32; 8]>,
+    struct_max: Vec<[f32; 8]>,
+}
+
+impl Blocks {
+    pub(super) fn resize(&mut self, count: usize) {
+        self.facts.resize(count, Facts::default());
+        self.avx8.resize(count, [0.0; 16]);
+        self.avx8_mean.resize(count, [0.0; 8]);
+        self.struct_max.resize(count, [0.0; 8]);
+    }
+
+    pub(super) fn store(&mut self, at: usize, blocks: &[StemBlock], avx8_stem: &Stem) {
+        let range = at..at + blocks.len();
+        simd::avx8_stem_row(
+            blocks,
+            avx8_stem,
+            self.avx8[range.clone()].as_flattened_mut(),
+        );
+        for (((block, facts), mean), max) in blocks
+            .iter()
+            .zip(&mut self.facts[range.clone()])
+            .zip(&mut self.avx8_mean[range.clone()])
+            .zip(&mut self.struct_max[range])
+        {
+            *facts = Facts {
+                small: block.small,
+                solid: block.solid,
+                green_range: block.green_range,
+            };
+            *mean = block.avx8_mean;
+            *max = block.struct_max;
+        }
+    }
+
+    /// Copy blocks from `source`, starting at `from`, to `at`.
+    pub(super) fn copy_from(&mut self, at: usize, source: &Self, from: Range<usize>) {
+        let to = at..at + from.len();
+        self.facts[to.clone()].copy_from_slice(&source.facts[from.clone()]);
+        self.avx8[to.clone()].copy_from_slice(&source.avx8[from.clone()]);
+        self.avx8_mean[to.clone()].copy_from_slice(&source.avx8_mean[from.clone()]);
+        self.struct_max[to].copy_from_slice(&source.struct_max[from]);
+    }
+
+    pub(super) fn copy_within(&mut self, from: Range<usize>, at: usize) {
+        self.facts.copy_within(from.clone(), at);
+        self.avx8.copy_within(from.clone(), at);
+        self.avx8_mean.copy_within(from.clone(), at);
+        self.struct_max.copy_within(from, at);
+    }
+
+    /// The first 64 rows.
+    pub(super) fn tile(&self) -> Tile<'_> {
+        std::array::from_fn(|y| {
+            let range = y * TILE_BLOCKS..(y + 1) * TILE_BLOCKS;
+            BlockRow {
+                facts: &self.facts[range.clone()],
+                avx8: self.avx8[range.clone()].as_flattened(),
+                avx8_mean: &self.avx8_mean[range.clone()],
+                struct_max: &self.struct_max[range],
+            }
+        })
+    }
+}
+
+/// 64 blocks side by side.
+#[derive(Clone, Copy)]
+pub(super) struct BlockRow<'a> {
+    pub facts: &'a [Facts],
+    avx8: &'a [f32],
+    avx8_mean: &'a [[f32; 8]],
+    struct_max: &'a [[f32; 8]],
+}
+
+/// 64 borrowed rows of 64 blocks each.
+pub(super) type Tile<'a> = [BlockRow<'a>; TILE_BLOCKS];
 
 /// Statistics over a tile's blocks, from exact integer sums.
 pub(super) struct Moments {
@@ -74,24 +164,23 @@ impl Moments {
         let mut squares = [0i64; 6];
         let mut ranges = [0i32; 3];
         for row in tile {
-            // 64 squares of at most 4080 fit in `i32`.
-            let mut row_sums = [0i32; 6];
-            let mut row_squares = [0i32; 6];
-            for block in *row {
-                let [rgb, max_d, min_d, _] = block.small;
-                let [red, green, blue] = rgb.map(i32::from);
+            // One plane per value, so the sums vectorize.
+            let mut planes = [[0i16; TILE_BLOCKS]; 6];
+            for (x, facts) in row.facts.iter().enumerate() {
+                let [[red, green, blue], max_d, min_d, _] = facts.small;
                 let values = [red, green, blue, red - green, green - blue, red - blue];
-                for i in 0..6 {
-                    row_sums[i] += values[i];
-                    row_squares[i] += values[i] * values[i];
+                for (plane, value) in planes.iter_mut().zip(values) {
+                    plane[x] = value;
                 }
                 for i in 0..3 {
-                    ranges[i] += i32::from(max_d[i]) - i32::from(min_d[i]);
+                    ranges[i] += i32::from(max_d[i] - min_d[i]);
                 }
             }
-            for i in 0..6 {
-                sums[i] += i64::from(row_sums[i]);
-                squares[i] += i64::from(row_squares[i]);
+            for (i, plane) in planes.iter().enumerate() {
+                // 64 squares of at most 4080 fit in `i32`.
+                let square = |&value: &i16| i32::from(value) * i32::from(value);
+                sums[i] += i64::from(plane.iter().map(|&value| i32::from(value)).sum::<i32>());
+                squares[i] += i64::from(plane.iter().map(square).sum::<i32>());
             }
         }
         const CELLS: i64 = TILE_CELLS as i64;
@@ -533,21 +622,23 @@ impl Avx8 {
         })
     }
 
-    pub(super) fn eval(&self, tile: &Tile<'_>, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(super) fn eval(
+        &self,
+        tile: &Tile<'_>,
+        moments: &Moments,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+    ) {
         const ROW_LEN: usize = TILE_BLOCKS * 16;
         let Scratch {
-            input,
-            a,
-            b,
-            row,
-            rings,
-            ..
+            a, b, row, rings, ..
         } = scratch;
-        let input = &mut input[..TILE_CELLS * 16];
-        let mut stem_mean = [0.0f32; 8];
+        let input = tile.each_ref().map(|row| row.avx8);
         let mut abs_mean = [0.0f32; 8];
-        for (block_row, in_row) in tile.iter().zip(input.as_chunks_mut::<ROW_LEN>().0) {
-            simd::avx8_stem_row(block_row, &self.stem, in_row, &mut stem_mean, &mut abs_mean);
+        for mean in tile.iter().flat_map(|row| row.avx8_mean) {
+            for (sum, mean) in abs_mean.iter_mut().zip(mean) {
+                *sum += mean;
+            }
         }
 
         // Stream blocks[0] into a 3-row ring (12 KB), feed blocks[1]
@@ -560,8 +651,7 @@ impl Avx8 {
         let mut out_row = [0.0f32; ROW_LEN];
         let ran_fused = simd::avx8_pipeline(
             [self.blocks[0].weights(), self.blocks[1].weights()],
-            input,
-            TILE_BLOCKS,
+            &input,
             dw_row,
             ring0,
             &mut out_row,
@@ -579,9 +669,9 @@ impl Avx8 {
                 };
                 let slot = (y % 3) * ROW_LEN;
                 self.blocks[0].apply_row(
-                    &input[top_y * ROW_LEN..(top_y + 1) * ROW_LEN],
-                    &input[y * ROW_LEN..(y + 1) * ROW_LEN],
-                    &input[bot_y * ROW_LEN..(bot_y + 1) * ROW_LEN],
+                    input[top_y],
+                    input[y],
+                    input[bot_y],
                     TILE_BLOCKS,
                     dw_row,
                     &mut ring0[slot..slot + ROW_LEN],
@@ -605,9 +695,8 @@ impl Avx8 {
         features[48..64].copy_from_slice(&mean1);
         features[64..80].copy_from_slice(&max2);
         features[80..96].copy_from_slice(&mean2);
-        for (i, sum) in stem_mean.into_iter().enumerate() {
-            features[96 + i] = sum * CELL_WEIGHT;
-        }
+        // The stem is linear, so its mean output is that of the mean colour.
+        features[96..104].copy_from_slice(&self.stem.eval(moments.mean_rgb));
         for (i, sum) in abs_mean.into_iter().enumerate() {
             features[104 + i] = sum * CELL_WEIGHT;
         }
@@ -691,13 +780,13 @@ impl Turbo {
         } = scratch;
 
         let input = &mut input[..TILE_CELLS * 10];
-        for (block, input) in tile
+        for (facts, input) in tile
             .iter()
-            .flat_map(|row| row.iter())
+            .flat_map(|row| row.facts)
             .zip(input.as_chunks_mut::<10>().0)
         {
-            input[..9].copy_from_slice(&block.scaled()[..9]);
-            input[9] = f32::from(block.green_range) * INV_255;
+            input[..9].copy_from_slice(&facts.scaled()[..9]);
+            input[9] = f32::from(facts.green_range) * INV_255;
         }
         let mean_d = moments.mean_d;
 
@@ -1045,9 +1134,9 @@ fn stem_input(
     d: &mut [i32],
     high_pass: &mut [i32],
 ) -> [f32; 12] {
-    for (blocks, d) in tile.iter().zip(&mut d.as_chunks_mut::<D_ROW>().0[1..]) {
-        for (block, d) in blocks.iter().zip(d[3..].as_chunks_mut::<3>().0) {
-            let [red, green, blue] = block.small[0].map(i32::from);
+    for (row, d) in tile.iter().zip(&mut d.as_chunks_mut::<D_ROW>().0[1..]) {
+        for (facts, d) in row.facts.iter().zip(d[3..].as_chunks_mut::<3>().0) {
+            let [red, green, blue] = facts.small[0].map(i32::from);
             *d = [red - green, green - blue, red - blue];
         }
     }
@@ -1108,15 +1197,14 @@ fn stem_input(
         simd::soft_clamp_row(&d_row, clamp_scale, 15.0, &mut clamped);
         let high_pass = high_pass[y * TILE_BLOCKS * 3..].as_chunks::<3>().0;
         for (x, input) in input.as_chunks_mut::<29>().0.iter_mut().enumerate() {
-            let block = &tile[y][x];
-            let scaled = block.scaled();
+            let scaled = tile[y].facts[x].scaled();
             // The graph's own BT.601 weights, unlike goresan's BT.709 luma.
             let luma = 0.299 * scaled[0] + 0.587 * scaled[1] + 0.114 * scaled[2];
             input[..12].copy_from_slice(&scaled);
             input[12..15].copy_from_slice(&d_row[x].map(|d| d * luma));
             input[15..18].copy_from_slice(&high_pass[x].map(|v| v as f32 * HIGH_PASS_UNIT));
             input[18..21].copy_from_slice(&clamped[x]);
-            input[21..29].copy_from_slice(&block.struct_max);
+            input[21..29].copy_from_slice(&tile[y].struct_max[x]);
         }
     }
 

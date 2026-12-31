@@ -6,7 +6,7 @@
 
 use crate::math::{dense_transposed, relu_in_place};
 
-use super::backbones::{Stem, StemBlock};
+use super::backbones::{INV_4080, Stem, StemBlock};
 use super::gray::{blocks_match_tint_scalar, is_low_chroma_scalar};
 
 /// Reduce a row of 4x4 blocks of interleaved RGB/RGBA pixels, dispatching
@@ -685,8 +685,7 @@ pub(super) fn resblock_with_stats(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn avx8_pipeline(
     blocks: [ResBlockWeights<'_>; 2],
-    input: &[f32],
-    side: usize,
+    input: &[&[f32]],
     dw_row: &mut [f32],
     ring0: &mut [f32],
     out_row: &mut [f32],
@@ -694,23 +693,20 @@ pub(super) fn avx8_pipeline(
     sum: &mut [f32; 16],
     middle: &mut [f32],
 ) -> bool {
+    assert!(input.iter().all(|row| row.len() == input.len() * 16));
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         #[cfg(feature = "fma")]
         if is_x86_feature_detected!("fma") {
             // SAFETY: AVX2+FMA detected above.
             unsafe {
-                avx2::avx8_pipeline_fma(
-                    blocks, input, side, dw_row, ring0, out_row, max, sum, middle,
-                );
+                avx2::avx8_pipeline_fma(blocks, input, dw_row, ring0, out_row, max, sum, middle);
             }
             return true;
         }
         // SAFETY: AVX2 detected above.
         unsafe {
-            avx2::avx8_pipeline(
-                blocks, input, side, dw_row, ring0, out_row, max, sum, middle,
-            );
+            avx2::avx8_pipeline(blocks, input, dw_row, ring0, out_row, max, sum, middle);
         }
         return true;
     }
@@ -928,35 +924,24 @@ pub(super) fn soft_clamp_row(d: &[[f32; 3]], inv_mhp: [f32; 3], limit: f32, out:
 
 /// Evaluate `Avx8`'s 3->8 stem over one row of `StemBlock`s, writing the 16
 /// input channels (`[avx8_max, stem]`) and accumulating `stem_mean`/`abs_mean`.
-pub(super) fn avx8_stem_row(
-    blocks: &[StemBlock],
-    stem: &Stem,
-    out: &mut [f32],
-    stem_mean: &mut [f32; 8],
-    abs_mean: &mut [f32; 8],
-) {
+pub(super) fn avx8_stem_row(blocks: &[StemBlock], stem: &Stem, out: &mut [f32]) {
     assert_eq!(out.len(), blocks.len() * 16);
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         #[cfg(feature = "fma")]
         if is_x86_feature_detected!("fma") {
             // SAFETY: slice lengths were checked above and AVX2+FMA detected.
-            unsafe { avx2::avx8_stem_row_fma(blocks, stem, out, stem_mean, abs_mean) };
+            unsafe { avx2::avx8_stem_row_fma(blocks, stem, out) };
             return;
         }
         // SAFETY: slice lengths were checked above and AVX2 was detected.
-        unsafe { avx2::avx8_stem_row(blocks, stem, out, stem_mean, abs_mean) };
+        unsafe { avx2::avx8_stem_row(blocks, stem, out) };
         return;
     }
     for (block, input) in blocks.iter().zip(out.as_chunks_mut::<16>().0) {
-        let [r, g, b, ..] = block.scaled();
-        let s = stem.eval([r, g, b]);
+        let mean = block.small[0].map(|sum| f32::from(sum) * INV_4080);
         input[..8].copy_from_slice(&block.avx8_max);
-        input[8..].copy_from_slice(&s);
-        for i in 0..8 {
-            stem_mean[i] += s[i];
-            abs_mean[i] += block.avx8_mean[i];
-        }
+        input[8..].copy_from_slice(&stem.eval(mean));
     }
 }
 
@@ -1960,7 +1945,7 @@ mod neon {
 mod avx2 {
     use std::arch::x86_64::*;
 
-    use super::super::backbones::{Stem, StemBlock};
+    use super::super::backbones::{INV_4080, Stem, StemBlock};
     use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
     use super::is_low_chroma_scalar;
 
@@ -3148,21 +3133,14 @@ mod avx2 {
     macro_rules! define_avx8_stem_row {
         ($name:ident, $features:literal, $mla:expr) => {
             /// Evaluate `Avx8`'s 3->8 stem over one row of `StemBlock`s,
-            /// pinning the 4 weight vectors and both mean accumulators in
-            /// registers for the whole row.
+            /// pinning the 4 weight vectors in registers for the whole row.
             ///
             /// # Safety
             ///
             /// Caller guarantees the required x86 features and
             /// `out.len() == blocks.len() * 16`.
             #[target_feature(enable = $features)]
-            pub(super) unsafe fn $name(
-                blocks: &[StemBlock],
-                stem: &Stem,
-                out: &mut [f32],
-                stem_mean: &mut [f32; 8],
-                abs_mean: &mut [f32; 8],
-            ) {
+            pub(super) unsafe fn $name(blocks: &[StemBlock], stem: &Stem, out: &mut [f32]) {
                 unsafe {
                     let mla = $mla;
                     let ([wr, wg, wb], bias) = stem.weights();
@@ -3170,9 +3148,6 @@ mod avx2 {
                     let wg = _mm256_loadu_ps(wg.as_ptr());
                     let wb = _mm256_loadu_ps(wb.as_ptr());
                     let bv = _mm256_loadu_ps(bias.as_ptr());
-                    let mut sm = _mm256_loadu_ps(stem_mean.as_ptr());
-                    let mut am = _mm256_loadu_ps(abs_mean.as_ptr());
-                    const INV_4080: f32 = 1.0 / (16.0 * 255.0);
                     let mut dst = out.as_mut_ptr();
                     for block in blocks {
                         let [sr, sg, sb] = block.small[0];
@@ -3181,15 +3156,10 @@ mod avx2 {
                         let bf = _mm256_set1_ps(f32::from(sb) * INV_4080);
                         let s = mla(mla(mla(bv, rf, wr), gf, wg), bf, wb);
                         let mx = _mm256_loadu_ps(block.avx8_max.as_ptr());
-                        let ab = _mm256_loadu_ps(block.avx8_mean.as_ptr());
                         _mm256_storeu_ps(dst, mx);
                         _mm256_storeu_ps(dst.add(8), s);
-                        sm = _mm256_add_ps(sm, s);
-                        am = _mm256_add_ps(am, ab);
                         dst = dst.add(16);
                     }
-                    _mm256_storeu_ps(stem_mean.as_mut_ptr(), sm);
-                    _mm256_storeu_ps(abs_mean.as_mut_ptr(), am);
                 }
             }
         };
@@ -3251,8 +3221,7 @@ mod avx2 {
             #[target_feature(enable = $features)]
             pub(super) unsafe fn $a8_name(
                 blocks: [super::ResBlockWeights<'_>; 2],
-                input: &[f32],
-                side: usize,
+                input: &[&[f32]],
                 dw_row: &mut [f32],
                 ring0: &mut [f32],
                 out_row: &mut [f32],
@@ -3260,18 +3229,19 @@ mod avx2 {
                 sum: &mut [f32; 16],
                 middle: &mut [f32],
             ) {
+                let side = input.len();
                 let row_len = side * 16;
                 let pool_row_len = (side / 4) * 16;
                 for y in 0..side {
                     let top_y = if y == 0 { 1 } else { y - 1 };
                     let bot_y = if y + 1 == side { side - 2 } else { y + 1 };
                     let slot = (y % 3) * row_len;
-                    let mid = &input[y * row_len..(y + 1) * row_len];
+                    let mid = input[y];
                     unsafe {
                         $dw::<2>(
-                            &input[top_y * row_len..(top_y + 1) * row_len],
+                            input[top_y],
                             mid,
-                            &input[bot_y * row_len..(bot_y + 1) * row_len],
+                            input[bot_y],
                             side,
                             blocks[0].depthwise,
                             blocks[0].depthwise_bias,
