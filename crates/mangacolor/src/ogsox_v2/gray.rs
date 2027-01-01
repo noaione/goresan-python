@@ -22,6 +22,8 @@ pub(super) const TINT_PIXEL_MAX: i32 = 64;
 const TINT_DESIGNED_MIN: i32 = 8;
 /// The largest cast that still counts as neutral black.
 const TINT_NEUTRAL_BLACK: i32 = 1;
+/// Casts this strong in both directions are two inks, not one tint.
+const TINT_SPLIT_TONE_MIN: i32 = 3;
 
 /// Red and blue relative to green.
 #[inline]
@@ -59,8 +61,9 @@ pub(super) fn is_low_chroma_scalar(
 /// Whether the page is gray art under one smooth tint, such as yellowed paper.
 ///
 /// The tint is the median cast per luma bin.  Every pixel and every 16x16
-/// block has to stay close to it.  Pixels beyond the last whole block are not
-/// checked, and a page smaller than one block is never a tinted gray.
+/// block has to stay close to it, and blocks at the right and bottom edge
+/// overlap the others if the page is not a whole number of them.  A page smaller
+/// than one block is never a tinted gray.
 pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usize) -> bool {
     let (w, h) = (width / BLOCK * BLOCK, height / BLOCK * BLOCK);
     if w == 0 || h == 0 {
@@ -84,6 +87,7 @@ pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usiz
     let mut tint = [[0i32; BINS]; 2];
     for (counts, tint) in counts.iter().zip(&mut tint) {
         let mut medians = Vec::with_capacity(BINS);
+        let (mut least, mut most) = (0, 0);
         for (bin, &total) in totals.iter().enumerate().filter(|&(_, &total)| total > 0) {
             let mut seen = 0;
             let middle = counts[bin].iter().position(|&count| {
@@ -91,10 +95,22 @@ pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usiz
                 seen >= total.div_ceil(2)
             });
             let median = middle.map_or(0, |index| index as i32 - 255);
-            if total > samples / 5000 && median.abs() > TINT_MAX {
+            let rare = total <= samples / 5000;
+            if median.abs() > TINT_MAX {
+                if rare {
+                    // A small spot of colour must not become the tint it is
+                    // compared with.
+                    continue;
+                }
                 return false;
             }
+            if !rare {
+                (least, most) = (least.min(median), most.max(median));
+            }
             medians.push((bin, median));
+        }
+        if medians.is_empty() || (least <= -TINT_SPLIT_TONE_MIN && most >= TINT_SPLIT_TONE_MIN) {
+            return false;
         }
         for (bin, tint) in tint.iter_mut().enumerate() {
             *tint = interpolate(&medians, bin);
@@ -112,7 +128,22 @@ pub fn is_tinted_gray(pixels: &[u8], width: usize, height: usize, channels: usiz
         }
     }
 
-    super::simd::blocks_match_tint(pixels, width, height, channels, &tint)
+    let matches = |pixels: &[u8], width: usize| {
+        let check = |from: usize, height: usize| {
+            let rows = &pixels[from * width * channels..];
+            super::simd::blocks_match_tint(rows, width, height, channels, &tint)
+        };
+        check(0, height) && (h == height || check(height - BLOCK, BLOCK))
+    };
+    matches(pixels, width)
+        && (w == width || {
+            let edge: Vec<u8> = pixels[..width * height * channels]
+                .chunks_exact(width * channels)
+                .flat_map(|row| &row[(width - BLOCK) * channels..])
+                .copied()
+                .collect();
+            matches(&edge, BLOCK)
+        })
 }
 
 pub(super) fn blocks_match_tint_scalar(
@@ -231,6 +262,46 @@ mod tests {
         // Off the sampling grid, so only the full pass can see it.
         pixels[(41 * 64 + 41) * 4..][..3].copy_from_slice(&[230, 20, 20]);
         assert!(!is_tinted_gray(&pixels, 64, 64, 4));
+    }
+
+    #[test]
+    fn a_rare_spot_of_colour_is_not_its_own_tint() {
+        let (width, height) = (1024, 1024);
+        let mut pixels = [[10; 3], [250; 3]]
+            .map(|ink| ink.repeat(width * height / 2))
+            .concat();
+        assert!(is_tinted_gray(&pixels, width, height, 3));
+        for y in 100..112 {
+            for x in 100..112 {
+                pixels[(y * width + x) * 3..][..3].copy_from_slice(&[200, 30, 30]);
+            }
+        }
+        assert!(!is_tinted_gray(&pixels, width, height, 3));
+    }
+
+    #[test]
+    fn colour_beyond_the_last_whole_block_breaks_the_tint() {
+        let (width, height) = (37, 35);
+        for channels in [3, 4] {
+            let gray = vec![180u8; width * height * channels];
+            assert!(is_tinted_gray(&gray, width, height, channels));
+            for (x, y) in [(36, 5), (5, 34), (36, 34)] {
+                let mut pixels = gray.clone();
+                pixels[(y * width + x) * channels..][..3].copy_from_slice(&[240, 20, 20]);
+                assert!(!is_tinted_gray(&pixels, width, height, channels), "{x} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_tones_are_not_one_tint() {
+        let tinted = |ink, paper| is_tinted_gray(&page(ink, paper), 64, 64, 4);
+        // Blue below green in the ink and above it in the paper.
+        assert!(!tinted([42, 40, 37], [198, 200, 203]));
+        assert!(tinted([42, 40, 38], [198, 200, 202]));
+        // One cast that fades out, warm or cool.
+        assert!(tinted([50, 40, 38], [240, 240, 240]));
+        assert!(tinted([30, 40, 40], [240, 240, 240]));
     }
 
     #[test]

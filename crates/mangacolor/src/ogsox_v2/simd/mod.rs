@@ -1440,7 +1440,7 @@ pub(super) fn blocks_match_tint(
 ) -> bool {
     #[cfg(target_arch = "aarch64")]
     if channels == 3 || channels == 4 {
-        // Bins too rare to be limited by `TINT_MAX` can hold any cast.
+        // `TINT_MAX` keeps every cast this small, but the tables need it.
         let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
         if narrow.iter().flatten().all(Option::is_some) {
             let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
@@ -1451,7 +1451,7 @@ pub(super) fn blocks_match_tint(
     }
     #[cfg(target_arch = "x86_64")]
     if (channels == 3 || channels == 4) && is_x86_feature_detected!("avx2") {
-        // Bins too rare to be limited by `TINT_MAX` can hold any cast.
+        // `TINT_MAX` keeps every cast this small, but the tables need it.
         let narrow = tint.map(|side| side.map(|cast| i8::try_from(cast).ok()));
         if narrow.iter().flatten().all(Option::is_some) {
             let narrow = narrow.map(|side| side.map(Option::unwrap_or_default));
