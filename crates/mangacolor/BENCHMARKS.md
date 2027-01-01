@@ -165,6 +165,20 @@ tiles takes 247.0 ms in float32, 244.4 ms quantized with AVX2 and 227.1 ms with
 VNNI.  Over these and 160 more pages, quantizing moves the mean fold score by at
 most 0.010, and no `detect` verdict differs from `e68e162`.
 
+The shortcuts of `detect` can still change a verdict when colour is very faint.
+Against the exact score, with the same noise and tinted paper rules:
+
+| generated pages | pages | wrong before | wrong at `80c887b` |
+| --- | ---: | ---: | ---: |
+| coloured pages faded towards gray, and their full versions | 2541 | 34 | 16 |
+| one faint spot on a pattern | 720 | 70 | 18 |
+
+Both sets were used to choose the limits.  27 of the 34 that remain are faint
+colour that passes as tinted paper, where a recheck would double the time of
+pages like `school_gray_webp`.  The five pages above take as long as before, and
+so do 160 others within the noise (+1.1%).  The full versions of the first set
+take 9% longer.
+
 ### OGSOX v2 on x86-64, step by step
 
 The total of the same five pages after each change, with VNNI, from the same
