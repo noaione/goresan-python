@@ -1126,11 +1126,8 @@ impl Turbo {
             ResBlock::read(reader, 24)?,
         ];
         // Of all layers, quantizing this one moves the scores the most: without
-        // it the largest error nearly halves, for 2% more time.  Not measured on
-        // aarch64, whose INT8 kernels differ.
-        if cfg!(target_arch = "x86_64") {
-            blocks[2].pointwise_i8 = None;
-        }
+        // it the largest error nearly halves, for 1 to 2% more time.
+        blocks[2].pointwise_i8 = None;
         Ok(Self {
             stem,
             stem_fixed_i16,
