@@ -785,7 +785,7 @@ fn top_mean_and_pool_row_match_scalar_bit_for_bit() {
 
 #[test]
 #[cfg(target_arch = "aarch64")]
-fn integer_row_sums_and_high_pass_match_scalar() {
+fn high_pass_matches_scalar() {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
         state ^= state << 13;
@@ -793,12 +793,6 @@ fn integer_row_sums_and_high_pass_match_scalar() {
         state ^= state << 17;
         state
     };
-    let plane: [i16; 64] = std::array::from_fn(|_| (next() % 8161) as i16 - 4080);
-    let (sum, squares) = super::sum_squares_i16(&plane);
-    let want_sum: i32 = plane.iter().map(|&v| i32::from(v)).sum();
-    let want_squares: i32 = plane.iter().map(|&v| i32::from(v) * i32::from(v)).sum();
-    assert_eq!((sum, squares), (want_sum, want_squares));
-
     let row: [i32; 198] = std::array::from_fn(|_| next() as i32 % 16_000 - 8_000);
     let above: [i32; 198] = std::array::from_fn(|_| next() as i32 % 16_000 - 8_000);
     let below: [i32; 198] = std::array::from_fn(|_| next() as i32 % 16_000 - 8_000);
@@ -997,11 +991,7 @@ fn struct_inputs_match_scalar_bit_for_bit() {
 }
 
 #[test]
-#[cfg(target_arch = "x86_64")]
 fn exp_kernels_match_scalar() {
-    if !is_x86_feature_detected!("avx2") {
-        return;
-    }
     let mut rng = Stream(0x5851_f42d_4c95_7f2d);
     // Every size the silu sees, from beyond the clamp to around zero.
     let mut got: Vec<f32> = [0.01, 1.0, 10.0, 60.0]

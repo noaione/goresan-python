@@ -1,10 +1,13 @@
 use std::arch::aarch64::*;
 
-use super::super::backbones::{BlockRowMut, Facts, INV_255, INV_4080, Stem, StemBlock};
+use super::super::backbones::{
+    BlockRowMut, Facts, HIGH_PASS_UNIT, INV_255, INV_4080, LUMA, SOFT_CLAMP, Stem, StemBlock,
+    TILE_BLOCKS,
+};
 use super::super::gray::{TINT_BLOCK_LIMIT, TINT_PIXEL_MAX};
 use super::{
     Columns, I16_QMAX, JointStemQ13, Q_STACK_CAP, QUANT_OFF_SAFE_MAX, QuantI16, QuantRefs,
-    is_low_chroma_scalar,
+    RowMoments, is_low_chroma_scalar,
 };
 
 /// Multiply-accumulate matching scalar order by default, or fused when
@@ -1734,20 +1737,129 @@ pub(super) unsafe fn high_pass_row(
     }
 }
 
-/// Exact per-channel sum and sum of squares of one 64-block `i16` plane.
+/// See [`RowMoments`].
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {
+pub(super) fn moments_row(facts: &[Facts; TILE_BLOCKS]) -> RowMoments {
+    // `(r, g, b, r, g, r)` minus `(0, 0, 0, g, b, b)`, as bytes of the pixel
+    // sums.  Indices out of range give zeros.
+    const OF: [u8; 16] = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 0, 1, 99, 99, 99, 99];
+    const FROM: [u8; 16] = [99, 99, 99, 99, 99, 99, 2, 3, 4, 5, 4, 5, 99, 99, 99, 99];
+    // SAFETY: both tables are sixteen bytes long.
+    let (of, from) = unsafe { (vld1q_u8(OF.as_ptr()), vld1q_u8(FROM.as_ptr())) };
+    let mut sums = [vdupq_n_s32(0); 2];
+    let mut squares = [vdupq_n_s32(0); 2];
+    // 64 ranges of at most 510 fit in `i16`.
+    let mut ranges = vdupq_n_s16(0);
+    let mut largest = [vdupq_n_s16(0); 2];
+    let mut repeats = 0u64;
+    let mut before = [vdupq_n_s16(0); 2];
+    let mut green_range = 0;
+    for (x, facts) in facts.iter().enumerate() {
+        let small = facts.small.as_flattened();
+        // The first and the last eight of twelve values.
+        // SAFETY: twelve values are readable.
+        let [low, high] = [0, 4].map(|at| unsafe { vld1q_s16(small.as_ptr().add(at)) });
+        let bytes = vreinterpretq_u8_s16(low);
+        let pick = |table| vreinterpretq_s16_u8(vqtbl1q_u8(bytes, table));
+        let values = vsubq_s16(pick(of), pick(from));
+        sums[0] = vaddw_s16(sums[0], vget_low_s16(values));
+        sums[1] = vaddw_high_s16(sums[1], values);
+        squares[0] = vmlal_s16(squares[0], vget_low_s16(values), vget_low_s16(values));
+        squares[1] = vmlal_high_s16(squares[1], values, values);
+        // `max_d - min_d` in the low three lanes.
+        let range = vsubq_s16(vextq_s16::<3>(low, low), vextq_s16::<2>(high, high));
+        ranges = vaddq_s16(ranges, range);
+        largest[0] = vmaxq_s16(largest[0], vabsq_s16(low));
+        largest[1] = vmaxq_s16(largest[1], vabsq_s16(high));
+        // Whether a block is solid, and its colour, follows from the rest.
+        let changed = vorrq_s16(veorq_s16(low, before[0]), veorq_s16(high, before[1]));
+        let same =
+            vmaxvq_u32(vreinterpretq_u32_s16(changed)) == 0 && facts.green_range == green_range;
+        repeats |= u64::from(same) << x;
+        (before, green_range) = ([low, high], facts.green_range);
+    }
+    let mut lanes = [[0i32; 8]; 2];
+    let mut range_lanes = [0i16; 8];
+    let mut largest_lanes = [[0i16; 8]; 2];
+    // SAFETY: every destination is as wide as its vectors.
     unsafe {
-        let mut sum = vdupq_n_s32(0);
-        let mut squares = vdupq_n_s32(0);
-        for chunk in data.as_chunks::<8>().0 {
-            // SAFETY: `chunk` is eight readable `i16`s.
-            let values = vld1q_s16(chunk.as_ptr());
-            sum = vaddq_s32(sum, vaddl_s16(vget_low_s16(values), vget_high_s16(values)));
-            squares = vmlal_s16(squares, vget_low_s16(values), vget_low_s16(values));
-            squares = vmlal_high_s16(squares, values, values);
+        for (lanes, values) in lanes.iter_mut().zip([sums, squares]) {
+            vst1q_s32(lanes.as_mut_ptr(), values[0]);
+            vst1q_s32(lanes.as_mut_ptr().add(4), values[1]);
         }
-        (vaddvq_s32(sum), vaddvq_s32(squares))
+        vst1q_s16(range_lanes.as_mut_ptr(), ranges);
+        for (lanes, largest) in largest_lanes.iter_mut().zip(largest) {
+            vst1q_s16(lanes.as_mut_ptr(), largest);
+        }
+    }
+    RowMoments {
+        sums: std::array::from_fn(|i| lanes[0][i]),
+        squares: std::array::from_fn(|i| lanes[1][i]),
+        ranges: std::array::from_fn(|i| range_lanes[i]),
+        // `max_d` and `min_d`: the last five of the first eight values, and
+        // the fifth of the last eight.
+        chroma: largest_lanes[0][3..]
+            .iter()
+            .fold(largest_lanes[1][4], |largest, &value| largest.max(value)),
+        repeats: repeats & !1,
+    }
+}
+
+/// See [`super::struct_inputs_row`].
+///
+/// # Safety
+///
+/// Caller guarantees per block in `facts` one entry in `struct_max`, three in
+/// `d` and `high_pass` and 29 in `out`, for at most 64 blocks.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn struct_inputs_row(
+    facts: &[Facts],
+    struct_max: &[[f32; 8]],
+    d: &[i32],
+    high_pass: &[i32],
+    [i0, i1, i2]: [f32; 3],
+    repeats: u64,
+    out: &mut [f32],
+) {
+    let limit = vdupq_n_f32(SOFT_CLAMP);
+    let mut columns = Columns::new(facts.len(), repeats);
+    // SAFETY: the arrays are four values long.
+    let (units, inv_deviation) = unsafe {
+        (
+            vld1q_f32([INV_4080, INV_4080, INV_4080, INV_255].as_ptr()),
+            vld1q_f32([i0, i1, i2, 0.0].as_ptr()),
+        )
+    };
+    while let Some([x]) = columns.next::<1>() {
+        let small = facts[x].small.as_flattened();
+        // SAFETY: twelve values are readable, `triple` reads three, and every
+        // store ends at or before the 29th value and overwrites what the one
+        // before it had to spare.
+        unsafe {
+            let triple = |from: &[i32]| {
+                let from = from.as_ptr().add(x * 3);
+                vcvtq_f32_s32(vcombine_s32(vld1_s32(from), vld1_dup_s32(from.add(2))))
+            };
+            let wide = |at: usize| vcvtq_f32_s32(vmovl_s16(vld1_s16(small.as_ptr().add(at))));
+            let first = vmulq_f32(wide(0), units);
+            let luma = LUMA[0] * vgetq_lane_f32::<0>(first)
+                + LUMA[1] * vgetq_lane_f32::<1>(first)
+                + LUMA[2] * vgetq_lane_f32::<2>(first);
+
+            let d = vmulq_n_f32(triple(d), INV_4080);
+            let ratio = vmulq_f32(d, inv_deviation);
+            let clamped = vdivq_f32(vmulq_f32(limit, ratio), vaddq_f32(vabsq_f32(ratio), limit));
+
+            let out = out.as_mut_ptr().add(x * 29);
+            vst1q_f32(out, first);
+            vst1q_f32(out.add(4), vmulq_n_f32(wide(4), INV_255));
+            vst1q_f32(out.add(8), vmulq_n_f32(wide(8), INV_255));
+            vst1q_f32(out.add(12), vmulq_n_f32(d, luma));
+            vst1q_f32(out.add(15), vmulq_n_f32(triple(high_pass), HIGH_PASS_UNIT));
+            vst1q_f32(out.add(18), clamped);
+            vst1q_f32(out.add(21), vld1q_f32(struct_max[x].as_ptr()));
+            vst1q_f32(out.add(25), vld1q_f32(struct_max[x].as_ptr().add(4)));
+        }
     }
 }
 
@@ -1913,9 +2025,10 @@ const EXP_C4: f32 = 4.166_666_8e-2;
 const EXP_C3: f32 = 1.666_666_7e-1;
 const EXP_C2: f32 = 0.5;
 
+/// `e^x` for `x` up to 88, and zero below -87.3.
 #[inline]
 #[target_feature(enable = "neon")]
-unsafe fn exp_nonpos_f32x4(x: float32x4_t) -> float32x4_t {
+fn exp(x: float32x4_t) -> float32x4_t {
     let vmin = vdupq_n_f32(EXP_MIN_X);
     let in_range = vcgeq_f32(x, vmin);
     let xc = vmaxq_f32(x, vmin);
@@ -1992,37 +2105,39 @@ pub(super) unsafe fn head_patch_stats(
     }
 }
 
-/// Per-feature LSE exponential accumulation over head patch vectors.
+/// See [`super::silu_in_place`].
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn head_lse_exp_sum(
-    patches: &[[f32; super::super::backbones::VECTOR]],
-    alpha: &[f32; super::super::backbones::VECTOR],
-    x_ext: &[f32; super::super::backbones::VECTOR],
-    out: &mut [f32; super::super::backbones::VECTOR],
-) {
-    const VEC_END: usize = 128;
-    out.fill(0.0);
-    let zero = vdupq_n_f32(0.0);
-    for p in patches {
-        let mut d = 0usize;
-        while d < VEC_END {
-            unsafe {
-                let diff = vsubq_f32(
-                    vld1q_f32(p.as_ptr().add(d)),
-                    vld1q_f32(x_ext.as_ptr().add(d)),
-                );
-                let arg = vminnmq_f32(vmulq_f32(vld1q_f32(alpha.as_ptr().add(d)), diff), zero);
-                let ex = exp_nonpos_f32x4(arg);
-                vst1q_f32(
-                    out.as_mut_ptr().add(d),
-                    vaddq_f32(vld1q_f32(out.as_ptr().add(d)), ex),
-                );
-            }
-            d += 4;
+pub(super) fn silu_in_place(values: &mut [[f32; 4]]) {
+    for values in values {
+        // SAFETY: `values` is as wide as the vector.
+        unsafe {
+            let x = vld1q_f32(values.as_ptr());
+            let power = exp(vminq_f32(vnegq_f32(x), vdupq_n_f32(88.0)));
+            let below = vaddq_f32(vdupq_n_f32(1.0), power);
+            vst1q_f32(values.as_mut_ptr(), vdivq_f32(x, below));
         }
-        for d in VEC_END..super::super::backbones::VECTOR {
-            let arg = (alpha[d] * (p[d] - x_ext[d])).min(0.0);
-            out[d] += arg.exp();
+    }
+}
+
+/// See [`super::add_exp_row`].
+#[target_feature(enable = "neon")]
+pub(super) fn add_exp_row(row: &[f32], alpha: &[f32], extreme: &[f32], sum: &mut [f32]) {
+    let (row, row_end) = row.as_chunks::<4>();
+    let (alpha, alpha_end) = alpha.as_chunks::<4>();
+    let (extreme, extreme_end) = extreme.as_chunks::<4>();
+    let (sum, sum_end) = sum.as_chunks_mut::<4>();
+    for (((row, alpha), extreme), sum) in row.iter().zip(alpha).zip(extreme).zip(sum) {
+        // SAFETY: every array is as wide as the vector.
+        unsafe {
+            let load = |from: &[f32; 4]| vld1q_f32(from.as_ptr());
+            let power = vmulq_f32(load(alpha), vsubq_f32(load(row), load(extreme)));
+            let power = exp(vminnmq_f32(power, vdupq_n_f32(0.0)));
+            vst1q_f32(sum.as_mut_ptr(), vaddq_f32(load(sum), power));
         }
+    }
+    for (((row, alpha), extreme), sum) in
+        row_end.iter().zip(alpha_end).zip(extreme_end).zip(sum_end)
+    {
+        *sum += (alpha * (row - extreme)).min(0.0).exp();
     }
 }

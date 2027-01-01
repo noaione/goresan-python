@@ -782,17 +782,9 @@ pub(super) fn head_lse_exp_sum(
     x_ext: &[f32; VECTOR],
     out: &mut [f32; VECTOR],
 ) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is part of aarch64.
-        unsafe { neon::head_lse_exp_sum(patches, alpha, x_ext, out) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        out.fill(0.0);
-        for p in patches {
-            add_exp_row(p, alpha, x_ext, out);
-        }
+    out.fill(0.0);
+    for p in patches {
+        add_exp_row(p, alpha, x_ext, out);
     }
 }
 
@@ -805,6 +797,12 @@ pub(super) fn add_exp_row(row: &[f32], alpha: &[f32], extreme: &[f32], sum: &mut
         unsafe { avx2::add_exp_row(row, alpha, extreme, sum) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64.
+        return unsafe { neon::add_exp_row(row, alpha, extreme, sum) };
+    }
+    #[allow(unreachable_code)]
     for d in 0..sum.len() {
         sum[d] += (alpha[d] * (row[d] - extreme[d])).min(0.0).exp();
     }
@@ -817,6 +815,12 @@ pub(super) fn silu_in_place(values: &mut [f32]) {
     {
         // SAFETY: AVX2 was detected.
         unsafe { avx2::silu_in_place(values) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let (values, []) = values.as_chunks_mut::<4>() {
+        // SAFETY: NEON is part of aarch64.
+        unsafe { neon::silu_in_place(values) };
         return;
     }
     for value in values {
@@ -845,6 +849,12 @@ pub(super) fn moments_row(facts: &[Facts]) -> RowMoments {
         // SAFETY: AVX2 was detected.
         return unsafe { avx2::moments_row(facts) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64.
+        return unsafe { neon::moments_row(facts) };
+    }
+    #[allow(unreachable_code)]
     moments_row_portable(facts)
 }
 
@@ -921,23 +931,11 @@ pub(super) fn high_pass_row(
 }
 
 /// Exact sum and sum of squares of a 64-block `i16` plane.
-pub(super) fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is part of aarch64 and `data` has fixed length 64.
-        return unsafe { neon::sum_squares_i16(data) };
-    }
-    #[allow(unreachable_code)]
-    {
-        let mut sum = 0i32;
-        let mut squares = 0i32;
-        for &value in data {
-            let value = i32::from(value);
-            sum += value;
-            squares += value * value;
-        }
-        (sum, squares)
-    }
+fn sum_squares_i16(data: &[i16; 64]) -> (i32, i32) {
+    data.iter().fold((0, 0), |(sum, squares), &value| {
+        let value = i32::from(value);
+        (sum + value, squares + value * value)
+    })
 }
 
 /// Per-channel maximum and mean over `data` when a SIMD kernel covers
@@ -1401,6 +1399,14 @@ pub(super) fn struct_inputs_row(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of aarch64 and slice lengths were checked above.
+        return unsafe {
+            neon::struct_inputs_row(facts, struct_max, d, high_pass, inv_deviation, repeats, out)
+        };
+    }
+    #[allow(unreachable_code)]
     struct_inputs_row_scalar(facts, struct_max, d, high_pass, inv_deviation, repeats, out);
 }
 
