@@ -244,7 +244,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "goresan"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "goresan-vulkan",
  "mangacolor",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "goresan-vulkan"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "ash",
  "mangacolor",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "mangacolor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "lzma-rust2",
@@ -349,11 +349,11 @@ dependencies = [
 
 [[package]]
 name = "mangafilters"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "mangaspreads"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "mangafilters",
@@ -707,7 +707,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unsize"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "fast_transpose",
  "pxdct",

@@ -6,25 +6,24 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.0.5] - 2027-01-01
+
 ### Added
 
-- Classify pages with OGSOX v2 by loading an `ogsox-v2.mclrpack` file, packed
-  with `repack.py --model ogsox-v2`. `Model.detect` returns an
-  `OgsoxV2Prediction` with `fold_scores`. JPEG chroma noise is answered as gray
-  without running the model, and gray art on evenly tinted paper is reported as
-  `tinted_gray` instead of color. It runs on the CPU only.
+- OGSOX v2 color detection, by loading an `ogsox-v2.mclrpack` file packed with
+  `repack.py --model ogsox-v2`. It runs on the CPU only.
+  - `Model.detect` returns an `OgsoxV2Prediction` with `fold_scores`.
+  - JPEG color noise counts as gray, without running the model.
+  - Gray art on evenly tinted paper is reported as `tinted_gray`, not as color.
+  - It is fastest on aarch64 and on x86-64 with AVX2, and a bit faster again with
+    AVX-512 VNNI.
+  - `detect` stops early on clear color and gray pages, which then have a `score`
+    near 1 or -1. In Rust, `ogsox_v2::score()` always gives the exact score.
 
 ### Changed
 
-- OGSOX v2 detection is much faster on large pages: non-overlapping 256 px
-  primary tiles with an exact overlapping re-check near the decision and tint
-  boundaries, dynamic per-row INT8 residual and stage-projection kernels on
-  aarch64 dotprod CPUs and on x86-64 CPUs with AVX2 and FMA, faster with
-  AVX-512 VNNI, INT16 stem projections, fixed-point Q2.13 pixel stems on aarch64,
-  a turbo-only early exit for clear color and gray pages, and a tile budget for
-  pages with more than 80 non-solid tiles. `score()` and `tile_features()` keep
-  the exact float32 overlapping result; clear early-exit pages report
-  `score` and `fold_scores` near ±1 with full confidence.
 - Spread detection takes post-processor's calibration and rejects more false
   spreads:
   - a seam is rejected when a straight panel frame runs along either inner
