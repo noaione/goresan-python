@@ -145,61 +145,18 @@ impl OgsoxV2Prediction {
 }
 
 /// Fold scores near the decision threshold or the tint rescue cutoff are
-/// recomputed with overlapping tiles and exact float32 kernels.
-const SEAM_RECHECK_MIN: f32 = -0.95;
-const SEAM_RECHECK_MAX: f32 = -0.75;
+/// recomputed with overlapping tiles and exact float32 kernels.  Without the
+/// overlap, faint colour can score as low as -0.975 and a gray page about 0.0.
+const SEAM_RECHECK_MIN: f32 = -0.98;
+const SEAM_RECHECK_MAX: f32 = 0.0;
 const TINT_RECHECK_MIN: f32 = 0.65;
 const TINT_RECHECK_MAX: f32 = 0.85;
-/// A `STRIDE = 256` seam only needs an overlapping re-check when a block near
-/// it has more than this chroma; quiet seams cannot change the score enough.
-const SEAM_CHROMA_MIN: u16 = 10;
 /// Re-run exact FP32 when a fast overlapping pass lands this close to the
 /// decision or tint boundary, allowing most re-checks to stay quantized.
 const SEAM_FP32_MIN: f32 = -0.84;
 const SEAM_FP32_MAX: f32 = -0.77;
 const TINT_FP32_MIN: f32 = 0.68;
 const TINT_FP32_MAX: f32 = 0.82;
-
-#[derive(Clone, Copy, Default)]
-struct SeamEdges {
-    left: bool,
-    right: bool,
-    top: bool,
-    bottom: bool,
-}
-
-impl SeamEdges {
-    #[inline]
-    const fn any(self) -> bool {
-        self.left || self.right || self.top || self.bottom
-    }
-}
-
-struct SeamAxisFlags {
-    prev: Vec<bool>,
-    next: Vec<bool>,
-}
-
-fn seam_axis_flags(starts: &[usize]) -> SeamAxisFlags {
-    let mut prev = vec![false; starts.len()];
-    let mut next = vec![false; starts.len()];
-    for i in 0..starts.len().saturating_sub(1) {
-        if starts[i + 1] - starts[i] > STRIDE {
-            next[i] = true;
-            prev[i + 1] = true;
-        }
-    }
-    SeamAxisFlags { prev, next }
-}
-
-fn tile_seam(x_seams: &SeamAxisFlags, y_seams: &SeamAxisFlags, ix: usize, iy: usize) -> SeamEdges {
-    SeamEdges {
-        left: x_seams.prev[ix],
-        right: x_seams.next[ix],
-        top: y_seams.prev[iy],
-        bottom: y_seams.next[iy],
-    }
-}
 
 #[derive(Clone, Copy)]
 struct TilePos {
@@ -235,7 +192,8 @@ const HI_RES_TINT_CHECK_MIN: f32 = 0.45;
 const FAST_COLOR_MIN_LOGIT: f32 = 0.60;
 const FAST_GRAY_AVG_LOGIT: f32 = -1.10;
 const FAST_GRAY_MAX_LOGIT: f32 = -0.85;
-const FAST_GRAY_MAX_CHROMA: u16 = 36;
+/// Faint colour is easy to miss for the turbo network alone.
+const FAST_GRAY_MAX_CHROMA: u16 = 16;
 const FAST_COLOR_SCORE: f32 = 0.9999;
 const FAST_GRAY_SCORE: f32 = -0.9999;
 
@@ -603,54 +561,6 @@ fn try_hi_res_budget(
     })
 }
 
-/// Whether any pixel near a non-overlapping `STRIDE = 256` seam has chroma
-/// above `limit`.  Only called after a page lands in the seam re-check band,
-/// so normal fast-path pages pay nothing for tracking seam blocks.
-fn page_seam_exceeds(page: &Page, stride: usize, limit: u8) -> bool {
-    const PIXEL_BAND: usize = 16;
-    let ys = tile_starts(page.height, stride);
-    let xs = tile_starts(page.width, stride);
-    let x_seams = seam_axis_flags(&xs);
-    let y_seams = seam_axis_flags(&ys);
-    let channels = page.channels;
-    let row_bytes = page.width * channels;
-    let exceeds = |x0: usize, x1: usize, y0: usize, y1: usize| -> bool {
-        let row_len = (x1 - x0) * channels;
-        for y in y0..y1 {
-            let start = y * row_bytes + x0 * channels;
-            let row = &page.pixels[start..start + row_len];
-            for px in row.chunks_exact(channels) {
-                let (r, g, b) = (px[0], px[1], px[2]);
-                if r.abs_diff(g) > limit || g.abs_diff(b) > limit || r.abs_diff(b) > limit {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-    for (iy, &ty) in ys.iter().enumerate() {
-        for (ix, &tx) in xs.iter().enumerate() {
-            let seam = tile_seam(&x_seams, &y_seams, ix, iy);
-            if !seam.any() {
-                continue;
-            }
-            if seam.left && exceeds(tx, tx + PIXEL_BAND, ty, ty + TILE) {
-                return true;
-            }
-            if seam.right && exceeds(tx + TILE - PIXEL_BAND, tx + TILE, ty, ty + TILE) {
-                return true;
-            }
-            if seam.top && exceeds(tx, tx + TILE, ty, ty + PIXEL_BAND) {
-                return true;
-            }
-            if seam.bottom && exceeds(tx, tx + TILE, ty + TILE - PIXEL_BAND, ty + TILE) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Classify interleaved RGB or RGBA pixels, ignoring alpha.
 pub fn detect(
     model: &OgsoxV2Model,
@@ -712,10 +622,7 @@ pub fn detect(
         if tint_band && tinted {
             Some((needs_overlap, TINT_FP32_MIN..=TINT_FP32_MAX))
         } else if seam_band && !tinted {
-            Some((
-                needs_overlap && page_seam_exceeds(&page, STRIDE_FAST, SEAM_CHROMA_MIN as u8),
-                SEAM_FP32_MIN..=SEAM_FP32_MAX,
-            ))
+            Some((needs_overlap, SEAM_FP32_MIN..=SEAM_FP32_MAX))
         } else {
             None
         }
@@ -1287,32 +1194,6 @@ mod tests {
     }
 
     #[test]
-    fn seam_scan_only_flags_chroma_near_a_non_overlapping_seam() {
-        let raw = page(512, 300, |_, _| [120; 3]);
-        let mut quiet = Page::padded(&raw, 512, 300, 3).expect("page");
-        assert!(!page_seam_exceeds(
-            &quiet,
-            STRIDE_FAST,
-            SEAM_CHROMA_MIN as u8
-        ));
-        // A coloured pixel away from the x = 256 seam is ignored.
-        quiet.pixels.to_mut()[100 * 512 * 3..][..3].copy_from_slice(&[250, 10, 10]);
-        assert!(!page_seam_exceeds(
-            &quiet,
-            STRIDE_FAST,
-            SEAM_CHROMA_MIN as u8
-        ));
-        // One inside the 16 px seam band triggers the overlapping re-check.
-        quiet.pixels.to_mut()[(100 * 512 + 250) * 3..][..3].copy_from_slice(&[250, 10, 10]);
-        assert!(page_seam_exceeds(
-            &quiet,
-            STRIDE_FAST,
-            SEAM_CHROMA_MIN as u8
-        ));
-        let _ = &mut quiet;
-    }
-
-    #[test]
     fn reusing_identical_tile_vectors_preserves_features() {
         let model = arbitrary_model();
         let pixels = page(700, 300, |x, y| {
@@ -1548,6 +1429,47 @@ mod tests {
                 let difference: f32 = fold - expected;
                 assert!(difference.abs() <= 1e-4, "{name}: {folds:?}");
             }
+        }
+    }
+
+    /// The early exits and the wider stride of `detect` must not lose colour that
+    /// the exact score sees.
+    #[test]
+    #[ignore = "needs ogsox-v2.mclrpack in GORESAN_TEST_MODELS"]
+    fn faint_colour_survives_the_shortcuts() {
+        let model = released_model();
+        let size = 512;
+        let hatched = |x: usize, y: usize| 40 + (x * 5 + y * 7) % 180;
+        let dotted = |x: usize, y: usize| if (x % 6) * (y % 6) < 6 { 40 } else { 235 };
+        let patterns: [&dyn Fn(usize, usize) -> usize; 2] = [&hatched, &dotted];
+        for (pattern, [r, b]) in [
+            (0, [0, 0]),
+            (1, [0, 0]),
+            // Strong enough to see, weak enough for the early gray exit.
+            (0, [12, -12]),
+            (0, [-12, 12]),
+            (1, [16, -16]),
+            // Only the overlapping tiles see this one.
+            (1, [12, -12]),
+        ] {
+            let pixels = page(size, size, |x, y| {
+                let value = patterns[pattern](x, y) as i32;
+                let spot = (100..228).contains(&x) && (100..228).contains(&y);
+                let cast = if spot { [r, 0, b] } else { [0; 3] };
+                cast.map(|cast| (value + cast) as u8)
+            });
+            let exact = score(&model, &pixels, size, size, 3).expect("score");
+            let expected = OgsoxV2Prediction::from_folds(exact).is_color;
+            assert_eq!(
+                expected,
+                r != 0,
+                "pattern {pattern} cast {r} {b}: {exact:?}"
+            );
+            let got = detect(&model, &pixels, size, size, 3).expect("detect");
+            assert_eq!(
+                got.is_color, expected,
+                "pattern {pattern} cast {r} {b}: {got:?}"
+            );
         }
     }
 
