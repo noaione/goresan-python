@@ -129,20 +129,34 @@ page.  `ORT 1T` is ONNX Runtime 1.32.0 through ChromaClassifier's own Python
 code at one tile per batch, the median of three runs, so it includes cutting the
 tiles and the page head.
 
-post-processor has its own engine for the same weights.  At `2b7fca8`, on the
-same machine, against `ogsox_v2::score` because it has no gray checks:
+post-processor has its own engine for the same weights.  At `aeddf5c`, on the
+same machine, its `classify_rgb` against `ogsox_v2::detect`, which also runs the
+low chroma check.  One thread, the median of 30 interleaved runs:
 
 | page | post-processor | this port | speed-up |
 | --- | ---: | ---: | ---: |
-| school_gray_webp | 117.2 ms | 51.2 ms | 2.29x |
-| school_color_webp | 194.5 ms | 136.9 ms | 1.42x |
-| monalisa_unaligned_jpg | 69.8 ms | 45.0 ms | 1.55x |
-| dorohedoro_borderline_jpg | 67.6 ms | 46.1 ms | 1.47x |
-| tensura_color_jpg | 25.3 ms | 14.2 ms | 1.79x |
-| **total** | 474.5 ms | **293.4 ms** | 1.62x |
+| school_gray_webp | 84.6 ms | 53.4 ms | 1.59x |
+| school_color_webp | 29.2 ms | 21.1 ms | 1.38x |
+| monalisa_unaligned_jpg | 44.6 ms | 30.7 ms | 1.45x |
+| dorohedoro_borderline_jpg | 45.2 ms | 32.3 ms | 1.40x |
+| tensura_color_jpg | 7.5 ms | 4.9 ms | 1.55x |
+| **total** | 211.1 ms | **142.3 ms** | 1.48x |
 
-Fold scores differ by at most 7.3e-6.  Its engine was built alone, with this
-workspace's release profile.
+Both were built into one binary with this workspace's release profile.  The
+verdicts of both against the exact score, with the same noise and tinted paper
+rules:
+
+| pages | count | post-processor wrong | this port wrong |
+| --- | ---: | ---: | ---: |
+| real pages | 167 | 0 | 0 |
+| coloured pages faded towards gray | 60 | 1 | 1 |
+| gray pages on generated tinted paper | 312 | 0 | 0 |
+| one faint spot on a pattern | 240 | 19 | 0 |
+
+Keeping the last `turbo` block in float32, as on x86-64, moves the mean error of
+a quantized page score on the real pages from 0.0027 to 0.0023 and the largest
+from 0.020 to 0.016, for 1 to 2% more time.  NEON kernels for the tile
+statistics, the `struct_v2` inputs and the exponentials take about 2% off again.
 
 The same pages at `8af2262` on the Intel i5-11400H above: one pinned thread, the
 mean of three launches, each the median of 7 interleaved rounds.  This is
