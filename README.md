@@ -19,6 +19,7 @@ supports Vulkan compute acceleration.
 > - [gambaran](https://github.com/noaione/gambaran-python) — image decoding, conversion, resizing, colour management, and HDR mapping
 > - [goresan](https://github.com/noaione/goresan-python) *(this project)* — manga page analysis, filtering, and optional Vulkan acceleration
 > - [pemulih-gambar-rt](https://github.com/noaione/pemulih-gambar-rt) — upscaling and restoration inference with CUDA/HIP/Vulkan backends
+> - [cetak-buku](https://github.com/noaione/cetak-buku) — EPUB pages to images, for manga and novels
 > - [lukisan](https://github.com/noaione/lukisan-python) — still-image encoding, optimization, and SSIMULACRA2 scoring
 > - [prasasti-gambar](https://github.com/noaione/prasasti-gambar) — (*experimental*) exiftool-like image metadata reader and writer in pure Rust
 
